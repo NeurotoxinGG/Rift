@@ -166,8 +166,13 @@ int Link(const Args& args) {
     for (const std::string& e : universe.Errors()) {
         if (args.Has("verbose"))
             Diagnostics::Get().Error(e);
-        usize colon = e.rfind(": ");
-        ++reasons[colon == std::string::npos ? e : e.substr(0, e.find(' ', e.find(' ') + 1))];
+        usize colon = e.find(": ");
+        std::string key = colon == std::string::npos ? e : e.substr(0, colon);
+        if (key.starts_with("cannot link") && colon != std::string::npos) {
+            std::string detail = e.substr(colon + 2);
+            key = "cannot link: " + detail.substr(0, detail.rfind(' '));
+        }
+        ++reasons[key];
     }
     ReportGrouped(reasons, "link error");
     if (!args.Has("quiet")) {
