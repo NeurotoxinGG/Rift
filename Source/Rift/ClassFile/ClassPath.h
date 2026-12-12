@@ -5,6 +5,7 @@
 #include "Rift/ClassFile/ClassFileParser.h"
 #include "Rift/Support/Arena.h"
 
+#include <functional>
 #include <memory>
 #include <unordered_map>
 
@@ -14,24 +15,15 @@ class ClassPath {
 public:
     explicit ClassPath(SymbolTable& symbols) : m_symbols(symbols), m_parser(m_arena, symbols) {}
 
-    bool AddJar(const std::string& path, std::string& error);
-    bool AddDirectory(const std::string& path);
-    bool AddJImage(const std::string& path, std::string& error);
+    bool AddJar(const std::string& path, std::string& error, bool library = false);
+    bool AddDirectory(const std::string& path, bool library = false);
+    bool AddJImage(const std::string& path, std::string& error, bool library = false);
 
     const ClassFile* Load(Symbol internalName);
     const ClassFile* Load(std::string_view internalName) { return Load(m_symbols.Intern(internalName)); }
 
-    template <typename F> void ForEachClassName(F&& f) const {
-        for (const auto& image : m_images)
-            image->ForEach([&](std::string_view n) {
-                if (n.ends_with(".class") && n != "module-info.class")
-                    f(n.substr(0, n.size() - 6));
-            });
-        for (const auto& jar : m_jars)
-            for (const ZipEntry& e : jar->Entries())
-                if (e.name.size() > 6 && e.name.ends_with(".class") && e.name.find("META-INF/") == std::string_view::npos)
-                    f(e.name.substr(0, e.name.size() - 6));
-    }
+    // Visits internal class names; library sources are skipped unless includeLibrary.
+    void ForEachClassName(const std::function<void(std::string_view)>& f, bool includeLibrary = true) const;
 
     SymbolTable& Symbols() { return m_symbols; }
     const std::string& LastError() const { return m_lastError; }
@@ -43,9 +35,14 @@ private:
     SymbolTable& m_symbols;
     Arena m_arena{1 << 20};
     ClassFileParser m_parser;
-    std::vector<std::unique_ptr<JImage>> m_images;
-    std::vector<std::unique_ptr<ZipArchive>> m_jars;
-    std::vector<std::string> m_directories;
+    template <typename T> struct Source {
+        T value;
+        bool library;
+    };
+
+    std::vector<Source<std::unique_ptr<JImage>>> m_images;
+    std::vector<Source<std::unique_ptr<ZipArchive>>> m_jars;
+    std::vector<Source<std::string>> m_directories;
     std::unordered_map<u32, const ClassFile*> m_loaded;
     std::string m_lastError;
 };

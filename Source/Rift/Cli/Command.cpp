@@ -224,6 +224,24 @@ bool App::Parse(const CommandSpec* cmd, std::vector<std::string>& argv, usize st
                 return false;
             continue;
         }
+        if (a.size() > 2 && a[0] == '-' && a[1] != '-') {
+            usize eq = a.find('=');
+            std::string_view name = std::string_view(a).substr(1, eq == std::string::npos ? std::string::npos : eq - 1);
+            if (const OptionSpec* o = findLong(name); o && name.size() > 1 && o->kind != OptionKind::Flag) {
+                std::string value;
+                if (eq != std::string::npos)
+                    value = a.substr(eq + 1);
+                else if (i + 1 < argv.size())
+                    value = argv[++i];
+                else {
+                    Diagnostics::Get().Error(std::format("option '-{}' requires a value", name));
+                    return false;
+                }
+                if (!store(*o, std::move(value)))
+                    return false;
+                continue;
+            }
+        }
         if (a.size() > 1 && a[0] == '-' && !(a[1] >= '0' && a[1] <= '9')) {
             for (usize k = 1; k < a.size(); ++k) {
                 const OptionSpec* o = findShort(a[k]);
@@ -320,7 +338,7 @@ void App::PrintHelp() const {
     out += PaintOut(Theme::Accent, "<command>");
     out += PaintOut(Theme::Option, " [options]");
     out += "\n\n";
-    out += PaintOut(Theme::Heading, "Commands:\n");
+    out += PaintOut(Theme::Heading, "Commands:") + "\n";
     u32 width = 4;
     for (const CommandSpec& c : m_commands)
         if (!c.hidden)
@@ -338,7 +356,7 @@ void App::PrintHelp() const {
     out += PaintOut(Theme::Accent, "help");
     out.append(width - 4 + 3, ' ');
     out += "Show help for a command\n\n";
-    out += PaintOut(Theme::Heading, "Global options:\n");
+    out += PaintOut(Theme::Heading, "Global options:") + "\n";
     PrintOptions(out, m_globals);
     Out(out);
 }
@@ -365,7 +383,7 @@ void App::PrintCommandHelp(const CommandSpec& cmd) const {
     }
     if (!cmd.positionals.empty()) {
         out += '\n';
-        out += PaintOut(Theme::Heading, "Arguments:\n");
+        out += PaintOut(Theme::Heading, "Arguments:") + "\n";
         u32 width = 0;
         for (const PositionalSpec& p : cmd.positionals)
             width = std::max(width, u32(p.name.size() + 2));
@@ -380,12 +398,12 @@ void App::PrintCommandHelp(const CommandSpec& cmd) const {
     }
     if (!cmd.options.empty()) {
         out += '\n';
-        out += PaintOut(Theme::Heading, "Options:\n");
+        out += PaintOut(Theme::Heading, "Options:") + "\n";
         PrintOptions(out, cmd.options);
     }
     if (!cmd.examples.empty()) {
         out += '\n';
-        out += PaintOut(Theme::Heading, "Examples:\n");
+        out += PaintOut(Theme::Heading, "Examples:") + "\n";
         for (std::string_view e : cmd.examples)
             out += "  " + PaintOut(Theme::Muted, "$ ") + std::string(e) + "\n";
     }

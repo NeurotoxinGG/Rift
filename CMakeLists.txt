@@ -21,5 +21,6 @@ list(FILTER RIFT_SOURCES EXCLUDE REGEX "Source/Rift/Driver/.*")
 add_library(RiftCore STATIC ${RIFT_SOURCES})
 target_include_directories(RiftCore PUBLIC Source)
 
-add_executable(rift Source/Rift/Driver/Main.cpp)
+file(GLOB RIFT_DRIVER_SOURCES CONFIGURE_DEPENDS Source/Rift/Driver/*.cpp)
+add_executable(rift ${RIFT_DRIVER_SOURCES})
 target_link_libraries(rift PRIVATE RiftCore)

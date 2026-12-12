@@ -3,32 +3,61 @@
 #include "Rift/Support/File.h"
 
 #include <cstring>
+#include <filesystem>
 
 namespace Rift {
 
-bool ClassPath::AddJar(const std::string& path, std::string& error) {
+bool ClassPath::AddJar(const std::string& path, std::string& error, bool library) {
     auto zip = std::make_unique<ZipArchive>();
     if (!zip->Open(path)) {
         error = zip->Error();
         return false;
     }
-    m_jars.push_back(std::move(zip));
+    m_jars.push_back({std::move(zip), library});
     return true;
 }
 
-bool ClassPath::AddJImage(const std::string& path, std::string& error) {
+bool ClassPath::AddJImage(const std::string& path, std::string& error, bool library) {
     auto image = std::make_unique<JImage>();
     if (!image->Open(path)) {
         error = image->Error();
         return false;
     }
-    m_images.push_back(std::move(image));
+    m_images.push_back({std::move(image), library});
     return true;
 }
 
-bool ClassPath::AddDirectory(const std::string& path) {
-    m_directories.push_back(path);
+bool ClassPath::AddDirectory(const std::string& path, bool library) {
+    m_directories.push_back({path, library});
     return true;
+}
+
+void ClassPath::ForEachClassName(const std::function<void(std::string_view)>& f, bool includeLibrary) const {
+    for (const auto& [image, library] : m_images)
+        if (includeLibrary || !library)
+            image->ForEach([&](std::string_view n) {
+                if (n.ends_with(".class") && n != "module-info.class")
+                    f(n.substr(0, n.size() - 6));
+            });
+    for (const auto& [jar, library] : m_jars)
+        if (includeLibrary || !library)
+            for (const ZipEntry& e : jar->Entries())
+                if (e.name.size() > 6 && e.name.ends_with(".class") &&
+                    e.name.find("META-INF/") == std::string_view::npos && e.name != "module-info.class")
+                    f(e.name.substr(0, e.name.size() - 6));
+    for (const auto& [dir, library] : m_directories) {
+        if (!includeLibrary && library)
+            continue;
+        std::error_code ec;
+        for (auto it = std::filesystem::recursive_directory_iterator(dir, ec);
+             !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+            if (!it->is_regular_file() || it->path().extension() != ".class")
+                continue;
+            std::string rel = std::filesystem::relative(it->path(), dir).generic_string();
+            if (rel != "module-info.class")
+                f(std::string_view(rel).substr(0, rel.size() - 6));
+        }
+    }
 }
 
 const u8* ClassPath::Store(std::vector<u8>& bytes) {
@@ -45,17 +74,17 @@ const ClassFile* ClassPath::Load(Symbol name) {
     std::vector<u8> bytes;
     bool found = false;
     for (const auto& image : m_images)
-        if ((found = image->Read(file, bytes)))
+        if ((found = image.value->Read(file, bytes)))
             break;
     for (usize i = 0; !found && i < m_jars.size(); ++i) {
-        const auto& jar = m_jars[i];
+        const auto& jar = m_jars[i].value;
         if (const ZipEntry* e = jar->Find(file)) {
             found = jar->Extract(*e, bytes);
             break;
         }
     }
     for (usize i = 0; !found && i < m_directories.size(); ++i)
-        found = ReadFile(m_directories[i] + "/" + file, bytes);
+        found = ReadFile(m_directories[i].value + "/" + file, bytes);
     const ClassFile* cf = nullptr;
     m_lastError.clear();
     if (found) {
