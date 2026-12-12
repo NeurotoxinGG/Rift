@@ -1,6 +1,7 @@
 #include "Rift/Runtime/Natives.h"
 
 #include "Rift/ClassFile/ClassPath.h"
+#include "Rift/Lib/StdLib.h"
 #include "Rift/Runtime/NativeSupport.h"
 
 #include <cstdio>
@@ -19,6 +20,7 @@ Natives::Natives(Vm& vm) : m_vm(vm) {
     RegisterNioFsNatives(*this);
     RegisterManagementNatives(*this);
     RegisterNetNatives(*this);
+    Lib::RegisterStdLib(*this);
 }
 
 Natives::~Natives() = default;
