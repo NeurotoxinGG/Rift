@@ -5,6 +5,7 @@
 #include "Rift/Runtime/Interpreter.h"
 #include "Rift/Runtime/Vm.h"
 
+#include <cstdio>
 #include <deque>
 #include <map>
 #include <memory>
@@ -78,6 +79,7 @@ private:
     std::unordered_map<std::string_view, u32> m_imageIndex;
     std::vector<u8> m_imageTried; // by method id
     bool m_imageTrace = false;
+    FILE* m_record = nullptr; // RIFT_RECORD: methods run without image code, for a later build's --methods
 };
 
 } // namespace Rift::Runtime

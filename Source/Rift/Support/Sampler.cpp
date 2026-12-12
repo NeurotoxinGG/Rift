@@ -27,66 +27,34 @@ struct Sample {
 };
 std::vector<Sample>* g_samples = nullptr;
 HANDLE g_target = nullptr;
-volatile bool g_stop = false;
 HANDLE g_thread = nullptr;
-
-DWORD WINAPI Run(void*) {
-    timeBeginPeriod(1);
-    while (!g_stop) {
-        Sleep(1);
-        if (SuspendThread(g_target) == DWORD(-1))
-            break;
-        CONTEXT ctx{};
-        ctx.ContextFlags = CONTEXT_FULL;
-        if (GetThreadContext(g_target, &ctx)) {
-            Sample s{};
-            // Walk unwind data where it exists; generated code has none, so it ends the walk.
-            CONTEXT c = ctx;
-            for (s.n = 0; s.n < Depth && c.Rip; ++s.n) {
-                s.pc[s.n] = c.Rip;
-                DWORD64 base = 0;
-                RUNTIME_FUNCTION* f = RtlLookupFunctionEntry(c.Rip, &base, nullptr);
-                if (!f)
-                    break;
-                void* handler = nullptr;
-                DWORD64 frame = 0;
-                RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, f, &c, &handler, &frame, nullptr);
-            }
-            g_samples->push_back(s);
-        }
-        ResumeThread(g_target);
-    }
-    return 0;
-}
+volatile bool g_stop = false;
+volatile bool g_reported = false;
+SRWLOCK g_codeLock = SRWLOCK_INIT;
+std::map<DWORD64, std::pair<usize, std::string>>* g_code = nullptr;
 
 std::string Name(DWORD64 pc) {
     alignas(SYMBOL_INFO) char buf[sizeof(SYMBOL_INFO) + 256];
     auto* info = reinterpret_cast<SYMBOL_INFO*>(buf);
     info->SizeOfStruct = sizeof(SYMBOL_INFO);
     info->MaxNameLen = 255;
+    AcquireSRWLockShared(&g_codeLock);
+    auto it = g_code->upper_bound(pc);
+    bool found = it != g_code->begin() && pc < (--it)->first + it->second.first;
+    std::string code = found ? it->second.second : std::string();
+    ReleaseSRWLockShared(&g_codeLock);
+    if (found)
+        return code;
     DWORD64 disp = 0;
     if (SymFromAddr(GetCurrentProcess(), pc, &disp, info))
         return info->Name;
     return "[generated]";
 }
 
-} // namespace
-
-void StartSampler() {
-    if (!std::getenv("RIFT_SAMPLE") || g_thread)
+void Report() {
+    if (g_reported)
         return;
-    g_samples = new std::vector<Sample>();
-    g_samples->reserve(1 << 16);
-    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_target, 0, FALSE,
-                    DUPLICATE_SAME_ACCESS);
-    g_thread = CreateThread(nullptr, 0, Run, nullptr, 0, nullptr);
-}
-
-void SamplerReport() {
-    if (!g_thread)
-        return;
-    g_stop = true;
-    WaitForSingleObject(g_thread, INFINITE);
+    g_reported = true;
     SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
     SymInitialize(GetCurrentProcess(), nullptr, TRUE);
     std::map<DWORD64, std::string> names;
@@ -119,11 +87,82 @@ void SamplerReport() {
     };
     std::fprintf(stderr, "[sample] %zu samples\n", g_samples->size());
     top(self, "-- self", 30);
-    top(total, "-- inclusive", 40);
+    top(total, "-- inclusive", 50);
+    std::fflush(stderr);
+}
+
+DWORD WINAPI Run(void*) {
+    timeBeginPeriod(1);
+    // A value above 1 is how many seconds to sample before reporting on its own.
+    double seconds = std::atof(std::getenv("RIFT_SAMPLE"));
+    ULONGLONG until = seconds > 1 ? GetTickCount64() + ULONGLONG(seconds * 1000) : ~0ull;
+    while (!g_stop) {
+        Sleep(1);
+        if (GetTickCount64() >= until) {
+            Report();
+            return 0;
+        }
+        if (SuspendThread(g_target) == DWORD(-1))
+            break;
+        CONTEXT ctx{};
+        ctx.ContextFlags = CONTEXT_FULL;
+        if (GetThreadContext(g_target, &ctx)) {
+            Sample s{};
+            // Walk unwind data where it exists; generated code has none, so it ends the walk.
+            CONTEXT c = ctx;
+            for (s.n = 0; s.n < Depth && c.Rip; ++s.n) {
+                s.pc[s.n] = c.Rip;
+                DWORD64 base = 0;
+                RUNTIME_FUNCTION* f = RtlLookupFunctionEntry(c.Rip, &base, nullptr);
+                if (!f) {
+                    ++s.n;
+                    break;
+                }
+                void* handler = nullptr;
+                DWORD64 frame = 0;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, f, &c, &handler, &frame, nullptr);
+            }
+            g_samples->push_back(s);
+        }
+        ResumeThread(g_target);
+    }
+    return 0;
+}
+
+} // namespace
+
+void StartSampler() {
+    if (!std::getenv("RIFT_SAMPLE") || g_thread)
+        return;
+    g_samples = new std::vector<Sample>();
+    g_samples->reserve(1 << 16);
+    g_code = new std::map<DWORD64, std::pair<usize, std::string>>();
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_target, 0, FALSE,
+                    DUPLICATE_SAME_ACCESS);
+    g_thread = CreateThread(nullptr, 0, Run, nullptr, 0, nullptr);
+}
+
+void SamplerReport() {
+    if (!g_thread)
+        return;
+    g_stop = true;
+    WaitForSingleObject(g_thread, INFINITE);
+    Report();
+}
+bool Sampling() { return g_code != nullptr; }
+
+void SamplerNameCode(const void* start, usize size, std::string name) {
+    if (!g_code)
+        return;
+    AcquireSRWLockExclusive(&g_codeLock);
+    (*g_code)[DWORD64(start)] = {size, std::move(name)};
+    ReleaseSRWLockExclusive(&g_codeLock);
 }
 #else
 void StartSampler() {}
 void SamplerReport() {}
+bool Sampling() { return false; }
+void SamplerNameCode(const void*, usize, std::string) {}
 #endif
 
 } // namespace Rift

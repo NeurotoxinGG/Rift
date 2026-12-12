@@ -21,6 +21,7 @@
 #include "Rift/Runtime/Image.h"
 #include "Rift/Runtime/Interpreter.h"
 #include "Rift/Runtime/Natives.h"
+#include "Rift/Support/Sampler.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1725,6 +1726,8 @@ Jit::Jit(Vm& vm) : m_vm(vm) {
         VirtualAlloc(nullptr, TableSize * sizeof(JitEntry), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     if (const char* e = std::getenv("RIFT_JIT"))
         m_options.enabled = std::string_view(e) != "0";
+    if (const char* e = std::getenv("RIFT_RECORD"))
+        m_record = std::fopen(e, "a");
     if (const char* e = std::getenv("RIFT_JIT_THRESHOLD"))
         m_options.threshold = u32(std::strtoul(e, nullptr, 10));
     if (const char* e = std::getenv("RIFT_JIT_LIMIT"))
@@ -1871,6 +1874,8 @@ JitEntry Jit::Compile(VmThread& t, JMethod* m) {
     void* entry = m_heap.Install(code);
     if (!entry)
         return nullptr;
+    if (Sampling())
+        SamplerNameCode(entry, code.size(), name);
     ++m_compiled;
     m_codeBytes += code.size();
     if (m_options.trace)
@@ -2020,16 +2025,22 @@ void Jit::AddImage(Image image, std::vector<u8> bytes) {
 }
 
 JitEntry Jit::FromImage(VmThread& t, JMethod* m) {
-    if (m_imageIndex.empty() || m->id >= TableSize)
+    if ((m_imageIndex.empty() && !m_record) || m->id >= TableSize)
         return nullptr;
     if (m_imageTried.size() <= m->id)
         m_imageTried.resize(usize(m->id) + 4096, 0);
     if (m_imageTried[m->id])
         return nullptr;
     m_imageTried[m->id] = 1;
-    auto it = m_imageIndex.find(MethodName(m_vm, m));
-    if (it == m_imageIndex.end())
+    std::string name = MethodName(m_vm, m);
+    auto it = m_imageIndex.find(name);
+    if (it == m_imageIndex.end()) {
+        if (m_record) {
+            std::fprintf(m_record, "%s\n", name.c_str());
+            std::fflush(m_record);
+        }
         return nullptr;
+    }
     std::string err;
     Object* pending = t.exception;
     t.exception = nullptr;
@@ -2095,6 +2106,8 @@ bool Jit::Install(VmThread& t, const ImageMethod& im, std::string& err) {
         return false;
     }
     m_table[m->id] = reinterpret_cast<JitEntry>(entry);
+    if (Sampling())
+        SamplerNameCode(entry, code.size(), im.key);
     ++m_compiled;
     m_codeBytes += code.size();
     return true;

@@ -209,14 +209,18 @@ Object* Heap::ObjectContaining(const void* p, bool youngOnly) const {
     if (i >= m_highWater)
         return nullptr;
     Kind kind = m_regions[i].kind;
-    if (youngOnly ? kind != Kind::Young : kind == Kind::Free)
+    if (kind == Kind::Free)
         return nullptr;
-    if (kind == Kind::LargeTail || kind == Kind::Large) {
+    if (kind == Kind::LargeTail || kind == Kind::Large || kind == Kind::YoungLarge) {
         while (m_regions[i].kind == Kind::LargeTail)
             --i;
+        if (youngOnly && m_regions[i].kind != Kind::YoungLarge)
+            return nullptr;
         auto* o = reinterpret_cast<Object*>(m_regions[i].base);
         return o->klass ? o : nullptr;
     }
+    if (youngOnly && kind != Kind::Young)
+        return nullptr;
     u8* s = StartBefore(m_regions[i], static_cast<const u8*>(p));
     if (!s)
         return nullptr;
@@ -282,7 +286,7 @@ void Heap::Remember(Object** slot) {
     if (i >= m_highWater)
         return;
     Kind k = m_regions[i].kind;
-    if (k == Kind::Old || k == Kind::Large || k == Kind::LargeTail)
+    if (k == Kind::Old || k == Kind::Large || k == Kind::LargeTail || k == Kind::YoungLarge)
         m_rememberedNext.push_back(reinterpret_cast<u8*>(reinterpret_cast<uintptr_t>(slot) & ~uintptr_t(VM::PageSize - 1)));
 }
 
@@ -296,10 +300,14 @@ void* Heap::Allocate(usize bytes) {
     bytes = (bytes + 7) & ~usize(7);
     if (m_permanentDepth && bytes < LargeObjectSize)
         return AllocatePermanent(bytes);
+    if (bytes >= LargeObjectSize) {
+        // Large objects count against the nursery, so the scavenge that follows frees those that died young.
+        if (m_used + bytes >= m_nextCollection && !m_collecting)
+            CollectYoung();
+        return AllocateLarge(bytes, true);
+    }
     if (m_oldUsed + bytes >= m_oldTrigger && !m_collecting)
         CollectFull();
-    if (bytes >= LargeObjectSize)
-        return AllocateLarge(bytes);
     if (m_used + bytes >= m_nextCollection && !m_collecting)
         CollectYoung();
     if (Used() + bytes > m_limit && !m_collecting) {
@@ -335,7 +343,7 @@ void* Heap::Allocate(usize bytes) {
 void* Heap::AllocateTenured(usize bytes) {
     bytes = (bytes + 7) & ~usize(7);
     if (bytes >= LargeObjectSize)
-        return AllocateLarge(bytes);
+        return AllocateLarge(bytes, false);
     if (Used() + bytes > m_limit && !m_collecting)
         CollectFull();
     return AllocateOld(bytes, true);
@@ -406,7 +414,8 @@ void* Heap::AllocateOld(usize bytes, bool zero) {
     return p;
 }
 
-void* Heap::AllocateLarge(usize bytes) {
+void* Heap::AllocateLarge(usize bytes, bool young) {
+    young = young && !m_collecting;
     if (!m_collecting && Used() + bytes > m_limit)
         CollectFull();
     if (Used() + bytes > m_limit + (usize(64) << 20))
@@ -433,12 +442,17 @@ void* Heap::AllocateLarge(usize bytes) {
         if (!r.zeroed)
             std::memset(r.base, 0, std::min(RegionSize, bytes - (usize(i - first) << RegionShift)));
         r.zeroed = false;
-        r.kind = i == first ? Kind::Large : Kind::LargeTail;
+        r.kind = i != first ? Kind::LargeTail : young ? Kind::YoungLarge : Kind::Large;
         r.span = i == first ? span : 0;
     }
     u8* p = m_regions[first].base;
     SetStart(p);
-    m_oldUsed += usize(span) << RegionShift;
+    if (young) {
+        m_youngLarge.push_back(first);
+        m_used += usize(span) << RegionShift;
+    } else {
+        m_oldUsed += usize(span) << RegionShift;
+    }
     return p;
 }
 
@@ -552,6 +566,12 @@ void Heap::Evacuate(Object*& slot) {
     }
     if (f & (PinnedBit | TenuredBit))
         return;
+    if (m_regions[IndexOf(o)].kind == Kind::YoungLarge) {
+        // Kept in place: marked like a pinned object and scanned once.
+        PinYoung(o);
+        m_queue.push_back(o);
+        return;
+    }
     usize size = SizeOf(o);
     u32 age = (f & AgeMask) >> AgeShift;
     Object* n = nullptr;
@@ -749,6 +769,18 @@ void Heap::Scavenge(bool promoteAll) {
     });
 
     usize pinned = m_pinnedNow.size();
+    for (u32 i : m_youngLarge) {
+        Region& r = m_regions[i];
+        if (reinterpret_cast<Object*>(r.base)->flags & PinnedBit) {
+            r.kind = Kind::Large;
+            r.pinned = false;
+            m_oldUsed += usize(r.span) << RegionShift;
+        } else {
+            for (u32 j = i, end = i + r.span; j < end; ++j)
+                FreeRegion(m_regions[j]);
+        }
+    }
+    m_youngLarge.clear();
     for (u32 i : from)
         if (RetireNurseryRegion(m_regions[i], false))
             m_young.push_back(i);
@@ -1022,7 +1054,7 @@ void Heap::CollectFull() {
 template <typename F> void Heap::ForEachLiveObject(F&& f) {
     for (u32 i = 0; i < m_highWater; ++i) {
         Region& r = m_regions[i];
-        if (r.kind == Kind::Large) {
+        if (r.kind == Kind::Large || r.kind == Kind::YoungLarge) {
             f(reinterpret_cast<Object*>(r.base));
             continue;
         }
@@ -1142,7 +1174,7 @@ void Heap::Verify(const char* when) {
     for (u32 i = 0; i < m_highWater; ++i) {
         Region& r = m_regions[i];
         bool old = r.kind == Kind::Old || r.kind == Kind::Large;
-        if (!old && r.kind != Kind::Young)
+        if (!old && r.kind != Kind::Young && r.kind != Kind::YoungLarge)
             continue;
         for (usize w = 0; w < WordsPerRegion; ++w)
             for (u64 bits = r.starts[w]; bits; bits &= bits - 1) {

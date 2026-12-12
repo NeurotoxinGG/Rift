@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <format>
 #include <fstream>
+#include <unordered_set>
 
 namespace Rift::Driver {
 
@@ -57,6 +58,28 @@ int Build(const Args& args) {
             symbols.Str(m->method->name) != "<clinit>")
             methods.push_back(m->method);
     std::vector<JClass*> instantiated(pta.Instantiated().begin(), pta.Instantiated().end());
+    // Methods a training run reached that the analysis does not see, such as reflective calls.
+    std::unordered_set<JMethod*> chosen(methods.begin(), methods.end());
+    for (std::string_view file : args.List("methods")) {
+        std::ifstream in{std::string(file)};
+        if (!in) {
+            Diagnostics::Get().Error("cannot read " + std::string(file));
+            return 1;
+        }
+        for (std::string line; std::getline(in, line);) {
+            usize paren = line.find('(');
+            usize dot = line.rfind('.', paren);
+            if (paren == std::string::npos || dot == std::string::npos)
+                continue;
+            JClass* c = universe.Lookup(std::string_view(line).substr(0, dot));
+            JMethod* m = c ? c->DeclaredMethod(symbols.Intern(std::string_view(line).substr(dot + 1, paren - dot - 1)),
+                                               symbols.Intern(std::string_view(line).substr(paren)))
+                           : nullptr;
+            if (m && m->info && m->info->code && !m->IsNative() && !m->IsAbstract() &&
+                symbols.Str(m->name) != "<clinit>" && chosen.insert(m).second)
+                methods.push_back(m);
+        }
+    }
 
     Runtime::Vm vm(universe, cp, entries);
     return vm.RunTask([&](Runtime::VmThread& t) {

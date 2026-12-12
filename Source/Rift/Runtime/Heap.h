@@ -77,7 +77,9 @@ public:
 private:
     // Survivor: a nursery region receiving survivors during a scavenge; it becomes Young afterwards.
     // Evacuating: an old region being compacted away during a full collection.
-    enum class Kind : u8 { Free, Young, Survivor, Old, Large, LargeTail, Evacuating };
+    // YoungLarge heads a large object allocated since the last scavenge: one the scavenge reaches becomes Large,
+    // and one it does not is freed without waiting for a full collection.
+    enum class Kind : u8 { Free, Young, Survivor, Old, Large, LargeTail, Evacuating, YoungLarge };
     struct Range {
         u8* begin;
         u8* end;
@@ -102,7 +104,7 @@ private:
     }
     bool IsYoung(const Object* o) const {
         u32 i = IndexOf(o);
-        return i != ~0u && m_regions[i].kind == Kind::Young;
+        return i != ~0u && (m_regions[i].kind == Kind::Young || m_regions[i].kind == Kind::YoungLarge);
     }
     usize Bit(const u8* p) const { return usize(p - m_base) >> 3; }
     void SetStart(const u8* p) { m_starts[Bit(p) >> 6] |= u64(1) << (Bit(p) & 63); }
@@ -124,7 +126,7 @@ private:
     void* AllocateOld(usize bytes, bool zero);
     void* AllocatePermanent(usize bytes);
     bool RefillOld(usize bytes);
-    void* AllocateLarge(usize bytes);
+    void* AllocateLarge(usize bytes, bool young);
     void ResetOldAllocator();
 
     void ScanThreads(const std::function<void(const void*)>& f);
@@ -203,6 +205,7 @@ private:
     usize m_committed = 0;
     usize m_limit;
     u32 m_growth = 150;
+    std::vector<u32> m_youngLarge; // heads of YoungLarge regions
     u32 m_collections = 0;
     u32 m_youngCollections = 0;
     bool m_collecting = false;
