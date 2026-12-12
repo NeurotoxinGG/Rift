@@ -2063,31 +2063,45 @@ std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot,
         Opt::Inline(*g, io);
         if (Opt::Intrinsify(*g).calls)
             Opt::Optimize(*g, st);
+    check("Intrinsify");
     }
     if (m_options.escapeAnalysis && Opt::ScalarReplace(*g).allocations)
         Opt::Optimize(*g, st);
+    check("ScalarReplace");
     if (Opt::MemoryStats ms = Opt::OptimizeMemory(*g); ms.boundsChecksRemoved || ms.loadsForwarded)
         Opt::Optimize(*g, st);
+    check("OptimizeMemory");
     if (Opt::IfConvert(*g).converted)
         Opt::Optimize(*g, st);
+    check("IfConvert");
     if (Opt::LicmStats ls = Opt::OptimizeLoops(*g); ls.hoisted || ls.promoted)
         Opt::Optimize(*g, st);
+    check("OptimizeLoops");
     if (Opt::ModuloInductions(*g))
         Opt::Optimize(*g, st);
+    check("ModuloInductions");
     if (m_options.vectorize && R6::Target().avx2 && Opt::Vectorize(*g).loops)
         Opt::Optimize(*g, st);
+    check("Vectorize");
     if (m_options.unroll && Opt::UnrollLoops(*g).loops)
         Opt::Optimize(*g, st);
+    check("UnrollLoops");
     if (Opt::WidenStats ws = Opt::WidenConversions(*g); ws.conversions || ws.distributed)
         Opt::Optimize(*g, st);
+    check("WidenConversions");
     if (Opt::LinearizeSums(*g))
         Opt::Optimize(*g, st);
+    check("LinearizeSums");
     if (Opt::Reassociate(*g).trees)
         Opt::Optimize(*g, st);
+    check("Reassociate");
     if (Opt::ReduceConstantDivision(*g))
         Opt::Optimize(*g, st);
+    check("ReduceConstantDivision");
     if (Opt::MemoryStats ms = Opt::OptimizeMemory(*g); ms.boundsChecksRemoved || ms.loadsForwarded)
         Opt::Optimize(*g, st);
+    check("OptimizeMemory");
+    check("the pipeline");
     return g;
 }
 
