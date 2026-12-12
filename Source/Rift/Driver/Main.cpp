@@ -2,6 +2,13 @@
 #include "Rift/Cli/Diagnostics.h"
 #include "Rift/Driver/Commands.h"
 
+#include <cstdlib>
+
+#ifdef _WIN32
+#include <crtdbg.h>
+#include <windows.h>
+#endif
+
 namespace {
 
 constexpr std::string_view ColorChoices[] = {"auto", "always", "never"};
@@ -9,6 +16,14 @@ constexpr std::string_view ColorChoices[] = {"auto", "always", "never"};
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+    for (int kind : {_CRT_WARN, _CRT_ERROR, _CRT_ASSERT}) {
+        _CrtSetReportMode(kind, _CRTDBG_MODE_FILE);
+        _CrtSetReportFile(kind, _CRTDBG_FILE_STDERR);
+    }
+#endif
     using namespace Rift::Cli;
     App app("rift", "0.1.0", "Ahead-of-time compiler for Java bytecode");
     app.AddGlobal({.name = "color", .kind = OptionKind::Value, .valueName = "when", .help = "Colorize output",
