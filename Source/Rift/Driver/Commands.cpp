@@ -6,6 +6,7 @@
 #include "Rift/ClassFile/ClassPath.h"
 #include "Rift/ClassFile/Opcodes.h"
 #include "Rift/Driver/AnalyzeCommand.h"
+#include "Rift/Driver/RunCommand.h"
 #include "Rift/Driver/ClassPathOptions.h"
 #include "Rift/Driver/Highlight.h"
 #include "Rift/HIR/GraphBuilder.h"
@@ -408,6 +409,14 @@ void RegisterCommands(App& app) {
              .positionals = {{.name = "main", .help = "Main class, e.g. net.minecraft.client.main.Main"}},
              .examples = {"rift analyze -cp Out/Smoke Hello", "rift analyze @Out/mc.args net.minecraft.client.main.Main"},
              .run = Analyze});
+    app.Add({.name = "run",
+             .summary = "Run a program on the Rift runtime",
+             .options = WithClassPath({}),
+             .positionals = {{.name = "main", .help = "Main class"}},
+             .examples = {"rift run -cp Out/Smoke Hello",
+                          "rift run @Out/mc.args net.minecraft.client.main.Main -- --version 1.8.9"},
+             .run = Run,
+             .acceptsRest = true});
 }
 
 } // namespace Rift::Driver
