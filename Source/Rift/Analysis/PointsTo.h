@@ -42,6 +42,11 @@ struct PointsToStats {
     u32 polymorphic = 0;
 };
 
+struct ApplyStats {
+    u32 devirtualized = 0;
+    u32 stampsTightened = 0;
+};
+
 // Context-insensitive, field-based type-flow analysis over HIR that discovers reachable code.
 class PointsTo {
 public:
@@ -58,6 +63,8 @@ public:
     std::span<JClass* const> Instantiated() const;
     std::span<JMethod* const> ReachedNatives() const;
     std::span<const u32> TypesOf(const ReachableMethod& m, HIR::ValueId v) const;
+    // Rewrites the reachable graphs with the results: direct calls and exact stamps.
+    ApplyStats Apply();
     const std::vector<std::string>& Errors() const;
 
 private:

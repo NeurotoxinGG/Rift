@@ -425,8 +425,11 @@ std::optional<bool> Canonicalizer::InstanceOfResult(ValueId obj, JClass* c) cons
         return std::nullopt;
     if (st.IsNonNull() && m_u.IsAssignable(st.klass, c))
         return true;
-    if (st.IsExact())
-        return st.IsNonNull() && m_u.IsAssignable(st.klass, c) ? std::optional<bool>(true) : std::optional<bool>(false);
+    if (st.IsExact()) {
+        if (!m_u.IsAssignable(st.klass, c))
+            return false;
+        return st.IsNonNull() ? std::optional<bool>(true) : std::nullopt;
+    }
     if (!c->IsInterface() && !st.klass->IsInterface() && !st.klass->IsArray() && !c->IsArray() &&
         !m_u.IsSubclassOf(st.klass, c) && !m_u.IsSubclassOf(c, st.klass))
         return false;

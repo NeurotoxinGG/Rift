@@ -402,7 +402,9 @@ void RegisterCommands(App& app) {
     app.Add({.name = "analyze",
              .summary = "Find all code reachable from a main class with points-to analysis",
              .options = WithClassPath({{.name = "natives", .help = "List the reachable native methods"},
-                                       {.name = "no-runtime-roots", .help = "Only analyze from main"}}),
+                                       {.name = "no-runtime-roots", .help = "Only analyze from main"},
+                                       {.name = "opt", .shortName = 'O',
+                                        .help = "Apply the results and reoptimize every reachable method"}}),
              .positionals = {{.name = "main", .help = "Main class, e.g. net.minecraft.client.main.Main"}},
              .examples = {"rift analyze -cp Out/Smoke Hello", "rift analyze @Out/mc.args net.minecraft.client.main.Main"},
              .run = Analyze});

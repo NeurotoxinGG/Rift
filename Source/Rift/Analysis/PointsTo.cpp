@@ -43,6 +43,8 @@ struct CallSite {
     std::vector<u32> args;
     u32 result;
     std::vector<JMethod*> targets;
+    ReachableMethod* method;
+    ValueId value;
 };
 
 bool IsRefArray(const JClass* c) { return c->IsArray() && c->component && !c->component->isPrimitive; }
@@ -383,8 +385,9 @@ struct PointsTo::State {
             AddEdge(Declared(u.FromDescriptor(MethodDescIterator(desc).Return().text)), result);
     }
 
-    void VirtualCall(JMethod* resolved, std::vector<u32> args, u32 result) {
-        calls.push_back({resolved, std::move(args), result, {}});
+    void VirtualCall(JMethod* resolved, std::vector<u32> args, u32 result, ReachableMethod* in = nullptr,
+                     ValueId value = NoIndex) {
+        calls.push_back({resolved, std::move(args), result, {}, in, value});
         u32 s = NewSite(SiteKind::Virtual, u32(calls.size() - 1));
         Observe(calls.back().args[0], s);
     }
@@ -595,7 +598,7 @@ void PointsTo::State::Process(ReachableMethod& rm) {
                     if (target->IsPrivate())
                         LinkDirect(target, args, result, false, nullptr);
                     else
-                        VirtualCall(target, std::move(args), result);
+                        VirtualCall(target, std::move(args), result, &rm, v);
                 } else {
                     LinkDirect(target, args, result, false, nullptr);
                 }
@@ -740,6 +743,38 @@ void PointsTo::AddRuntimeRoots() {
             for (JMethod& m : c->methods)
                 if (s.sym.Str(m.name) == name)
                     AddRoot(&m);
+}
+
+ApplyStats PointsTo::Apply() {
+    State& s = *m_s;
+    ApplyStats st;
+    for (const CallSite& c : s.calls) {
+        if (!c.method || !c.method->graph || c.targets.size() != 1)
+            continue;
+        Value& x = c.method->graph->V(c.value);
+        if (x.op != Op::InvokeVirtual && x.op != Op::InvokeInterface)
+            continue;
+        x.op = Op::InvokeSpecial;
+        x.aux = u64(c.targets[0]);
+        ++st.devirtualized;
+    }
+    for (const auto& rm : s.methods) {
+        if (!rm->graph)
+            continue;
+        Graph& g = *rm->graph;
+        for (ValueId v = 0; v < rm->nodeOf.size(); ++v) {
+            u32 n = s.Rep(rm->nodeOf[v]);
+            if (n == NoIndex || s.nodes[n].isCone || s.nodes[n].types.size() != 1 || g.V(v).op == Op::Nop)
+                continue;
+            Stamp& stamp = g.StampOf(v);
+            if (stamp.IsExact())
+                continue;
+            stamp.klass = s.ClassOf(s.nodes[n].types[0]);
+            stamp.flags |= Stamp::Exact;
+            ++st.stampsTightened;
+        }
+    }
+    return st;
 }
 
 void PointsTo::Run(const std::function<void(const PointsToStats&)>& progress) { m_s->Run(progress); }

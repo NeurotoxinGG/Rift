@@ -6,6 +6,8 @@
 #include "Rift/Cli/Progress.h"
 #include "Rift/ClassFile/ClassPath.h"
 #include "Rift/Driver/ClassPathOptions.h"
+#include "Rift/HIR/Verifier.h"
+#include "Rift/Opt/Pipeline.h"
 #include "Rift/Universe/Universe.h"
 
 #include <algorithm>
@@ -53,6 +55,25 @@ int Analyze(const Args& args) {
         progress.Stop();
     }
     auto s = pta.Stats();
+    Analysis::ApplyStats applied;
+    u64 after = 0;
+    if (args.Has("opt")) {
+        applied = pta.Apply();
+        Opt::PipelineStats ps;
+        for (const auto& m : pta.Methods())
+            if (m->graph)
+                Opt::Optimize(*m->graph, ps);
+        for (const auto& m : pta.Methods())
+            if (m->graph) {
+                std::vector<std::string> errors;
+                if (!HIR::Verify(*m->graph, errors))
+                    Diagnostics::Get().Error(std::format("verifier failed for {}.{}: {}", symbols.Str(m->method->owner->name),
+                                                         symbols.Str(m->method->name), errors[0]));
+                for (HIR::BlockId b = 0; b < m->graph->BlockCount(); ++b)
+                    if (!m->graph->B(b).dead)
+                        m->graph->ForEachValue(b, [&](HIR::ValueId) { ++after; });
+            }
+    }
     if (args.Has("natives")) {
         std::vector<std::string> names;
         for (JMethod* m : pta.ReachedNatives())
@@ -92,6 +113,11 @@ int Analyze(const Args& args) {
         t.Row({"  monomorphic", pct(s.monomorphic)});
         t.Row({"  bimorphic", pct(s.bimorphic)});
         t.Row({"  polymorphic", pct(s.polymorphic)});
+        if (args.Has("opt")) {
+            t.Row({"devirtualized", FormatCount(applied.devirtualized)});
+            t.Row({"exact stamps", FormatCount(applied.stampsTightened)});
+            t.Row({"values after opt", FormatCount(after)});
+        }
         t.Row({"time", FormatDuration(secs)});
         t.Print();
     }
