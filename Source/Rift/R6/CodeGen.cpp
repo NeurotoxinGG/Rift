@@ -138,6 +138,11 @@ private:
     std::vector<u32> m_blockStart, m_blockEnd;
     std::vector<u32> m_uses;
     std::vector<u32> m_start, m_end;
+    // Live ranges per value, sorted and disjoint: a value holds its location only inside them, so a register is free
+    // in the holes, such as the hot code between a definition and its uses in cold blocks laid out at the end.
+    std::vector<std::vector<std::pair<u32, u32>>> m_ranges;
+    std::vector<BlockId> m_defBlock;
+    bool Overlaps(ValueId a, ValueId v) const;
     std::vector<Loc> m_loc;
     std::vector<std::pair<u32, u64>> m_clobbers; // position -> gpr mask | xmm mask << 32
     std::vector<Label> m_labels;
@@ -210,15 +215,19 @@ void Gen::Number() {
     m_blockStart.assign(F.BlockCount(), 0);
     m_blockEnd.assign(F.BlockCount(), 0);
     m_uses.assign(F.InstCount(), 0);
+    m_defBlock.assign(F.InstCount(), None);
     u32 p = 2;
     for (BlockId b : m_order) {
         const Block& blk = F.B(b);
         m_blockStart[b] = p;
-        for (ValueId v : blk.params)
+        for (ValueId v : blk.params) {
             m_pos[v] = p;
+            m_defBlock[v] = b;
+        }
         p += 2;
         for (ValueId v : blk.insts) {
             m_pos[v] = p;
+            m_defBlock[v] = b;
             p += 2;
             for (u32 i = 0; i < F.OperandCount(v); ++i)
                 ++m_uses[F.Operand(v, i)];
@@ -283,32 +292,76 @@ void Gen::Liveness() {
     }
     m_start.assign(n, 0);
     m_end.assign(n, 0);
-    for (ValueId v = 0; v < n; ++v)
-        m_start[v] = m_end[v] = m_pos[v];
+    m_ranges.assign(n, {});
+    // Per block, a value is live from its definition (or the block start) to its last use (or past the end when it
+    // is live out). Blocks may be laid out before the definitions they use (rotated loops); that falls out naturally.
+    std::vector<u32> last(n, 0);
+    std::vector<ValueId> touched;
     for (BlockId b : m_order) {
         const Block& blk = F.B(b);
-        for (u32 w = 0; w < words; ++w)
-            for (u64 bits = liveOut[usize(b) * words + w]; bits; bits &= bits - 1) {
-                ValueId v = w * 64 + u32(std::countr_zero(bits));
-                m_end[v] = std::max(m_end[v], m_blockEnd[b] + 1);
-            }
-        // Blocks may be laid out before the definitions they use (rotated loops): cover them from their start.
-        for (u32 w = 0; w < words; ++w)
-            for (u64 bits = liveIn[usize(b) * words + w]; bits; bits &= bits - 1) {
-                ValueId v = w * 64 + u32(std::countr_zero(bits));
-                m_start[v] = std::min(m_start[v], m_blockStart[b]);
-            }
-        for (ValueId v : blk.insts)
-            for (u32 i = 0; i < F.OperandCount(v); ++i) {
-                ValueId o = F.Operand(v, i);
-                m_end[o] = std::max(m_end[o], m_pos[v]);
-            }
+        auto touch = [&](ValueId o, u32 p) {
+            if (!Needed(o))
+                return;
+            if (!last[o])
+                touched.push_back(o);
+            last[o] = std::max(last[o], p);
+        };
+        for (ValueId v : blk.params)
+            touch(v, m_pos[v]);
+        for (ValueId v : blk.insts) {
+            for (u32 i = 0; i < F.OperandCount(v); ++i)
+                touch(F.Operand(v, i), m_pos[v]);
+            touch(v, m_pos[v]);
+        }
         for (const Succ& s : blk.succs)
-            for (u32 i = 0; i < s.argCount; ++i) {
-                ValueId o = F.EdgeArg(s, i);
-                m_end[o] = std::max(m_end[o], m_blockEnd[b]);
-            }
+            for (u32 i = 0; i < s.argCount; ++i)
+                touch(F.EdgeArg(s, i), m_blockEnd[b]);
+        for (u32 w = 0; w < words; ++w)
+            for (u64 bits = liveOut[usize(b) * words + w]; bits; bits &= bits - 1)
+                touch(w * 64 + u32(std::countr_zero(bits)), m_blockEnd[b] + 1);
+        for (ValueId o : touched) {
+            u32 lo = m_defBlock[o] == b ? m_pos[o] : m_blockStart[b];
+            auto& r = m_ranges[o];
+            if (!r.empty() && lo <= r.back().second + 2)
+                r.back().second = std::max(r.back().second, last[o]);
+            else
+                r.push_back({lo, last[o]});
+            last[o] = 0;
+        }
+        touched.clear();
     }
+    for (ValueId v = 0; v < n; ++v) {
+        if (m_ranges[v].empty()) {
+            m_start[v] = m_end[v] = m_pos[v];
+        } else {
+            m_start[v] = m_ranges[v].front().first;
+            m_end[v] = m_ranges[v].back().second;
+        }
+    }
+}
+
+// Whether a and v are live at the same time. An operand whose range ends at the instruction defining the other may
+// hand over its register, except to a block parameter, whose value arrives by an edge move.
+bool Gen::Overlaps(ValueId a, ValueId v) const {
+    const auto& ra = m_ranges[a];
+    const auto& rv = m_ranges[v];
+    usize i = 0, j = 0;
+    while (i < ra.size() && j < rv.size()) {
+        auto [alo, ahi] = ra[i];
+        auto [vlo, vhi] = rv[j];
+        if (ahi < vlo) {
+            ++i;
+        } else if (vhi < alo) {
+            ++j;
+        } else if (ahi == vlo && vlo == m_pos[v] && F.I(v).op != Op::Param && alo < vlo) {
+            ++i;
+        } else if (vhi == alo && alo == m_pos[a] && F.I(a).op != Op::Param && vlo < alo) {
+            ++j;
+        } else {
+            return true;
+        }
+    }
+    return false;
 }
 
 void Gen::Allocate() {
@@ -343,9 +396,11 @@ void Gen::Allocate() {
     std::stable_sort(order.begin(), order.end(), [&](ValueId a, ValueId b) { return m_start[a] < m_start[b]; });
     auto forbidden = [&](ValueId v) {
         u64 mask = 0;
-        auto it = std::upper_bound(m_clobbers.begin(), m_clobbers.end(), std::pair<u32, u64>{m_start[v], ~0ull});
-        for (; it != m_clobbers.end() && it->first < m_end[v]; ++it)
-            mask |= it->second;
+        for (auto [lo, hi] : m_ranges[v]) {
+            auto it = std::upper_bound(m_clobbers.begin(), m_clobbers.end(), std::pair<u32, u64>{lo, ~0ull});
+            for (; it != m_clobbers.end() && it->first < hi; ++it)
+                mask |= it->second;
+        }
         return mask;
     };
     // Values that would rather share a register: edge arguments and their parameters, results and first operands.
@@ -368,21 +423,19 @@ void Gen::Allocate() {
         }
     }
     std::vector<ValueId> active;
-    std::vector<ValueId> owner(32, None);
     auto spill = [&](ValueId v) { m_loc[v] = Loc{Loc::Stack, 0, i32(m_spillSlots++ * 8)}; };
     for (ValueId v : order) {
         bool fp = IsFloat(F.I(v).ty);
-        for (usize i = 0; i < active.size();) {
-            // An operand that dies at this value's own instruction may hand over its register.
-            ValueId a = active[i];
-            if (m_end[a] < m_start[v] || (m_end[a] == m_start[v] && F.I(v).op != Op::Param)) {
-                const Loc& l = m_loc[active[i]];
-                owner[(l.kind == Loc::Fp ? 16 : 0) + l.reg] = None;
-                active[i] = active.back();
-                active.pop_back();
-            } else {
-                ++i;
-            }
+        std::erase_if(active, [&](ValueId a) { return m_end[a] < m_start[v]; });
+        // Registers held by values live at the same time as v, and how many such values hold each.
+        u32 busy = 0;
+        u8 holders[16] = {};
+        for (ValueId a : active) {
+            const Loc& l = m_loc[a];
+            if ((l.kind == Loc::Fp) != fp || !Overlaps(a, v))
+                continue;
+            busy |= 1u << l.reg;
+            ++holders[l.reg];
         }
         u64 bad = forbidden(v);
         u32 badMask = fp ? u32(bad >> 32) : u32(bad);
@@ -392,7 +445,7 @@ void Gen::Allocate() {
             if ((l.kind == Loc::Fp) != fp || (l.kind != Loc::Gp && l.kind != Loc::Fp))
                 continue;
             u32 r = l.reg;
-            if (!(badMask >> r & 1) && owner[(fp ? 16 : 0) + r] == None && (!fp || (XmmAllocatable >> r & 1))) {
+            if (!((badMask | busy) >> r & 1) && (!fp || (XmmAllocatable >> r & 1))) {
                 pick = i32(r);
                 break;
             }
@@ -400,7 +453,7 @@ void Gen::Allocate() {
         if (pick >= 0) {
         } else if (fp) {
             for (u32 r = 0; r < 14; ++r)
-                if (!(badMask >> r & 1) && owner[16 + r] == None && (XmmAllocatable >> r & 1)) {
+                if (!((badMask | busy) >> r & 1) && (XmmAllocatable >> r & 1)) {
                     // Prefer volatile registers for intervals that cross no call.
                     pick = i32(r);
                     break;
@@ -408,18 +461,18 @@ void Gen::Allocate() {
         } else {
             for (Gpr g : GprOrder) {
                 u32 r = u32(g);
-                if (!(badMask >> r & 1) && owner[r] == None) {
+                if (!((badMask | busy) >> r & 1)) {
                     pick = i32(r);
                     break;
                 }
             }
         }
         if (pick < 0) {
-            // Steal from the active interval that ends last, if it outlives this one.
+            // Steal from the overlapping value that ends last, if it outlives this one and alone holds its register.
             ValueId victim = None;
             for (ValueId a : active) {
                 const Loc& l = m_loc[a];
-                if ((l.kind == Loc::Fp) != fp || (badMask >> l.reg & 1))
+                if ((l.kind == Loc::Fp) != fp || (badMask >> l.reg & 1) || holders[l.reg] != 1 || !Overlaps(a, v))
                     continue;
                 if (victim == None || m_end[a] > m_end[victim])
                     victim = a;
@@ -434,7 +487,6 @@ void Gen::Allocate() {
             }
         }
         m_loc[v] = Loc{fp ? Loc::Fp : Loc::Gp, u8(pick)};
-        owner[(fp ? 16 : 0) + u32(pick)] = v;
         active.push_back(v);
         if (fp)
             m_usedXmm |= 1u << pick;
@@ -1162,13 +1214,23 @@ void Gen::EmitInst(ValueId v) {
             A.Store(8, StackMem(i32(32 + 8 * (i - 4))), Scratch0);
         }
         // Argument moves only ever use r10 as a temporary, so r11 holds the target across them.
-        if (first)
-            ToGpr(Scratch1, L(F.Operand(v, 0)));
+        // An indirect target already in a register the argument moves leave alone is called where it is.
+        Gpr target = Scratch1;
+        if (first) {
+            const Loc& t = L(F.Operand(v, 0));
+            bool free = t.kind == Loc::Gp && Gpr(t.reg) != Scratch0;
+            for (u32 i = 0; free && i < count && i < 4; ++i)
+                free = Gpr(t.reg) != ArgRegs[i];
+            if (free)
+                target = Gpr(t.reg);
+            else
+                ToGpr(Scratch1, t);
+        }
         for (u32 i = 0; i < count && i < 4; ++i)
             moves.push_back({Loc{Loc::Gp, u8(ArgRegs[i])}, L(F.Operand(v, first + i))});
         ParallelMove(moves);
         if (first) {
-            A.CallR(Scratch1);
+            A.CallR(target);
         } else if (in.sym != None) {
             m_relocs.push_back({A.MovRI64(Scratch1, in.imm), in.sym});
             A.CallR(Scratch1);
@@ -1322,11 +1384,20 @@ void Gen::Emit() {
             slot += 16;
         }
     std::vector<std::pair<Loc, Loc>> entry;
+    static constexpr Gpr ArgRegs[] = {Gpr::Rdx, Gpr::R8, Gpr::R9};
     for (ValueId v : F.B(0).insts) {
-        if (F.I(v).op == Op::Thread)
+        const Inst& in = F.I(v);
+        if (in.op == Op::Thread) {
             entry.push_back({L(v), Loc{Loc::Gp, u8(Gpr::Rcx)}});
-        else if (F.I(v).op == Op::Args)
-            entry.push_back({L(v), Loc{Loc::Gp, u8(Gpr::Rdx)}});
+        } else if (in.op == Op::Args && m_uses[v]) {
+            if (in.imm < 3) {
+                entry.push_back({L(v), Loc{Loc::Gp, u8(ArgRegs[in.imm])}});
+            } else {
+                Loc src{Loc::Stack};
+                src.off = i32(m_pushed.size() * 8 + m_frame + 8 + 8 * (in.imm + 1));
+                entry.push_back({L(v), src});
+            }
+        }
     }
     ParallelMove(entry);
     m_labels.resize(F.BlockCount());

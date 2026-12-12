@@ -42,7 +42,7 @@ inline u8 MemSize(Mem m) {
 enum class Op : u8 {
     Param,     // block parameter
     Thread,    // the VmThread* the function was entered with
-    Args,      // the argument array pointer the function was entered with
+    Args,      // incoming argument imm after the thread: 0-2 in rdx, r8, r9, the rest on the stack
     Const,     // imm (float constants hold their bits)
     Sym,       // I64 address imm of the relocatable symbol sym; never folded into other instructions
     StackAddr, // address of a frame area of imm bytes, distinct per instruction
