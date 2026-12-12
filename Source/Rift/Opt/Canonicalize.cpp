@@ -4,10 +4,13 @@
 #include "Rift/Opt/Intrinsics.h"
 #include "Rift/Universe/Universe.h"
 
+#include <algorithm>
 #include <bit>
+#include <functional>
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <unordered_map>
 
 namespace Rift::Opt {
 
@@ -142,6 +145,7 @@ private:
     bool SimplifyParams();
     std::optional<bool> InstanceOfResult(ValueId obj, JClass* c) const;
     bool MergeBlocks();
+    bool ThreadJumps();
 
     Graph& m_g;
     Universe& m_u;
@@ -777,6 +781,182 @@ bool Canonicalizer::SimplifyParams() {
     return changed;
 }
 
+// A block that only decides a branch from its parameters, entered by a jump with constant arguments, is skipped:
+// the jump goes straight to the successor the constants pick.
+bool Canonicalizer::ThreadJumps() {
+    bool changed = false;
+    std::vector<ValueId> scratch;
+    // A block that only decides a branch: a few narrowings and compares of its parameters, used only there.
+    auto decides = [&](BlockId c) {
+        const Block& cb = m_g.B(c);
+        ValueId term = m_g.Terminator(c);
+        if (cb.dead || c == m_g.Entry() || cb.exceptional || term == NoIndex || m_g.V(term).op != Op::Branch)
+            return false;
+        bool ok = true;
+        u32 n = 0;
+        for (ValueId v = cb.first; v != term && ok; v = m_g.V(v).next) {
+            Op op = m_g.V(v).op;
+            ok = (op == Op::Narrow || op == Op::Compare) && ++n <= 4;
+            m_g.ForEachUse(v, [&](ValueId user, u32) { ok &= m_g.V(user).block == c; });
+        }
+        for (ValueId p : cb.params)
+            m_g.ForEachUse(p, [&](ValueId user, u32) { ok &= m_g.V(user).block == c; });
+        for (u32 s = 0; s < 2 && ok; ++s) {
+            ok = cb.succs[s].target != c;
+            auto argSpan = m_g.EdgeArgs(c, s, scratch);
+            for (ValueId a : argSpan)
+                ok &= m_g.V(a).block != c || m_g.V(a).op == Op::Param;
+        }
+        return ok;
+    };
+    // Tail duplication: a jump into a deciding block with several predecessors takes a copy of the decision, so
+    // constants flowing along the jump can then pick the branch.
+    for (BlockId b : m_g.ReversePostOrder()) {
+        if (m_g.B(b).dead)
+            continue;
+        ValueId jt = m_g.Terminator(b);
+        if (jt == NoIndex || m_g.V(jt).op != Op::Jump)
+            continue;
+        BlockId c = m_g.B(b).succs[0].target;
+        if (c == b || m_g.B(c).preds.size() < 2 || !decides(c))
+            continue;
+        auto argSpan = m_g.EdgeArgs(b, 0, scratch);
+        std::vector<ValueId> args(argSpan.begin(), argSpan.end());
+        std::unordered_map<ValueId, ValueId> map;
+        const Block& cb = m_g.B(c);
+        for (usize i = 0; i < cb.params.size(); ++i)
+            map[cb.params[i]] = args[i];
+        auto mapped = [&](ValueId v) {
+            auto it = map.find(v);
+            return it == map.end() ? v : it->second;
+        };
+        u32 bci = m_g.V(jt).bci;
+        ValueId cterm = m_g.Terminator(c);
+        std::vector<std::pair<ValueId, std::vector<ValueId>>> body;
+        for (ValueId v = cb.first; v != cterm; v = m_g.V(v).next) {
+            std::vector<ValueId> ops;
+            for (u32 i = 0; i < m_g.OperandCount(v); ++i)
+                ops.push_back(m_g.Operand(v, i));
+            body.push_back({v, ops});
+        }
+        std::vector<ValueId> edgeArgs[2];
+        BlockId targets[2];
+        for (u32 s = 0; s < 2; ++s) {
+            targets[s] = m_g.B(c).succs[s].target;
+            auto e = m_g.EdgeArgs(c, s, scratch);
+            edgeArgs[s].assign(e.begin(), e.end());
+        }
+        ValueId cond = m_g.Operand(cterm, 0);
+        m_g.Remove(jt);
+        for (auto& [v, ops] : body) {
+            for (ValueId& o : ops)
+                o = mapped(o);
+            const Value x = m_g.V(v);
+            ValueId nv = m_g.Append(b, x.op, x.type, ops, x.aux);
+            m_g.V(nv).bci = bci;
+            m_g.StampOf(nv) = m_g.StampOf(v);
+            map[v] = nv;
+        }
+        for (auto& e : edgeArgs)
+            for (ValueId& a : e)
+                a = mapped(a);
+        ValueId nc = mapped(cond);
+        ValueId br = m_g.Terminate(b, Op::Branch, std::span<const ValueId>(&nc, 1),
+                                   {{targets[0], edgeArgs[0]}, {targets[1], edgeArgs[1]}});
+        m_g.V(br).bci = bci;
+        ++m_stats.simplified;
+        changed = true;
+    }
+    for (BlockId b : m_g.ReversePostOrder()) {
+        const Block& blk = m_g.B(b);
+        if (blk.dead || b == m_g.Entry() || blk.exceptional || blk.preds.size() < 2)
+            continue;
+        ValueId term = m_g.Terminator(b);
+        if (term == NoIndex || m_g.V(term).op != Op::Branch)
+            continue;
+        ValueId cond = m_g.Operand(term, 0);
+        // The body: narrowings and compares of the parameters, used only here.
+        bool local = true;
+        for (ValueId v = blk.first; v != term && local; v = m_g.V(v).next) {
+            Op op = m_g.V(v).op;
+            local = op == Op::Narrow || op == Op::Compare;
+            m_g.ForEachUse(v, [&](ValueId user, u32) { local &= m_g.V(user).block == b; });
+        }
+        for (ValueId p : blk.params)
+            m_g.ForEachUse(p, [&](ValueId user, u32) { local &= m_g.V(user).block == b; });
+        for (u32 s = 0; s < 2; ++s)
+            if (blk.succs[s].target == b)
+                local = false;
+        if (!local)
+            continue;
+        auto paramIndex = [&](ValueId v) -> i32 {
+            if (m_g.V(v).op != Op::Param || m_g.V(v).block != b)
+                return -1;
+            return i32(std::find(blk.params.begin(), blk.params.end(), v) - blk.params.begin());
+        };
+        std::vector<PredEdge> preds = blk.preds;
+        for (const PredEdge& pe : preds) {
+            ValueId pt = m_g.Terminator(pe.block);
+            if (pt == NoIndex || m_g.V(pt).op != Op::Jump || pe.block == b)
+                continue;
+            auto argSpan = m_g.EdgeArgs(pe.block, 0, scratch);
+            std::vector<ValueId> args(argSpan.begin(), argSpan.end());
+            // The value of v when entered from this predecessor, if its arguments decide it.
+            std::function<bool(ValueId, i64&)> eval = [&](ValueId v, i64& out) {
+                if (i32 i = paramIndex(v); i >= 0)
+                    v = args[usize(i)];
+                const Value& x = m_g.V(v);
+                if (x.block != b) {
+                    if (x.op != Op::Const || !(IsInt(x.type) || x.type == Type::Bool))
+                        return false;
+                    out = IntOf(v);
+                    return true;
+                }
+                i64 a, c;
+                if (x.op == Op::Narrow && eval(m_g.Operand(v, 0), a)) {
+                    out = x.type == Type::Bool ? (a & 1) : Wrap(x.type, a);
+                    return true;
+                }
+                if (x.op == Op::Compare && IsInt(m_g.V(m_g.Operand(v, 0)).type) && eval(m_g.Operand(v, 0), a) &&
+                    eval(m_g.Operand(v, 1), c)) {
+                    out = CompareInts(CompareCond(x.aux), a, c);
+                    return true;
+                }
+                return false;
+            };
+            i64 taken;
+            if (!eval(cond, taken))
+                continue;
+            u32 succ = taken ? 0 : 1;
+            BlockId to = m_g.B(b).succs[succ].target;
+            auto outSpan = m_g.EdgeArgs(b, succ, scratch);
+            std::vector<ValueId> out;
+            bool ok = true;
+            for (ValueId a : outSpan) {
+                if (i32 i = paramIndex(a); i >= 0)
+                    out.push_back(args[usize(i)]);
+                else if (m_g.V(a).block == b)
+                    ok = false;
+                else
+                    out.push_back(a);
+            }
+            if (!ok)
+                continue;
+            u32 bci = m_g.V(pt).bci;
+            m_g.Remove(pt);
+            ValueId j = m_g.Terminate(pe.block, Op::Jump, {}, {{to, out}});
+            m_g.V(j).bci = bci;
+            for (ValueId p : m_g.B(to).params)
+                PushUsers(p);
+            ++m_stats.simplified;
+            changed = true;
+        }
+    }
+    if (changed)
+        m_g.RemoveUnreachableBlocks();
+    return changed;
+}
+
 bool Canonicalizer::MergeBlocks() {
     bool changed = false;
     for (BlockId b : m_g.ReversePostOrder()) {
@@ -838,8 +1018,9 @@ CanonicalizeStats Canonicalizer::Run() {
         if (m_cfgChanged)
             m_g.RemoveUnreachableBlocks();
         bool params = SimplifyParams();
+        bool threaded = ThreadJumps();
         bool merged = MergeBlocks();
-        if (!m_cfgChanged && !params && !merged)
+        if (!m_cfgChanged && !params && !merged && !threaded)
             break;
     }
     return m_stats;

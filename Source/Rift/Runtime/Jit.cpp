@@ -1,6 +1,7 @@
 #include "Rift/Runtime/Jit.h"
 
 #include "Rift/HIR/GraphBuilder.h"
+#include "Rift/HIR/Printer.h"
 #include "Rift/MIR/Mir.h"
 #include "Rift/Opt/Inline.h"
 #include "Rift/Opt/Pipeline.h"
@@ -1766,6 +1767,8 @@ JitEntry Jit::Compile(VmThread& t, JMethod* m) {
         return nullptr;
 
     auto& caches = Caches();
+    if (const char* d = std::getenv("RIFT_HIR_DUMP"); d && name.find(d) != std::string::npos)
+        std::fprintf(stderr, "%s", H::Print(*g).c_str());
     auto* frameCode = new MethodCode();
     frameCode->method = m;
     M::Function f;
