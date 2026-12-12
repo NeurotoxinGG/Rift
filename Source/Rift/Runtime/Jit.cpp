@@ -346,7 +346,9 @@ private:
     MV ZeroOf(Ty ty) { return K(0, ty); }
 
     void SetSite(u32 bci);
+    void PushFrame();
     void PopFrame();
+    bool IsLeaf(const std::vector<H::BlockId>& rpo) const;
     MB Unwind();
     MB Dispatch(H::BlockId hb, u32 succ);
     MB ExitTarget();
@@ -380,6 +382,7 @@ private:
     MB m_cur = M::None;
     H::BlockId m_hb = 0;
     MV m_thread = M::None, m_frame = M::None, m_argArea = M::None;
+    bool m_leaf = false;
     std::string m_error;
 };
 
@@ -428,16 +431,65 @@ M::ValueId Lowering::From64(H::Type t, MV r) {
 }
 
 void Lowering::SetSite(u32 bci) {
+    if (m_leaf)
+        PushFrame(); // a leaf only gets a frame on its way out with an exception
     Insn in{};
     in.bci = bci;
     m_frameCode.insns.push_back(in);
     St(M::Mem::U32, m_frame, OffFramePc, K(i64(m_frameCode.insns.size() - 1), Ty::I32));
 }
 
+void Lowering::PushFrame() {
+    St(M::Mem::U64, m_frame, OffFrameParent, Ld(M::Mem::U64, Ty::I64, m_thread, OffTop));
+    St(M::Mem::U64, m_frame, OffFrameCode, K(Ptr(&m_frameCode)));
+    St(M::Mem::U32, m_frame, OffFramePc, K(0, Ty::I32));
+    St(M::Mem::U64, m_thread, OffTop, m_frame);
+}
+
 void Lowering::PopFrame() {
     St(M::Mem::U64, m_thread, OffTop, Ld(M::Mem::U64, Ty::I64, m_frame, OffFrameParent));
+    if (m_leaf)
+        return;
     MV d = Ld(M::Mem::U32, Ty::I32, m_thread, OffDepth);
     St(M::Mem::U32, m_thread, OffDepth, E(M::Op::Sub, Ty::I32, {d, K(1, Ty::I32)}));
+}
+
+// A leaf calls nothing outside its cold throwing paths and never catches, so it needs neither a stack depth check
+// nor a frame on its normal paths.
+bool Lowering::IsLeaf(const std::vector<H::BlockId>& rpo) const {
+    for (H::BlockId b : rpo) {
+        H::ValueId term = G.Terminator(b);
+        if (term != NoIndex && (G.V(term).op == H::Op::TryJump || (G.V(term).op == H::Op::Throw && !G.B(b).succs.empty())))
+            return false;
+        for (H::ValueId v = G.B(b).first; v != NoIndex; v = G.V(v).next) {
+            const H::Value& x = G.V(v);
+            switch (x.op) {
+            case H::Op::New:
+            case H::Op::NewArray:
+            case H::Op::NewMultiArray:
+            case H::Op::MonitorEnter:
+            case H::Op::MonitorExit:
+            case H::Op::ConstMethodType:
+            case H::Op::ConstMethodHandle:
+            case H::Op::LinkError:
+            case H::Op::ClassInit:
+            case H::Op::CheckCast:
+            case H::Op::InstanceOf:
+            case H::Op::ArrayStoreCheck:
+            case H::Op::Unreachable:
+                return false;
+            case H::Op::Rem:
+                if (H::IsFloat(x.type))
+                    return false;
+                break;
+            default:
+                if (H::IsInvoke(x.op))
+                    return false;
+                break;
+            }
+        }
+    }
+    return true;
 }
 
 M::BlockId Lowering::Unwind() {
@@ -1067,7 +1119,8 @@ bool Lowering::LowerTerminator(H::BlockId hb, H::ValueId v) {
     }
     case H::Op::Return: {
         MV r = x.operandCount ? To64(G.V(G.Operand(v, 0)).type, Get(G.Operand(v, 0))) : M::None;
-        PopFrame();
+        if (!m_leaf)
+            PopFrame();
         F.Ret(m_cur, r == M::None ? K(0) : r);
         return true;
     }
@@ -1082,6 +1135,8 @@ bool Lowering::LowerTerminator(H::BlockId hb, H::ValueId v) {
         Call(Fn(&HThrow), Ty::I64, {m_thread, K(i64(ThrowKind::Null)), K(0), K(0)});
         F.Jump(m_cur, exit);
         m_cur = store;
+        if (m_leaf)
+            SetSite(x.bci);
         St(M::Mem::U64, m_thread, OffException, e);
         F.Jump(m_cur, exit);
         return true;
@@ -1125,7 +1180,12 @@ bool Lowering::Run(std::string& error) {
             m_map[p] = F.AddParam(m_head[b], MirTy(G.V(p).type));
     }
 
+    Insn first{};
+    first.bci = 0;
+    m_frameCode.insns.push_back(first);
+    m_leaf = IsLeaf(rpo);
     // Prologue: depth check, then push a frame whose pc indexes the call sites recorded in m_frameCode.
+    if (!m_leaf) {
     MV depth = Ld(M::Mem::U32, Ty::I32, m_thread, OffDepth);
     MV depth1 = E(M::Op::Add, Ty::I32, {depth, K(1, Ty::I32)});
     St(M::Mem::U32, m_thread, OffDepth, depth1);
@@ -1136,14 +1196,8 @@ bool Lowering::Run(std::string& error) {
     Call(Fn(&HThrow), Ty::I64, {m_thread, K(i64(ThrowKind::StackOverflow)), K(0), K(0)});
     F.Ret(m_cur, K(0));
     m_cur = body;
-    Insn first{};
-    first.bci = 0;
-    m_frameCode.insns.push_back(first);
-    St(M::Mem::U64, m_frame, OffFrameParent, Ld(M::Mem::U64, Ty::I64, m_thread, OffTop));
-    St(M::Mem::U64, m_frame, OffFrameCode, K(Ptr(&m_frameCode)));
-    St(M::Mem::U64, m_frame, OffFrameSlots, K(0));
-    St(M::Mem::U32, m_frame, OffFramePc, K(0, Ty::I32));
-    St(M::Mem::U64, m_thread, OffTop, m_frame);
+    PushFrame();
+    }
     std::vector<MV> params;
     const auto& hparams = G.B(G.Entry()).params;
     for (u32 i = 0; i < hparams.size(); ++i) {
