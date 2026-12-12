@@ -2,6 +2,7 @@
 #include "Rift/Lib/Core/Tables.h"
 #include "Rift/Lib/Kernels/Hash.h"
 #include "Rift/Lib/Kernels/Search.h"
+#include "Rift/Lib/Lang/CharProps.h"
 #include "Rift/Lib/Lang/StringData.h"
 
 #include <algorithm>
@@ -89,6 +90,57 @@ i32 RiftLatin1LastIndexOf(Array* src, i32 srcCount, Array* tgt, i32 tgtCount, i3
 
 } // extern "C"
 
+namespace {
+
+// Per-byte keys: CharacterDataLatin1.equalsIgnoreCase(a, b) holds iff Fold[a] == Fold[b]; compareToCI orders by
+// Lower(Upper(c)) when the uppercase forms differ.
+struct CaseTables {
+    u16 fold[256];
+    u16 upper[256];
+    u16 lowerUpper[256];
+    CaseTables() {
+        for (u32 b = 0; b < 256; ++b) {
+            u32 up = b & 0xdf;
+            bool letter = (up >= 'A' && up <= 'Z') || (up >= 0xc0 && up <= 0xde && up != 0xd7);
+            fold[b] = u16(letter ? up : 0x100 | b);
+            upper[b] = u16(CharToUpper(i32(b)));
+            lowerUpper[b] = u16(CharToLower(upper[b]));
+        }
+    }
+};
+
+const CaseTables& Case() {
+    static const CaseTables t;
+    return t;
+}
+
+} // namespace
+
+extern "C" {
+
+bool RiftLatin1RegionMatchesCI(Array* value, i32 toff, Array* other, i32 ooff, i32 len) {
+    const u8* a = L1(value) + toff;
+    const u8* b = L1(other) + ooff;
+    const u16* fold = Case().fold;
+    for (i32 i = 0; i < len; ++i)
+        if (a[i] != b[i] && fold[a[i]] != fold[b[i]])
+            return false;
+    return true;
+}
+
+i32 RiftLatin1CompareToCI(Array* value, Array* other) {
+    i32 n1 = Len(value), n2 = Len(other), lim = std::min(n1, n2);
+    const u8* a = L1(value);
+    const u8* b = L1(other);
+    const CaseTables& t = Case();
+    for (i32 k = 0; k < lim; ++k)
+        if (a[k] != b[k] && t.upper[a[k]] != t.upper[b[k]] && t.lowerUpper[a[k]] != t.lowerUpper[b[k]])
+            return i32(t.lowerUpper[a[k]]) - i32(t.lowerUpper[b[k]]);
+    return n1 - n2;
+}
+
+} // extern "C"
+
 namespace Rift::Lib {
 
 std::span<const LibIntrinsic> StringLatin1Intrinsics() {
@@ -104,6 +156,8 @@ std::span<const LibIntrinsic> StringLatin1Intrinsics() {
         Entry<RiftLatin1HashCode>("java/lang/StringLatin1", "hashCode", "([B)I", ArrayLeaf),
         Entry<RiftLatin1LastIndexOfChar>("java/lang/StringLatin1", "lastIndexOf", "([BII)I", ArrayLeaf),
         Entry<RiftLatin1LastIndexOf>("java/lang/StringLatin1", "lastIndexOf", "([BI[BII)I", ArrayLeaf),
+        Entry<RiftLatin1RegionMatchesCI>("java/lang/StringLatin1", "regionMatchesCI", "([BI[BII)Z", ArrayLeaf),
+        Entry<RiftLatin1CompareToCI>("java/lang/StringLatin1", "compareToCI", "([B[B)I", ArrayLeaf),
     };
     return table;
 }
