@@ -17,5 +17,6 @@ std::span<const LibIntrinsic> ArraysSupportIntrinsics();
 std::span<const LibIntrinsic> NumberIntrinsics();
 std::span<const LibIntrinsic> CharacterIntrinsics();
 std::span<const LibIntrinsic> StringBuilderIntrinsics();
+std::span<const LibIntrinsic> MathIntrinsics();
 
 } // namespace Rift::Lib
