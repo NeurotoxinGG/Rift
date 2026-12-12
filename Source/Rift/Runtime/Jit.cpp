@@ -229,11 +229,9 @@ template <typename F> i64 Fn(F* f) { return i64(reinterpret_cast<uintptr_t>(f));
     X(HInvoke) X(HInvokeVirtual) X(HInvokeHandle) X(HResolveConstant) X(HMonitorEnter) X(HMonitorExit) X(HYield)       \
     X(HFRem32) X(HFRem64) X(HRound64) X(HRound32) X(HFma64) X(HFma32)
 
-// Classes spun at run time (lambdas, method handle forms) are named by a counter, so an image cannot name them.
-bool Generated(std::string_view name) {
-    return name.find("$$Lambda") != std::string_view::npos || name.find("$$Indy$") != std::string_view::npos ||
-           name.find("LambdaForm$") != std::string_view::npos;
-}
+// Method handle forms are spun at run time and named by a counter, so an image cannot name them. Call site classes
+// are named by their site and spun again on demand.
+bool Generated(std::string_view name) { return name.find("LambdaForm$") != std::string_view::npos; }
 
 struct HelperInfo {
     const char* name;
@@ -1015,7 +1013,8 @@ bool Lowering::LowerValue(H::ValueId v) {
     }
     case H::Op::ClassInit: {
         RClass* c = m_vm.Class(x.Ptr<JClass>());
-        if (c->init == InitState::Initialized)
+        // Image code runs in a later process, where the class may not be initialized yet.
+        if (c->init == InitState::Initialized && !m_aot)
             return true;
         MV state = Ld(M::Mem::U8, Ty::I32, KClass(c), OffInit);
         MB slow = NewBlock(true), done = NewBlock();
@@ -2008,6 +2007,39 @@ bool Jit::Resolve(VmThread& t, std::string_view sym, MethodCode* frame, u64& out
             return out = u64(Ptr(&Caches().emplace_back())), true;
     }
     return fail();
+}
+
+void Jit::AddImage(Image image, std::vector<u8> bytes) {
+    m_image = std::move(image);
+    m_imageBytes = std::move(bytes);
+    m_imageIndex.clear();
+    m_imageIndex.reserve(m_image.Indexed());
+    for (u32 i = 0; i < m_image.Indexed(); ++i)
+        m_imageIndex.emplace(m_image.IndexedKey(i), i);
+    m_imageTrace = std::getenv("RIFT_IMAGE_TRACE") != nullptr;
+}
+
+JitEntry Jit::FromImage(VmThread& t, JMethod* m) {
+    if (m_imageIndex.empty() || m->id >= TableSize)
+        return nullptr;
+    if (m_imageTried.size() <= m->id)
+        m_imageTried.resize(usize(m->id) + 4096, 0);
+    if (m_imageTried[m->id])
+        return nullptr;
+    m_imageTried[m->id] = 1;
+    auto it = m_imageIndex.find(MethodName(m_vm, m));
+    if (it == m_imageIndex.end())
+        return nullptr;
+    std::string err;
+    Object* pending = t.exception;
+    t.exception = nullptr;
+    ImageMethod im;
+    if (!m_image.LoadMethod(it->second, im))
+        err = "corrupt image method";
+    if ((err.empty() ? !Install(t, im, err) : true) && m_imageTrace)
+        std::fprintf(stderr, "[image] %s\n", err.c_str());
+    t.exception = pending;
+    return m_table[m->id];
 }
 
 bool Jit::Install(VmThread& t, const ImageMethod& im, std::string& err) {

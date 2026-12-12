@@ -18,6 +18,7 @@ struct Bundle {
     std::vector<u8> image;
     std::vector<std::pair<std::string, std::span<const u8>>> jarViews;
     std::span<const u8> imageView;
+    u64 jarHash = 0; // of the jars, computed when built, so loading need not read them
 
     std::vector<u8> Serialize() const;
     bool Deserialize(std::span<const u8> bytes, std::string& error);

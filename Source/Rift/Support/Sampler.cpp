@@ -1,0 +1,129 @@
+#include "Rift/Support/Sampler.h"
+#include "Rift/Support/Types.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <dbghelp.h>
+#include <timeapi.h>
+#endif
+
+namespace Rift {
+
+#ifdef _WIN32
+namespace {
+
+constexpr int Depth = 24;
+struct Sample {
+    DWORD64 pc[Depth];
+    int n;
+};
+std::vector<Sample>* g_samples = nullptr;
+HANDLE g_target = nullptr;
+volatile bool g_stop = false;
+HANDLE g_thread = nullptr;
+
+DWORD WINAPI Run(void*) {
+    timeBeginPeriod(1);
+    while (!g_stop) {
+        Sleep(1);
+        if (SuspendThread(g_target) == DWORD(-1))
+            break;
+        CONTEXT ctx{};
+        ctx.ContextFlags = CONTEXT_FULL;
+        if (GetThreadContext(g_target, &ctx)) {
+            Sample s{};
+            // Walk unwind data where it exists; generated code has none, so it ends the walk.
+            CONTEXT c = ctx;
+            for (s.n = 0; s.n < Depth && c.Rip; ++s.n) {
+                s.pc[s.n] = c.Rip;
+                DWORD64 base = 0;
+                RUNTIME_FUNCTION* f = RtlLookupFunctionEntry(c.Rip, &base, nullptr);
+                if (!f)
+                    break;
+                void* handler = nullptr;
+                DWORD64 frame = 0;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, f, &c, &handler, &frame, nullptr);
+            }
+            g_samples->push_back(s);
+        }
+        ResumeThread(g_target);
+    }
+    return 0;
+}
+
+std::string Name(DWORD64 pc) {
+    alignas(SYMBOL_INFO) char buf[sizeof(SYMBOL_INFO) + 256];
+    auto* info = reinterpret_cast<SYMBOL_INFO*>(buf);
+    info->SizeOfStruct = sizeof(SYMBOL_INFO);
+    info->MaxNameLen = 255;
+    DWORD64 disp = 0;
+    if (SymFromAddr(GetCurrentProcess(), pc, &disp, info))
+        return info->Name;
+    return "[generated]";
+}
+
+} // namespace
+
+void StartSampler() {
+    if (!std::getenv("RIFT_SAMPLE") || g_thread)
+        return;
+    g_samples = new std::vector<Sample>();
+    g_samples->reserve(1 << 16);
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_target, 0, FALSE,
+                    DUPLICATE_SAME_ACCESS);
+    g_thread = CreateThread(nullptr, 0, Run, nullptr, 0, nullptr);
+}
+
+void SamplerReport() {
+    if (!g_thread)
+        return;
+    g_stop = true;
+    WaitForSingleObject(g_thread, INFINITE);
+    SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
+    SymInitialize(GetCurrentProcess(), nullptr, TRUE);
+    std::map<DWORD64, std::string> names;
+    auto name = [&](DWORD64 pc) -> const std::string& {
+        auto it = names.find(pc);
+        if (it == names.end())
+            it = names.emplace(pc, Name(pc)).first;
+        return it->second;
+    };
+    std::map<std::string, u64> self, total;
+    for (const Sample& s : *g_samples) {
+        if (!s.n)
+            continue;
+        ++self[name(s.pc[0])];
+        std::map<std::string, bool> seen;
+        for (int i = 0; i < s.n; ++i)
+            if (!seen[name(s.pc[i])]) {
+                seen[name(s.pc[i])] = true;
+                ++total[name(s.pc[i])];
+            }
+    }
+    auto top = [](const std::map<std::string, u64>& m, const char* title, usize count) {
+        std::vector<std::pair<u64, std::string>> v;
+        for (auto& [k, n] : m)
+            v.push_back({n, k});
+        std::sort(v.rbegin(), v.rend());
+        std::fprintf(stderr, "%s\n", title);
+        for (usize i = 0; i < v.size() && i < count; ++i)
+            std::fprintf(stderr, "%8llu  %s\n", static_cast<unsigned long long>(v[i].first), v[i].second.c_str());
+    };
+    std::fprintf(stderr, "[sample] %zu samples\n", g_samples->size());
+    top(self, "-- self", 30);
+    top(total, "-- inclusive", 40);
+}
+#else
+void StartSampler() {}
+void SamplerReport() {}
+#endif
+
+} // namespace Rift

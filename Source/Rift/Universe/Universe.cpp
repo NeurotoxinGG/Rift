@@ -68,7 +68,37 @@ JClass* Universe::Lookup(Symbol name) {
     std::string_view s = m_symbols.Str(name);
     if (!s.empty() && s[0] == '[')
         return FromDescriptor(s);
+    if (!m_defining)
+        if (JClass* c = SpinCallSiteClass(s))
+            return c;
     return Load(name);
+}
+
+// Classes spun for an invokedynamic site are named Caller$$Lambda$<constant index> (or $$Indy$), so a name alone
+// is enough to spin the class again, as compiled code from an image does.
+JClass* Universe::SpinCallSiteClass(std::string_view name) {
+    usize at = name.find("$$Lambda$");
+    usize skip = 9;
+    if (at == std::string_view::npos) {
+        at = name.find("$$Indy$");
+        skip = 7;
+    }
+    if (at == std::string_view::npos || at + skip >= name.size())
+        return nullptr;
+    u32 index = 0;
+    for (char ch : name.substr(at + skip)) {
+        if (ch < '0' || ch > '9' || index > 0xffff)
+            return nullptr;
+        index = index * 10 + u32(ch - '0');
+    }
+    if (index == 0 || index > 0xffff)
+        return nullptr;
+    JClass* caller = Lookup(name.substr(0, at));
+    if (!caller || !caller->file)
+        return nullptr;
+    std::string error;
+    JMethod* m = InvokeDynamicTarget(caller, u16(index), error);
+    return m && m_symbols.Str(m->owner->name) == name ? m->owner : nullptr;
 }
 
 JClass* Universe::FindLoaded(Symbol name) const {
@@ -139,7 +169,10 @@ JClass* Universe::DefineClass(std::vector<u8> bytes, std::string& error) {
     if (!cf)
         return nullptr;
     usize errors = m_errors.size();
+    bool defining = m_defining;
+    m_defining = true;
     JClass* c = Lookup(cf->name);
+    m_defining = defining;
     if (!c && m_errors.size() > errors)
         error = m_errors.back();
     if (c)

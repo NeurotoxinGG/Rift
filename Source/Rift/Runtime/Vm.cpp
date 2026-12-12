@@ -7,6 +7,8 @@
 #include "Rift/Runtime/Heap.h"
 #include "Rift/Runtime/Interpreter.h"
 #include "Rift/Runtime/Natives.h"
+#include "Rift/Support/BootTrace.h"
+#include "Rift/Support/Sampler.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -873,6 +875,7 @@ bool Vm::Boot(VmThread& t) {
     if (t.exception)
         return false;
     Trace("initPhase1");
+    BootMark("initPhase1");
     Call(t, Method("java/lang/System", "initPhase1", "()V"), nullptr, 0);
     if (t.exception)
         return false;
@@ -882,10 +885,12 @@ bool Vm::Boot(VmThread& t) {
         return true;
     }
     Trace("initPhase2");
+    BootMark("initPhase2");
     u64 rc = Call(t, Method("java/lang/System", "initPhase2", "(ZZ)I"), {1, 1});
     if (t.exception || rc != 0)
         return false;
     Trace("initPhase3");
+    BootMark("initPhase3");
     Call(t, Method("java/lang/System", "initPhase3", "()V"), nullptr, 0);
     if (t.exception)
         return false;
@@ -1025,16 +1030,36 @@ int Vm::RunTask(const std::function<int(VmThread&)>& task) {
     return exitCode;
 }
 
+void ExitProcessNow(int code) {
+    std::fflush(stdout);
+    std::fflush(stderr);
+    BootMark("exit");
+    SamplerReport();
+    // Diagnostics that report at exit need the normal path.
+    if (std::getenv("RIFT_INTERP_PROFILE") || std::getenv("RIFT_MEM_REPORT"))
+        std::exit(code);
+    std::_Exit(code);
+}
+
 int Vm::Run(JClass* mainClass, const std::vector<std::string>& args) {
     m_args = args;
     SetUnhandledExceptionFilter(CrashFilter);
     int exitCode = 0;
     auto body = [&] {
+        StartSampler();
         m_lock.lock();
         VmThread& t = *NewThread();
         t.stack.resize(usize(4) << 20);
         InitThreadStack(t);
         CurrentThread = &t;
+        // The hook registers compiled code before the class library boots, so booting runs it too.
+        if (m_bootHook && !m_bootHook(t)) {
+            if (t.exception)
+                PrintException(*this, t);
+            exitCode = 1;
+            m_lock.unlock();
+            return;
+        }
         if (!Boot(t)) {
             std::fprintf(stderr, "rift: VM bootstrap failed\n");
             if (t.exception)
@@ -1043,13 +1068,7 @@ int Vm::Run(JClass* mainClass, const std::vector<std::string>& args) {
             m_lock.unlock();
             return;
         }
-        if (m_bootHook && !m_bootHook(t)) {
-            if (t.exception)
-                PrintException(*this, t);
-            exitCode = 1;
-            m_lock.unlock();
-            return;
-        }
+        BootMark("class library booted");
         RClass* mc = Class(mainClass);
         JMethod* main = mainClass->DeclaredMethod(Sym().Intern("main"), Sym().Intern("([Ljava/lang/String;)V"));
         if (!main || !Initialize(t, mc)) {
@@ -1065,7 +1084,9 @@ int Vm::Run(JClass* mainClass, const std::vector<std::string>& args) {
         Array* argv = static_cast<Array*>(roots(NewArray(t, wk.stringArray, i32(args.size()))));
         for (usize i = 0; i < args.size(); ++i)
             argv->Elements<Object*>()[i] = NewStringUtf8(t, args[i]);
+        BootMark("main");
         Call(t, main, {Ret(argv)});
+        BootMark("main returned");
         if (t.exception) {
             PrintException(*this, t);
             exitCode = 1;

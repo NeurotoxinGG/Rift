@@ -8,6 +8,7 @@
 #include "Rift/Runtime/Interpreter.h"
 #include "Rift/Runtime/Jit.h"
 #include "Rift/Runtime/Vm.h"
+#include "Rift/Support/BootTrace.h"
 #include "Rift/Universe/Universe.h"
 
 #include <algorithm>
@@ -27,7 +28,7 @@ namespace Rift::Driver {
 
 namespace {
 
-constexpr char Magic[8] = {'R', 'I', 'F', 'T', 'A', 'P', 'P', '1'};
+constexpr char Magic[8] = {'R', 'I', 'F', 'T', 'A', 'P', 'P', '2'};
 
 void Put32(std::vector<u8>& out, u32 v) {
     for (int i = 0; i < 4; ++i)
@@ -95,6 +96,11 @@ std::vector<u8> Bundle::Serialize() const {
     Put64(out, arguments.size());
     for (auto& a : arguments)
         PutStr(out, a);
+    u64 hash = 1469598103934665603ull;
+    for (auto& [name, data] : jars)
+        for (u8 b : data)
+            hash = (hash ^ b) * 1099511628211ull;
+    Put64(out, hash);
     Put64(out, jars.size());
     for (auto& [name, data] : jars) {
         PutStr(out, name);
@@ -115,6 +121,7 @@ bool Bundle::Deserialize(std::span<const u8> bytes, std::string& error) {
         defines.push_back(r.Str());
     for (u64 n = r.Get64(); n-- && r.ok;)
         arguments.push_back(r.Str());
+    jarHash = r.Get64();
     for (u64 n = r.Get64(); n-- && r.ok;) {
         std::string name = r.Str();
         jarViews.push_back({name, r.Bytes()});
@@ -266,6 +273,7 @@ std::span<const u8> EmbeddedPayload() {
 }
 
 int RunBundle(std::span<const u8> payload, int argc, char** argv) {
+    BootMark("bundle");
     Bundle b;
     std::string err;
     if (!b.Deserialize(payload, err)) {
@@ -281,11 +289,9 @@ int RunBundle(std::span<const u8> payload, int argc, char** argv) {
     }
     // The class library opens class path jars itself for resources, so they live in a cache folder named by the
     // bundle's contents and are written there once.
+    BootMark("class library");
     namespace fs = std::filesystem;
-    u64 hash = 1469598103934665603ull;
-    for (usize i = 0; i < payload.size(); i += 4093)
-        hash = (hash ^ payload[i]) * 1099511628211ull;
-    hash ^= payload.size();
+    u64 hash = b.jarHash;
     std::error_code ec;
     fs::path cache = fs::temp_directory_path(ec) / std::format("rift-{:016x}", hash);
     fs::create_directories(cache, ec);
@@ -308,6 +314,7 @@ int RunBundle(std::span<const u8> payload, int argc, char** argv) {
         }
         entries.push_back(path);
     }
+    BootMark("jars");
     Universe universe(cp, symbols);
     JClass* mainClass = universe.Lookup(b.mainClass);
     if (!mainClass) {
@@ -332,19 +339,13 @@ int RunBundle(std::span<const u8> payload, int argc, char** argv) {
             std::fprintf(stderr, "image: %s\n", why.c_str());
             return false;
         }
-        Runtime::Jit& jit = vm.Interp().GetJit();
-        bool report = std::getenv("RIFT_IMAGE_TRACE");
-        for (const Runtime::ImageMethod& m : image.methods)
-            if (!jit.Install(t, m, why) && report)
-                std::fprintf(stderr, "image: %s: %s\n", m.key.c_str(), why.c_str());
-#ifdef _WIN32
-        // The section's pages are clean file-backed memory; drop them from the working set now that the code lives
-        // in the code heap.
-        VirtualUnlock(const_cast<u8*>(payload.data()), payload.size());
-#endif
+        // The code views point into the executable's mapped payload, which lives as long as the process.
+        vm.Interp().GetJit().AddImage(std::move(image));
+        BootMark("image");
+        (void)t;
         return true;
     });
-    return vm.Run(mainClass, args);
+    Runtime::ExitProcessNow(vm.Run(mainClass, args));
 }
 
 } // namespace Rift::Driver

@@ -202,6 +202,8 @@ JitEntry Interpreter::Tier(VmThread& t, JMethod* m) {
         return nullptr;
     if (JitEntry e = m_jit->Table()[m->id])
         return e; // compiled by the JIT or installed from an image
+    if (JitEntry e = m_jit->FromImage(t, m))
+        return e;
     if (m_threshold == ~0u)
         return nullptr;
     if (m_hotness.size() <= m->id)

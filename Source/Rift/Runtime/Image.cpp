@@ -7,7 +7,7 @@ namespace Rift::Runtime {
 
 namespace {
 
-constexpr char Magic[8] = {'R', 'I', 'F', 'T', 'I', 'M', 'G', '2'};
+constexpr char Magic[8] = {'R', 'I', 'F', 'T', 'I', 'M', 'G', '3'};
 
 struct Writer {
     std::vector<u8> out;
@@ -62,8 +62,9 @@ struct Reader {
 
 } // namespace
 
-// Layout: magic, string table, check table (string, value), then per method its key, code, symbols and checks as
-// table indices, relocations as offset deltas, and site bytecode indices. Integers are LEB128.
+// Layout: magic, string table, check table (string, value), method index (key, offset of its body), then per method
+// its code, symbols and checks as table indices, relocations as offset deltas, and site bytecode indices. Integers
+// are LEB128.
 std::vector<u8> Image::Serialize() const {
     std::vector<std::string_view> strings;
     std::unordered_map<std::string_view, u32> stringIndex;
@@ -82,10 +83,11 @@ std::vector<u8> Image::Serialize() const {
             checks.push_back({str(c.first), c.second});
         return it->second;
     };
-    Writer body;
-    body.Var(methods.size());
+    Writer body, index;
+    index.Var(methods.size());
     for (const ImageMethod& m : methods) {
-        body.Var(str(m.key));
+        index.Var(str(m.key));
+        index.Var(body.out.size());
         body.Bytes(m.code);
         body.Var(m.symbols.size());
         for (const std::string& s : m.symbols)
@@ -114,6 +116,7 @@ std::vector<u8> Image::Serialize() const {
         w.Var(k);
         w.Var(v);
     }
+    w.out.insert(w.out.end(), index.out.begin(), index.out.end());
     w.out.insert(w.out.end(), body.out.begin(), body.out.end());
     return std::move(w.out);
 }
@@ -123,55 +126,73 @@ bool Image::Deserialize(std::span<const u8> bytes, std::string& error) {
         error = "not a Rift image";
         return false;
     }
+    m_bytes = bytes;
     Reader r{bytes, 8};
-    std::vector<std::string> strings(usize(r.Var()));
-    for (std::string& s : strings)
-        s = r.Str();
-    auto str = [&](u64 i) -> const std::string& {
-        static const std::string empty;
-        if (i >= strings.size()) {
-            r.ok = false;
-            return empty;
-        }
-        return strings[usize(i)];
-    };
-    std::vector<std::pair<std::string, u64>> checks(usize(r.Var()));
-    for (auto& c : checks) {
-        c.first = str(r.Var());
+    m_strings.resize(usize(r.Var()));
+    for (std::string_view& s : m_strings) {
+        auto b = r.Bytes();
+        s = {reinterpret_cast<const char*>(b.data()), b.size()};
+    }
+    m_checks.resize(usize(r.Var()));
+    for (auto& c : m_checks) {
+        c.first = u32(r.Var());
         c.second = r.Var();
+        if (c.first >= m_strings.size())
+            r.ok = false;
     }
     u64 n = r.Var();
-    methods.clear();
+    m_index.clear();
+    m_index.reserve(usize(n));
     for (u64 i = 0; i < n && r.ok; ++i) {
-        ImageMethod& m = methods.emplace_back();
-        m.key = str(r.Var());
-        m.view = r.Bytes();
-        u64 ns = r.Var();
-        for (u64 k = 0; k < ns && r.ok; ++k)
-            m.symbols.push_back(str(r.Var()));
-        u64 nr = r.Var();
-        u32 last = 0;
-        for (u64 k = 0; k < nr && r.ok; ++k) {
-            last += u32(r.Var());
-            m.relocs.push_back({last, u32(r.Var())});
-        }
-        u64 nb = r.Var();
-        for (u64 k = 0; k < nb && r.ok; ++k)
-            m.siteBcis.push_back(u32(r.Var()));
-        u64 nc = r.Var();
-        for (u64 k = 0; k < nc && r.ok; ++k) {
-            u64 ci = r.Var();
-            if (ci >= checks.size())
-                r.ok = false;
-            else
-                m.checks.push_back(checks[usize(ci)]);
-        }
-        for (const R6::Reloc& rel : m.relocs)
-            if (rel.sym >= m.symbols.size() || usize(rel.offset) + 8 > m.view.size())
-                r.ok = false;
+        u64 key = r.Var(), offset = r.Var();
+        if (key >= m_strings.size())
+            r.ok = false;
+        m_index.push_back({u32(key), usize(offset)});
+    }
+    for (auto& e : m_index) {
+        e.second += r.pos;
+        if (e.second >= bytes.size())
+            r.ok = false;
     }
     if (!r.ok)
         error = "truncated or corrupt image";
+    return r.ok;
+}
+
+bool Image::LoadMethod(u32 i, ImageMethod& m) const {
+    Reader r{m_bytes, m_index[i].second};
+    auto str = [&](u64 k) -> std::string {
+        if (k >= m_strings.size()) {
+            r.ok = false;
+            return {};
+        }
+        return std::string(m_strings[usize(k)]);
+    };
+    m.key = str(m_index[i].first);
+    m.view = r.Bytes();
+    u64 ns = r.Var();
+    for (u64 k = 0; k < ns && r.ok; ++k)
+        m.symbols.push_back(str(r.Var()));
+    u64 nr = r.Var();
+    u32 last = 0;
+    for (u64 k = 0; k < nr && r.ok; ++k) {
+        last += u32(r.Var());
+        m.relocs.push_back({last, u32(r.Var())});
+    }
+    u64 nb = r.Var();
+    for (u64 k = 0; k < nb && r.ok; ++k)
+        m.siteBcis.push_back(u32(r.Var()));
+    u64 nc = r.Var();
+    for (u64 k = 0; k < nc && r.ok; ++k) {
+        u64 ci = r.Var();
+        if (ci >= m_checks.size())
+            r.ok = false;
+        else
+            m.checks.push_back({str(m_checks[usize(ci)].first), m_checks[usize(ci)].second});
+    }
+    for (const R6::Reloc& rel : m.relocs)
+        if (rel.sym >= m.symbols.size() || usize(rel.offset) + 8 > m.view.size())
+            r.ok = false;
     return r.ok;
 }
 

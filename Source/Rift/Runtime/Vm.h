@@ -20,6 +20,9 @@ class ClassPath;
 
 namespace Rift::Runtime {
 
+// Ends the process once Java shutdown has run, skipping the teardown of the VM's heaps and tables.
+[[noreturn]] void ExitProcessNow(int code);
+
 class Vm;
 class Interpreter;
 class Natives;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Rift/R6/CodeHeap.h"
+#include "Rift/Runtime/Image.h"
 #include "Rift/Runtime/Interpreter.h"
 #include "Rift/Runtime/Vm.h"
 
@@ -8,14 +9,13 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 
 namespace Rift::HIR {
 class Graph;
 }
 
 namespace Rift::Runtime {
-
-struct ImageMethod;
 
 
 struct JitOptions {
@@ -49,6 +49,11 @@ public:
     // Ahead-of-time compilation: code with relocations instead of addresses, and installing it in a later run.
     bool CompileForImage(VmThread& t, JMethod* m, ImageMethod& out, std::string& err);
     bool Install(VmThread& t, const ImageMethod& im, std::string& err);
+    // Keeps an image whose methods are installed when first called. bytes holds what the methods' code views point
+    // into, unless that outlives the VM already.
+    void AddImage(Image image, std::vector<u8> bytes = {});
+    // The entry of m from the image, installing it on the first call; nullptr when the image lacks it.
+    JitEntry FromImage(VmThread& t, JMethod* m);
     u32 Compiled() const { return m_compiled; }
 
 private:
@@ -68,6 +73,11 @@ private:
     JitEntry* m_table = nullptr;
     u32 m_compiled = 0;
     usize m_codeBytes = 0;
+    Image m_image;
+    std::vector<u8> m_imageBytes;
+    std::unordered_map<std::string_view, u32> m_imageIndex;
+    std::vector<u8> m_imageTried; // by method id
+    bool m_imageTrace = false;
 };
 
 } // namespace Rift::Runtime

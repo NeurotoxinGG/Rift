@@ -57,20 +57,12 @@ int Run(const Args& args) {
                 Diagnostics::Get().Error(path + ": " + err);
                 return false;
             }
-            Runtime::Jit& jit = vm.Interp().GetJit();
-            u32 installed = 0;
-            for (const Runtime::ImageMethod& m : image.methods) {
-                if (jit.Install(t, m, err))
-                    ++installed;
-                else if (std::getenv("RIFT_IMAGE_TRACE"))
-                    std::fprintf(stderr, "[image] %s\n", err.c_str());
-            }
-            if (std::getenv("RIFT_IMAGE_TRACE"))
-                std::fprintf(stderr, "[image] installed %u of %zu methods\n", installed, image.methods.size());
+            vm.Interp().GetJit().AddImage(std::move(image), std::move(bytes));
+            (void)t;
             return true;
         });
     }
-    return vm.Run(mainClass, programArgs);
+    Runtime::ExitProcessNow(vm.Run(mainClass, programArgs));
 }
 
 } // namespace Rift::Driver

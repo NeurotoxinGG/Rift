@@ -2,6 +2,7 @@
 #include "Rift/Cli/Diagnostics.h"
 #include "Rift/Driver/Bundle.h"
 #include "Rift/Driver/Commands.h"
+#include "Rift/Support/BootTrace.h"
 
 #include <cstdlib>
 
@@ -27,6 +28,7 @@ int main(int argc, char** argv) {
     }
 #endif
 #endif
+    Rift::BootMark("main");
     if (auto payload = Rift::Driver::EmbeddedPayload(); !payload.empty())
         return Rift::Driver::RunBundle(payload, argc, argv);
     using namespace Rift::Cli;

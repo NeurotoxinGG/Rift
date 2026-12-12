@@ -548,7 +548,7 @@ JMethod* LowerInvokeDynamic(Universe& u, JClass* caller, u16 cpIndex, std::strin
     Site site{u, caller, pool, bsm, sym.Str(name), sym.Str(desc), error};
     std::string_view owner = sym.Str(target.owner), method = sym.Str(target.name);
     bool lambda = owner == "java/lang/invoke/LambdaMetafactory";
-    std::string className = std::format("{}$${}${}", sym.Str(caller->name), lambda ? "Lambda" : "Indy", u.NextSyntheticId());
+    std::string className = std::format("{}$${}${}", sym.Str(caller->name), lambda ? "Lambda" : "Indy", cpIndex);
     Lowering l(site, className);
     bool ok;
     if (lambda && (method == "metafactory" || method == "altMetafactory"))

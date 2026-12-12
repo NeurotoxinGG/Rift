@@ -24,10 +24,20 @@ struct ImageMethod {
 };
 
 struct Image {
-    std::vector<ImageMethod> methods;
+    std::vector<ImageMethod> methods; // when built
 
     std::vector<u8> Serialize() const;
+    // Indexes the methods of bytes, which must outlive the image; each is parsed by LoadMethod when needed.
     bool Deserialize(std::span<const u8> bytes, std::string& error);
+    u32 Indexed() const { return u32(m_index.size()); }
+    std::string_view IndexedKey(u32 i) const { return m_strings[m_index[i].first]; }
+    bool LoadMethod(u32 i, ImageMethod& out) const;
+
+private:
+    std::span<const u8> m_bytes;
+    std::vector<std::string_view> m_strings;
+    std::vector<std::pair<u32, u64>> m_checks;
+    std::vector<std::pair<u32, usize>> m_index; // key string and offset of each method
 };
 
 } // namespace Rift::Runtime
