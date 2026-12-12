@@ -1,0 +1,377 @@
+#include "Rift/R6/X64.h"
+
+#include <cstring>
+
+namespace Rift::R6 {
+
+namespace {
+
+u8 Low(u8 r) { return r & 7; }
+u8 Ext(u8 r) { return (r >> 3) & 1; }
+u8 R(Gpr g) { return u8(g); }
+u8 R(Xmm x) { return u8(x); }
+
+u8 ScaleBits(u8 scale) {
+    switch (scale) {
+    case 2:
+        return 1;
+    case 4:
+        return 2;
+    case 8:
+        return 3;
+    default:
+        return 0;
+    }
+}
+
+bool FitsI8(i64 v) { return v >= -128 && v <= 127; }
+
+} // namespace
+
+Label Assembler::NewLabel() {
+    m_labels.push_back(~0u);
+    return Label{u32(m_labels.size() - 1)};
+}
+
+void Assembler::Bind(Label l) { m_labels[l.id] = Offset(); }
+
+void Assembler::Finish() {
+    for (const Fixup& f : m_fixups) {
+        i32 rel = i32(m_labels[f.label]) - i32(f.at + 4);
+        std::memcpy(m_code.data() + f.at, &rel, 4);
+    }
+    m_fixups.clear();
+}
+
+void Assembler::Bytes32(u32 v) {
+    for (int i = 0; i < 4; ++i)
+        Byte(u8(v >> (8 * i)));
+}
+
+void Assembler::Bytes64(u64 v) {
+    for (int i = 0; i < 8; ++i)
+        Byte(u8(v >> (8 * i)));
+}
+
+void Assembler::Rex(bool w, u8 reg, u8 index, u8 base, bool force) {
+    u8 rex = u8(0x40 | (w ? 8 : 0) | Ext(reg) << 2 | Ext(index) << 1 | Ext(base));
+    if (rex != 0x40 || force)
+        Byte(rex);
+}
+
+void Assembler::RexMem(bool w, u8 reg, const Mem& m, bool force) {
+    u8 index = m.index == Gpr::None ? 0 : R(m.index);
+    u8 base = m.base == Gpr::None ? 0 : R(m.base);
+    Rex(w, reg, index, base, force);
+}
+
+void Assembler::ModRmReg(u8 reg, u8 rm) { Byte(u8(0xc0 | Low(reg) << 3 | Low(rm))); }
+
+void Assembler::ModRmMem(u8 reg, const Mem& m) {
+    reg = Low(reg);
+    if (m.base == Gpr::None) {
+        // Absolute disp32 through a SIB with no base.
+        if (m.index == Gpr::None) {
+            Byte(u8(reg << 3 | 4));
+            Byte(0x25);
+        } else {
+            Byte(u8(reg << 3 | 4));
+            Byte(u8(ScaleBits(m.scale) << 6 | Low(R(m.index)) << 3 | 5));
+        }
+        Bytes32(u32(m.disp));
+        return;
+    }
+    u8 base = Low(R(m.base));
+    u8 mod = m.disp == 0 && base != 5 ? 0 : FitsI8(m.disp) ? 1 : 2;
+    if (m.index != Gpr::None || base == 4) {
+        Byte(u8(mod << 6 | reg << 3 | 4));
+        u8 index = m.index == Gpr::None ? 4 : Low(R(m.index));
+        Byte(u8(ScaleBits(m.scale) << 6 | index << 3 | base));
+    } else {
+        Byte(u8(mod << 6 | reg << 3 | base));
+    }
+    if (mod == 1)
+        Byte(u8(i8(m.disp)));
+    else if (mod == 2)
+        Bytes32(u32(m.disp));
+}
+
+void Assembler::OpRM(bool w, std::initializer_list<u8> opcode, u8 reg, const Mem& m, bool byteReg) {
+    RexMem(w, reg, m, byteReg && reg >= 4 && reg < 8);
+    for (u8 b : opcode)
+        Byte(b);
+    ModRmMem(reg, m);
+}
+
+void Assembler::OpRR(bool w, std::initializer_list<u8> opcode, u8 reg, u8 rm, bool byteRegs) {
+    bool force = byteRegs && ((reg >= 4 && reg < 8) || (rm >= 4 && rm < 8));
+    Rex(w, reg, 0, rm, force);
+    for (u8 b : opcode)
+        Byte(b);
+    ModRmReg(reg, rm);
+}
+
+void Assembler::MovRR(bool w64, Gpr dst, Gpr src) {
+    if (dst == src && w64)
+        return;
+    OpRR(w64, {0x8b}, R(dst), R(src));
+}
+
+void Assembler::MovRI(Gpr dst, i64 imm) {
+    u8 d = R(dst);
+    if (imm == 0) {
+        OpRR(false, {0x33}, d, d);
+    } else if (imm > 0 && imm <= 0xffffffffll) {
+        Rex(false, 0, 0, d);
+        Byte(u8(0xb8 | Low(d)));
+        Bytes32(u32(imm));
+    } else if (imm >= INT32_MIN && imm < 0) {
+        Rex(true, 0, 0, d);
+        Byte(0xc7);
+        ModRmReg(0, d);
+        Bytes32(u32(i32(imm)));
+    } else {
+        Rex(true, 0, 0, d);
+        Byte(u8(0xb8 | Low(d)));
+        Bytes64(u64(imm));
+    }
+}
+
+void Assembler::Load(u8 size, bool signExtend, Gpr dst, Mem m) {
+    u8 d = R(dst);
+    switch (size) {
+    case 1:
+        OpRM(signExtend, {0x0f, u8(signExtend ? 0xbe : 0xb6)}, d, m);
+        break;
+    case 2:
+        OpRM(signExtend, {0x0f, u8(signExtend ? 0xbf : 0xb7)}, d, m);
+        break;
+    case 4:
+        if (signExtend)
+            OpRM(true, {0x63}, d, m);
+        else
+            OpRM(false, {0x8b}, d, m);
+        break;
+    default:
+        OpRM(true, {0x8b}, d, m);
+        break;
+    }
+}
+
+void Assembler::Store(u8 size, Mem m, Gpr src) {
+    u8 s = R(src);
+    switch (size) {
+    case 1:
+        OpRM(false, {0x88}, s, m, true);
+        break;
+    case 2:
+        Byte(0x66);
+        OpRM(false, {0x89}, s, m);
+        break;
+    case 4:
+        OpRM(false, {0x89}, s, m);
+        break;
+    default:
+        OpRM(true, {0x89}, s, m);
+        break;
+    }
+}
+
+void Assembler::StoreImm(u8 size, Mem m, i32 imm) {
+    switch (size) {
+    case 1:
+        OpRM(false, {0xc6}, 0, m);
+        Byte(u8(imm));
+        break;
+    case 2:
+        Byte(0x66);
+        OpRM(false, {0xc7}, 0, m);
+        Byte(u8(imm));
+        Byte(u8(imm >> 8));
+        break;
+    case 4:
+        OpRM(false, {0xc7}, 0, m);
+        Bytes32(u32(imm));
+        break;
+    default:
+        OpRM(true, {0xc7}, 0, m);
+        Bytes32(u32(imm));
+        break;
+    }
+}
+
+void Assembler::Lea(Gpr dst, Mem m) { OpRM(true, {0x8d}, R(dst), m); }
+
+void Assembler::MovZx(u8 fromSize, Gpr dst, Gpr src) {
+    OpRR(false, {0x0f, u8(fromSize == 1 ? 0xb6 : 0xb7)}, R(dst), R(src), fromSize == 1);
+}
+
+void Assembler::MovSx(u8 fromSize, bool w64, Gpr dst, Gpr src) {
+    OpRR(w64, {0x0f, u8(fromSize == 1 ? 0xbe : 0xbf)}, R(dst), R(src), fromSize == 1);
+}
+
+void Assembler::Movsxd(Gpr dst, Gpr src) { OpRR(true, {0x63}, R(dst), R(src)); }
+
+void Assembler::AluRR(Alu op, bool w64, Gpr dst, Gpr src) { OpRR(w64, {u8(u8(op) << 3 | 3)}, R(dst), R(src)); }
+
+void Assembler::AluRI(Alu op, bool w64, Gpr dst, i32 imm) {
+    u8 d = R(dst);
+    Rex(w64, 0, 0, d);
+    if (FitsI8(imm)) {
+        Byte(0x83);
+        ModRmReg(u8(op), d);
+        Byte(u8(i8(imm)));
+    } else {
+        Byte(0x81);
+        ModRmReg(u8(op), d);
+        Bytes32(u32(imm));
+    }
+}
+
+void Assembler::AluRM(Alu op, bool w64, Gpr dst, Mem m) { OpRM(w64, {u8(u8(op) << 3 | 3)}, R(dst), m); }
+
+void Assembler::AluMI(Alu op, u8 size, Mem m, i32 imm) {
+    if (size == 1) {
+        OpRM(false, {0x80}, u8(op), m);
+        Byte(u8(imm));
+        return;
+    }
+    if (size == 2)
+        Byte(0x66);
+    bool small = FitsI8(imm);
+    OpRM(size == 8, {u8(small ? 0x83 : 0x81)}, u8(op), m);
+    if (small)
+        Byte(u8(i8(imm)));
+    else if (size == 2) {
+        Byte(u8(imm));
+        Byte(u8(imm >> 8));
+    } else
+        Bytes32(u32(imm));
+}
+
+void Assembler::TestRR(bool w64, Gpr a, Gpr b) { OpRR(w64, {0x85}, R(b), R(a)); }
+
+void Assembler::TestRI(bool w64, Gpr a, i32 imm) {
+    u8 r = R(a);
+    Rex(w64, 0, 0, r);
+    if (r == 0) {
+        Byte(0xa9);
+    } else {
+        Byte(0xf7);
+        ModRmReg(0, r);
+    }
+    Bytes32(u32(imm));
+}
+
+void Assembler::ImulRR(bool w64, Gpr dst, Gpr src) { OpRR(w64, {0x0f, 0xaf}, R(dst), R(src)); }
+
+void Assembler::ImulRRI(bool w64, Gpr dst, Gpr src, i32 imm) {
+    if (FitsI8(imm)) {
+        OpRR(w64, {0x6b}, R(dst), R(src));
+        Byte(u8(i8(imm)));
+    } else {
+        OpRR(w64, {0x69}, R(dst), R(src));
+        Bytes32(u32(imm));
+    }
+}
+
+void Assembler::Idiv(bool w64, Gpr src) { OpRR(w64, {0xf7}, 7, R(src)); }
+void Assembler::SignExtendAx(bool w64) {
+    if (w64)
+        Byte(0x48);
+    Byte(0x99);
+}
+void Assembler::Neg(bool w64, Gpr r) { OpRR(w64, {0xf7}, 3, R(r)); }
+void Assembler::Not(bool w64, Gpr r) { OpRR(w64, {0xf7}, 2, R(r)); }
+void Assembler::ShiftCl(Shift op, bool w64, Gpr r) { OpRR(w64, {0xd3}, u8(op), R(r)); }
+
+void Assembler::ShiftI(Shift op, bool w64, Gpr r, u8 imm) {
+    if (imm == 1) {
+        OpRR(w64, {0xd1}, u8(op), R(r));
+    } else {
+        OpRR(w64, {0xc1}, u8(op), R(r));
+        Byte(imm);
+    }
+}
+
+void Assembler::Setcc(Cc c, Gpr r) { OpRR(false, {0x0f, u8(0x90 | u8(c))}, 0, R(r), true); }
+void Assembler::Cmov(Cc c, bool w64, Gpr dst, Gpr src) { OpRR(w64, {0x0f, u8(0x40 | u8(c))}, R(dst), R(src)); }
+void Assembler::Xchg(bool w64, Gpr a, Gpr b) { OpRR(w64, {0x87}, R(a), R(b)); }
+
+void Assembler::Jmp(Label l) {
+    Byte(0xe9);
+    m_fixups.push_back({Offset(), l.id});
+    Bytes32(0);
+}
+
+void Assembler::Jcc(Cc c, Label l) {
+    Byte(0x0f);
+    Byte(u8(0x80 | u8(c)));
+    m_fixups.push_back({Offset(), l.id});
+    Bytes32(0);
+}
+
+void Assembler::JmpR(Gpr r) { OpRR(false, {0xff}, 4, R(r)); }
+void Assembler::CallR(Gpr r) { OpRR(false, {0xff}, 2, R(r)); }
+
+void Assembler::Call(const void* target) {
+    MovRI(Gpr::R11, i64(reinterpret_cast<uintptr_t>(target)));
+    CallR(Gpr::R11);
+}
+
+void Assembler::Ret() { Byte(0xc3); }
+
+void Assembler::Push(Gpr r) {
+    Rex(false, 0, 0, R(r));
+    Byte(u8(0x50 | Low(R(r))));
+}
+
+void Assembler::Pop(Gpr r) {
+    Rex(false, 0, 0, R(r));
+    Byte(u8(0x58 | Low(R(r))));
+}
+
+void Assembler::Int3() { Byte(0xcc); }
+void Assembler::Ud2() {
+    Byte(0x0f);
+    Byte(0x0b);
+}
+
+void Assembler::SseRR(u8 prefix, u8 op, u8 reg, u8 rm, bool w) {
+    if (prefix)
+        Byte(prefix);
+    Rex(w, reg, 0, rm);
+    Byte(0x0f);
+    Byte(op);
+    ModRmReg(reg, rm);
+}
+
+void Assembler::SseRM(u8 prefix, u8 op, u8 reg, const Mem& m, bool w) {
+    if (prefix)
+        Byte(prefix);
+    RexMem(w, reg, m);
+    Byte(0x0f);
+    Byte(op);
+    ModRmMem(reg, m);
+}
+
+void Assembler::MovX(bool dbl, Xmm dst, Xmm src) {
+    if (dst != src)
+        SseRR(0, 0x28, R(dst), R(src)); // movaps copies either width
+    (void)dbl;
+}
+
+void Assembler::LoadX(bool dbl, Xmm dst, Mem m) { SseRM(dbl ? 0xf2 : 0xf3, 0x10, R(dst), m); }
+void Assembler::StoreX(bool dbl, Mem m, Xmm src) { SseRM(dbl ? 0xf2 : 0xf3, 0x11, R(src), m); }
+void Assembler::SseOp(Sse op, bool dbl, Xmm dst, Xmm src) { SseRR(dbl ? 0xf2 : 0xf3, u8(op), R(dst), R(src)); }
+void Assembler::Ucomi(bool dbl, Xmm a, Xmm b) { SseRR(dbl ? 0x66 : 0, 0x2e, R(a), R(b)); }
+void Assembler::CvtSi2F(bool dbl, bool w64, Xmm dst, Gpr src) { SseRR(dbl ? 0xf2 : 0xf3, 0x2a, R(dst), R(src), w64); }
+void Assembler::CvttF2Si(bool dbl, bool w64, Gpr dst, Xmm src) { SseRR(dbl ? 0xf2 : 0xf3, 0x2c, R(dst), R(src), w64); }
+void Assembler::CvtF2F(bool toDbl, Xmm dst, Xmm src) { SseRR(toDbl ? 0xf3 : 0xf2, 0x5a, R(dst), R(src)); }
+void Assembler::MovdToX(bool w64, Xmm dst, Gpr src) { SseRR(0x66, 0x6e, R(dst), R(src), w64); }
+void Assembler::MovdFromX(bool w64, Gpr dst, Xmm src) { SseRR(0x66, 0x7e, R(src), R(dst), w64); }
+void Assembler::Xorps(Xmm dst, Xmm src) { SseRR(0, 0x57, R(dst), R(src)); }
+void Assembler::MovupsLoad(Xmm dst, Mem m) { SseRM(0, 0x10, R(dst), m); }
+void Assembler::MovupsStore(Mem m, Xmm src) { SseRM(0, 0x11, R(src), m); }
+
+} // namespace Rift::R6
