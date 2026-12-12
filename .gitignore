@@ -4,3 +4,4 @@
 !/Tests/**/*.class
 .idea/
 .vs/
+/logs/
