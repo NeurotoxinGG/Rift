@@ -23,7 +23,7 @@ const FieldInfo* ClassFile::FindField(Symbol n, Symbol d) const {
 
 namespace {
 
-constexpr u16 MaxSupportedMajor = 69;
+constexpr u16 MaxSupportedMajor = 71;
 
 enum class Attr : u8 {
     Unknown,

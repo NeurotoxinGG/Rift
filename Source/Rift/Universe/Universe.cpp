@@ -120,7 +120,11 @@ JClass* Universe::Load(Symbol name) {
     JClass* c = NewClass(name);
     if (!cf) {
         c->state = ClassState::Error;
-        Error("class not found: " + std::string(m_symbols.Str(name)));
+        const std::string& why = m_classPath.LastError();
+        if (!why.empty() && why.starts_with(m_symbols.Str(name)))
+            Error(why);
+        else
+            Error("class not found: " + std::string(m_symbols.Str(name)));
         return nullptr;
     }
     c->state = ClassState::Loading;
