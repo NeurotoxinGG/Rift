@@ -4,6 +4,7 @@
 #include "Rift/MIR/Mir.h"
 #include "Rift/Opt/Inline.h"
 #include "Rift/Opt/Pipeline.h"
+#include "Rift/Opt/IfConvert.h"
 #include "Rift/Opt/Intrinsics.h"
 #include "Rift/Opt/RangeChecks.h"
 #include "Rift/Opt/ScalarReplace.h"
@@ -1584,6 +1585,8 @@ JitEntry Jit::Compile(VmThread& t, JMethod* m) {
     if (m_options.escapeAnalysis && Opt::ScalarReplace(*g).allocations)
         Opt::Optimize(*g, st);
     if (Opt::MemoryStats ms = Opt::OptimizeMemory(*g); ms.boundsChecksRemoved || ms.loadsForwarded)
+        Opt::Optimize(*g, st);
+    if (Opt::IfConvert(*g).converted)
         Opt::Optimize(*g, st);
 
     static std::deque<InlineCache> caches;

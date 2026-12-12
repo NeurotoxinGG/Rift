@@ -1,5 +1,7 @@
 #include "Rift/Runtime/Interpreter.h"
 
+#include "Rift/Opt/Intrinsics.h"
+
 #include "Rift/HIR/GraphBuilder.h"
 #include "Rift/Opt/Pipeline.h"
 #include "Rift/Runtime/Heap.h"
@@ -653,6 +655,30 @@ u64 Interpreter::Execute(VmThread& t, MethodCode& code, const u64* args, u32 arg
         case Op::Select:
             *d = (s[in.a] & 1) ? s[in.b] : s[in.c];
             break;
+        case Op::Intrinsic:
+        case Op::IntrinsicGuard: {
+            u64 args[3];
+            u32 n = 0;
+            for (u32 o : {in.a, in.b, in.c})
+                if (o != NoIndex)
+                    args[n++] = s[o];
+            auto id = Opt::Intrinsic(in.aux);
+            auto r = Opt::FoldIntrinsic(id, std::span<const u64>(args, n));
+            if (!r) {
+                using enum Opt::Intrinsic;
+                bool div = id == FloorDivI || id == FloorDivL || id == FloorModI || id == FloorModL ||
+                           id == DivideUnsignedI || id == DivideUnsignedL || id == RemainderUnsignedI ||
+                           id == RemainderUnsignedL;
+                std::string msg = div                  ? "/ by zero"
+                                  : id == AbsExactI    ? "Overflow to represent absolute value of Integer.MIN_VALUE"
+                                  : id == AbsExactL    ? "Overflow to represent absolute value of Long.MIN_VALUE"
+                                  : in.sub == Type::I64 && id != ToIntExact ? "long overflow"
+                                                                            : "integer overflow";
+                THROW_NEW("java/lang/ArithmeticException", msg)
+            }
+            *d = Canon(in.type, *r);
+            break;
+        }
         case Op::NullCheck:
             if (!s[in.a])
                 THROW_NEW("java/lang/NullPointerException", {})

@@ -109,6 +109,7 @@ private:
     bool NonNull(ValueId v) const { return m_g.StampOf(v).IsNonNull(); }
 
     ValueId MakeInt(ValueId at, Type t, i64 v);
+    ValueId MatchRotate(ValueId v, ValueId a, ValueId b);
     ValueId MakeFloat(ValueId at, Type t, f64 v);
     ValueId MakeBool(ValueId at, bool b) { return MakeInt(at, Type::Bool, b); }
 
@@ -264,6 +265,38 @@ ValueId Canonicalizer::FoldBinary(ValueId v) {
 }
 
 // Note: creating values may reallocate the value array; never hold a Value& across MakeInt/MakeFloat.
+// (x << n) | (x >>> (w - n)), also joined by + or ^ since the bits never overlap, is a rotate left by n.
+ValueId Canonicalizer::MatchRotate(ValueId v, ValueId a, ValueId b) {
+    Type t = m_g.V(v).type;
+    if (t != Type::I32 && t != Type::I64)
+        return NoIndex;
+    if (m_g.V(a).op == Op::UShr)
+        std::swap(a, b);
+    if (m_g.V(a).op != Op::Shl || m_g.V(b).op != Op::UShr)
+        return NoIndex;
+    ValueId x = m_g.Operand(a, 0);
+    if (m_g.Operand(b, 0) != x)
+        return NoIndex;
+    ValueId n = m_g.Operand(a, 1), m = m_g.Operand(b, 1);
+    u32 width = t == Type::I32 ? 32 : 64;
+    bool match = false;
+    if (IsConst(n) && IsConst(m)) {
+        u32 l = u32(IntOf(n)) & (width - 1), r = u32(IntOf(m)) & (width - 1);
+        match = l != 0 && (l + r) == width;
+    } else if (m_g.V(m).op == Op::Neg && m_g.Operand(m, 0) == n) {
+        match = true;
+    } else if (m_g.V(m).op == Op::Sub && m_g.Operand(m, 1) == n && IsConst(m_g.Operand(m, 0)) &&
+               (u32(IntOf(m_g.Operand(m, 0))) & (width - 1)) == 0) {
+        match = true;
+    }
+    if (!match)
+        return NoIndex;
+    ValueId ops[2] = {x, n};
+    ValueId r = m_g.InsertBefore(v, Op::Intrinsic, t, ops, u64(t == Type::I32 ? Intrinsic::RotlI : Intrinsic::RotlL));
+    Track(r, 1);
+    return r;
+}
+
 ValueId Canonicalizer::SimplifyBinary(ValueId v) {
     Value& x = m_g.V(v);
     if (IsCommutative(x.op) && IsConst(m_g.Operand(v, 0)) && !IsConst(m_g.Operand(v, 1))) {
@@ -293,6 +326,8 @@ ValueId Canonicalizer::SimplifyBinary(ValueId v) {
             return simplified(MakeInt(v, t, 0));
         if (x.op == Op::Or && IsConstInt(b, -1))
             return simplified(b);
+        if (ValueId r = MatchRotate(v, a, b); r != NoIndex)
+            return simplified(r);
         break;
     case Op::Sub:
         if (IsConstInt(b, 0))
@@ -585,6 +620,14 @@ ValueId Canonicalizer::Simplify(ValueId v) {
     case Op::Extend:
     case Op::Narrow:
         return FoldConvert(v);
+    case Op::Select: {
+        ValueId c = m_g.Operand(v, 0), a = m_g.Operand(v, 1), b = m_g.Operand(v, 2);
+        if (a == b)
+            return ++m_stats.simplified, a;
+        if (IsConst(c))
+            return ++m_stats.folded, (m_g.V(c).aux & 1) ? a : b;
+        return NoIndex;
+    }
     case Op::Intrinsic:
     case Op::IntrinsicGuard: {
         u64 args[4];
