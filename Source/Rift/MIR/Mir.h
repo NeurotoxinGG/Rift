@@ -3,6 +3,7 @@
 #include "Rift/Support/Types.h"
 
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace Rift::MIR {
@@ -43,6 +44,7 @@ enum class Op : u8 {
     Thread,    // the VmThread* the function was entered with
     Args,      // the argument array pointer the function was entered with
     Const,     // imm (float constants hold their bits)
+    Sym,       // I64 address imm of the relocatable symbol sym; never folded into other instructions
     StackAddr, // address of a frame area of imm bytes, distinct per instruction
     Add, Sub, Mul, And, Or, Xor, Shl, Sar, Shr,
     SDiv, SRem, // Java semantics: MIN / -1 == MIN, MIN % -1 == 0; divisor is never zero
@@ -69,7 +71,7 @@ enum class Op : u8 {
     BitsToF, FToBits,
     Load,  // [a + b * scale + imm] with b optional; mem and scale in aux
     Store, // [a + b * scale + imm] = c
-    Call,  // native call of the function at imm with operands as arguments; I64 or Void result
+    Call,  // native call of the function at imm (the symbol sym when set) with operands as arguments; I64 or Void result
     CallInd, // native call of the function operand 0 points to, with the remaining operands as arguments
     // Terminators.
     Jump, Branch, Switch, Ret, Trap,
@@ -88,6 +90,7 @@ struct Inst {
     u32 operandCount = 0;
     i64 imm = 0;
     u32 bci = None;
+    u32 sym = None; // index into Function::symbols
 };
 
 struct Succ {
@@ -107,6 +110,16 @@ struct Block {
 class Function {
 public:
     std::string name;
+    // Names of the runtime entities Sym values and calls refer to, for code that is relocated after compilation.
+    std::vector<std::string> symbols;
+
+    u32 Symbol(std::string_view s) {
+        for (u32 i = 0; i < symbols.size(); ++i)
+            if (symbols[i] == s)
+                return i;
+        symbols.emplace_back(s);
+        return u32(symbols.size() - 1);
+    }
 
     BlockId NewBlock();
     ValueId AddParam(BlockId b, Ty t);

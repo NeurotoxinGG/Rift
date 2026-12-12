@@ -131,6 +131,7 @@ private:
 
     const Function& F;
     std::string& m_error;
+    std::vector<Reloc> m_relocs;
     Assembler A;
     std::vector<BlockId> m_order;
     std::vector<u32> m_pos;
@@ -702,6 +703,12 @@ void Gen::EmitInst(ValueId v) {
     case Op::Const:
     case Op::StackAddr:
         break;
+    case Op::Sym: {
+        Gpr d = DestGpr(v);
+        m_relocs.push_back({A.MovRI64(d, in.imm), in.sym});
+        FinishGpr(v, d);
+        break;
+    }
     case Op::Add:
     case Op::Sub:
     case Op::And:
@@ -1160,10 +1167,14 @@ void Gen::EmitInst(ValueId v) {
         for (u32 i = 0; i < count && i < 4; ++i)
             moves.push_back({Loc{Loc::Gp, u8(ArgRegs[i])}, L(F.Operand(v, first + i))});
         ParallelMove(moves);
-        if (first)
+        if (first) {
             A.CallR(Scratch1);
-        else
+        } else if (in.sym != None) {
+            m_relocs.push_back({A.MovRI64(Scratch1, in.imm), in.sym});
+            A.CallR(Scratch1);
+        } else {
             A.Call(reinterpret_cast<const void*>(in.imm));
+        }
         if (in.ty != Ty::Void)
             FromGpr(L(v), Gpr::Rax);
         break;
@@ -1339,6 +1350,7 @@ bool Gen::Run(std::vector<u8>& out, CodeStats* stats) {
     if (stats) {
         stats->spills = m_spillSlots;
         stats->frameSize = m_frame;
+        stats->relocs = std::move(m_relocs);
     }
     return true;
 }

@@ -49,6 +49,7 @@ public:
     void MovRR(bool w64, Gpr dst, Gpr src);
     void MovRI(Gpr dst, i64 imm);
     void MovRIKeepFlags(Gpr dst, i64 imm); // never a zeroing xor
+    u32 MovRI64(Gpr dst, i64 imm);         // always a 10-byte movabs; returns the offset of the immediate
     // Sign-extending 1- and 2-byte loads extend into 32 bits unless wide.
     void Load(u8 size, bool signExtend, Gpr dst, Mem m, bool wide = true);
     void Load64(Gpr dst, Mem m) { Load(8, false, dst, m); }

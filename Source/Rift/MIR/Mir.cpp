@@ -65,7 +65,7 @@ void Function::Trap(BlockId b) { Emit(b, Op::Trap, Ty::Void); }
 namespace {
 
 const char* OpName(Op op) {
-    static const char* names[] = {"param", "thread", "args",  "const", "stackaddr", "add",    "sub",    "mul",
+    static const char* names[] = {"param", "thread", "args",  "const", "sym", "stackaddr", "add",    "sub",    "mul",
                                   "and",   "or",     "xor",   "shl",   "sar",       "shr",    "sdiv",   "srem",
                                   "neg",   "clz",    "ctz",   "popcnt", "bswap",    "rotl",   "rotr",   "udiv",  "urem",
                                   "mulhigh", "umulhigh", "fadd",   "fsub",  "fmul",  "fdiv",      "fneg",   "fsqrt",
@@ -100,6 +100,8 @@ std::string Function::Print() const {
             if (in.op == Op::Const || in.op == Op::Load || in.op == Op::Store || in.op == Op::StackAddr ||
                 in.op == Op::Call)
                 out += std::format(" #{:#x}", in.imm);
+            if (in.sym != None)
+                out += std::format(" @{}", symbols[in.sym]);
             if (in.op == Op::Cmp || in.op == Op::FCmp)
                 out += std::format(" cond{}", u32(in.cond));
             for (usize s = 0; s < blk.succs.size() && IsTerminator(in.op); ++s) {

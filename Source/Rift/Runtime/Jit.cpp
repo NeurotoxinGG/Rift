@@ -218,6 +218,30 @@ u64 HFma32(u64 a, u64 b, u64 c) {
 }
 
 template <typename F> i64 Fn(F* f) { return i64(reinterpret_cast<uintptr_t>(f)); }
+
+#define RIFT_JIT_HELPERS(X)                                                                                            \
+    X(HThrow) X(HLinkError) X(HInitClass) X(HNew) X(HNewArray) X(HNewMulti) X(HAssignable) X(HArrayStoreCheck)         \
+    X(HInvoke) X(HInvokeVirtual) X(HInvokeHandle) X(HResolveConstant) X(HMonitorEnter) X(HMonitorExit) X(HYield)       \
+    X(HFRem32) X(HFRem64) X(HRound64) X(HRound32) X(HFma64) X(HFma32)
+
+struct HelperInfo {
+    const char* name;
+    i64 address;
+};
+
+const std::vector<HelperInfo>& Helpers() {
+#define RIFT_HELPER_ENTRY(n) HelperInfo{#n, Fn(&n)},
+    static const std::vector<HelperInfo> helpers = {RIFT_JIT_HELPERS(RIFT_HELPER_ENTRY)};
+#undef RIFT_HELPER_ENTRY
+    return helpers;
+}
+
+const char* HelperName(i64 address) {
+    for (const HelperInfo& h : Helpers())
+        if (h.address == address)
+            return h.name;
+    return nullptr;
+}
 i64 Ptr(const void* p) { return i64(reinterpret_cast<uintptr_t>(p)); }
 
 constexpr i64 OffException = offsetof(VmThread, exception);
@@ -326,8 +350,10 @@ M::Cond MirCond(H::Cond c) { return M::Cond(u8(c)); }
 class Lowering {
 public:
     Lowering(Vm& vm, VmThread& t, H::Graph& g, M::Function& f, MethodCode& frameCode, std::deque<InlineCache>& caches,
-             JitEntry* table)
-        : m_vm(vm), m_t(t), G(g), F(f), m_frameCode(frameCode), m_caches(caches), m_table(table) {}
+             JitEntry* table, bool aot = false)
+        : m_vm(vm), m_t(t), G(g), F(f), m_frameCode(frameCode), m_caches(caches), m_table(table), m_aot(aot) {}
+
+    u32 CacheCount() const { return m_cacheCount; }
 
     bool Run(std::string& error);
 
@@ -350,7 +376,47 @@ private:
         F.I(v).mem = mem;
         F.I(v).scale = scale;
     }
-    MV Call(i64 fn, Ty ty, const std::vector<MV>& args) { return F.EmitN(m_cur, M::Op::Call, ty, args, fn); }
+    MV Call(i64 fn, Ty ty, const std::vector<MV>& args) {
+        MV v = F.EmitN(m_cur, M::Op::Call, ty, args, fn);
+        if (m_aot) {
+            if (const char* n = HelperName(fn))
+                F.I(v).sym = F.Symbol(std::string("fn:") + n);
+            else
+                Unrelocatable("call");
+        }
+        return v;
+    }
+    MV CallNamed(i64 fn, std::string_view sym, Ty ty, const std::vector<MV>& args) {
+        MV v = F.EmitN(m_cur, M::Op::Call, ty, args, fn);
+        if (m_aot)
+            F.I(v).sym = F.Symbol(sym);
+        return v;
+    }
+    // An address that names a runtime entity: a plain constant for the JIT, a relocated symbol for an image.
+    MV KS(const void* p, std::string_view sym) {
+        if (!m_aot)
+            return K(Ptr(p));
+        MV v = F.Emit(m_cur, M::Op::Sym, Ty::I64, {}, Ptr(p));
+        F.I(v).sym = F.Symbol(sym);
+        return v;
+    }
+    MV KId(i64 v, std::string_view sym) {
+        if (!m_aot)
+            return K(v);
+        MV r = F.Emit(m_cur, M::Op::Sym, Ty::I64, {}, v);
+        F.I(r).sym = F.Symbol(sym);
+        return r;
+    }
+    std::string Str(Symbol s) const { return std::string(m_vm.Sym().Str(s)); }
+    std::string ClassSym(RClass* c) const { return "class:" + std::string(c->Name()); }
+    std::string MethodKey(JMethod* m) const { return Str(m->owner->name) + "." + Str(m->name) + Str(m->desc); }
+    std::string StaticSym(JField* f) const { return "static:" + Str(f->owner->name) + "." + Str(f->name) + ":" + Str(f->desc); }
+    MV KClass(RClass* c) { return KS(c, ClassSym(c)); }
+    MV KMethod(JMethod* m) { return KS(m, "method:" + MethodKey(m)); }
+    void Unrelocatable(std::string_view what) {
+        if (m_aot && m_aotError.empty())
+            m_aotError = std::format("not relocatable: {}", what);
+    }
     MV Cmp(M::Cond c, MV a, MV b) {
         MV v = E(M::Op::Cmp, Ty::I32, {a, b});
         F.I(v).cond = c;
@@ -408,6 +474,9 @@ private:
     MethodCode& m_frameCode;
     std::deque<InlineCache>& m_caches;
     JitEntry* m_table;
+    bool m_aot = false;
+    std::string m_aotError;
+    u32 m_cacheCount = 0;
     std::vector<MV> m_map;
     std::vector<MB> m_head;
     std::unordered_map<H::BlockId, MB> m_dispatch;
@@ -474,7 +543,7 @@ void Lowering::SetSite(u32 bci) {
 
 void Lowering::PushFrame() {
     St(M::Mem::U64, m_frame, OffFrameParent, Ld(M::Mem::U64, Ty::I64, m_thread, OffTop));
-    St(M::Mem::U64, m_frame, OffFrameCode, K(Ptr(&m_frameCode)));
+    St(M::Mem::U64, m_frame, OffFrameCode, KS(&m_frameCode, "self:frame"));
     St(M::Mem::U32, m_frame, OffFramePc, K(0, Ty::I32));
     St(M::Mem::U64, m_thread, OffTop, m_frame);
 }
@@ -608,16 +677,16 @@ M::ValueId Lowering::Allocate(MV bytes, RClass* klass, MV length, const std::fun
     Heap::InlineState h = m_vm.GetHeap().Inline();
     MB join = NewBlock(), fits = NewBlock(), fast = NewBlock(), slowB = NewBlock(true);
     MV r = F.AddParam(join, Ty::I64);
-    MV top = Ld(M::Mem::U64, Ty::I64, K(Ptr(h.top)), 0);
+    MV top = Ld(M::Mem::U64, Ty::I64, KS(h.top, "vm:heap.top"), 0);
     MV newTop = E(M::Op::Add, Ty::I64, {top, bytes});
-    Branch(Cmp(M::Cond::Above, newTop, Ld(M::Mem::U64, Ty::I64, K(Ptr(h.end)), 0)), slowB, fits);
+    Branch(Cmp(M::Cond::Above, newTop, Ld(M::Mem::U64, Ty::I64, KS(h.end, "vm:heap.end"), 0)), slowB, fits);
     m_cur = fits;
-    MV used = E(M::Op::Add, Ty::I64, {Ld(M::Mem::U64, Ty::I64, K(Ptr(h.used)), 0), bytes});
-    Branch(Cmp(M::Cond::AboveEq, used, Ld(M::Mem::U64, Ty::I64, K(Ptr(h.nextCollection)), 0)), slowB, fast);
+    MV used = E(M::Op::Add, Ty::I64, {Ld(M::Mem::U64, Ty::I64, KS(h.used, "vm:heap.used"), 0), bytes});
+    Branch(Cmp(M::Cond::AboveEq, used, Ld(M::Mem::U64, Ty::I64, KS(h.nextCollection, "vm:heap.next"), 0)), slowB, fast);
     m_cur = fast;
-    St(M::Mem::U64, K(Ptr(h.top)), 0, newTop);
-    St(M::Mem::U64, K(Ptr(h.used)), 0, used);
-    MV chunk = Ld(M::Mem::U64, Ty::I64, K(Ptr(h.current)), 0);
+    St(M::Mem::U64, KS(h.top, "vm:heap.top"), 0, newTop);
+    St(M::Mem::U64, KS(h.used, "vm:heap.used"), 0, used);
+    MV chunk = Ld(M::Mem::U64, Ty::I64, KS(h.current, "vm:heap.current"), 0);
     MV base = Ld(M::Mem::U64, Ty::I64, chunk, Heap::ChunkBaseOffset);
     MV starts = Ld(M::Mem::U64, Ty::I64, chunk, Heap::ChunkStartsOffset);
     MV bit = E(M::Op::Shr, Ty::I64, {E(M::Op::Sub, Ty::I64, {top, base}), K(3)});
@@ -625,7 +694,7 @@ M::ValueId Lowering::Allocate(MV bytes, RClass* klass, MV length, const std::fun
     MV mask = E(M::Op::Shl, Ty::I64, {K(1), bit});
     MV old = Ld(M::Mem::U64, Ty::I64, starts, 0, word, 8);
     St(M::Mem::U64, starts, 0, E(M::Op::Or, Ty::I64, {old, mask}), word, 8);
-    St(M::Mem::U64, top, OffKlass, K(Ptr(klass)));
+    St(M::Mem::U64, top, OffKlass, KClass(klass));
     if (length != M::None)
         St(M::Mem::U32, top, OffLength, length);
     F.Jump(m_cur, join, {top});
@@ -638,7 +707,7 @@ M::ValueId Lowering::Allocate(MV bytes, RClass* klass, MV length, const std::fun
 }
 
 void Lowering::Poll() {
-    MV waiters = Ld(M::Mem::U32, Ty::I32, K(Ptr(m_vm.Lock().WaitersCounter())), 0);
+    MV waiters = Ld(M::Mem::U32, Ty::I32, KS(m_vm.Lock().WaitersCounter(), "vm:lock.waiters"), 0);
     MV c = Cmp(M::Cond::Ne, waiters, K(0, Ty::I32));
     MB slow = NewBlock(true), cont = NewBlock();
     Branch(c, slow, cont);
@@ -694,21 +763,22 @@ bool Lowering::LowerValue(H::ValueId v) {
         Object* s = m_vm.ConstantString(m_t, Symbol{u32(x.aux)});
         if (m_t.exception)
             return false;
-        r = K(Ptr(s));
+        r = KS(s, "str:" + Str(Symbol{u32(x.aux)}));
         break;
     }
     case H::Op::ConstClass: {
         Object* mirror = m_vm.Mirror(m_t, m_vm.Class(x.Ptr<JClass>()));
         if (m_t.exception)
             return false;
-        r = K(Ptr(mirror));
+        r = KS(mirror, "mirror:" + std::string(m_vm.Class(x.Ptr<JClass>())->Name()));
         break;
     }
     case H::Op::ConstMethodType:
     case H::Op::ConstMethodHandle:
         SetSite(x.bci);
+        Unrelocatable("method handle constant");
         r = Call(Fn(&HResolveConstant), Ty::I64,
-                 {m_thread, K(Ptr(G.Method())), K(i64(x.op)), K(i64(x.aux))});
+                 {m_thread, KMethod(G.Method()), K(i64(x.op)), K(i64(x.aux))});
         CheckException();
         break;
     case H::Op::ExceptionObject:
@@ -879,11 +949,11 @@ bool Lowering::LowerValue(H::ValueId v) {
         Branch(Cmp(M::Cond::Eq, r, K(0)), done, check);
         m_cur = check;
         MV k = Ld(M::Mem::U64, Ty::I64, r, OffKlass);
-        Branch(Cmp(M::Cond::Eq, k, K(Ptr(target))), done, slow);
+        Branch(Cmp(M::Cond::Eq, k, KClass(target)), done, slow);
         m_cur = slow;
-        MV ok = Call(Fn(&HAssignable), Ty::I64, {m_thread, k, K(Ptr(target))});
+        MV ok = Call(Fn(&HAssignable), Ty::I64, {m_thread, k, KClass(target)});
         MV bad = Cmp(M::Cond::Eq, E(M::Op::Trunc, Ty::I32, {ok}), K(0, Ty::I32));
-        Branch(bad, ThrowBlock(ThrowKind::ClassCast, r, K(Ptr(target)), x.bci), done);
+        Branch(bad, ThrowBlock(ThrowKind::ClassCast, r, KClass(target), x.bci), done);
         m_cur = done;
         break;
     }
@@ -906,12 +976,12 @@ bool Lowering::LowerValue(H::ValueId v) {
         RClass* c = m_vm.Class(x.Ptr<JClass>());
         if (c->init == InitState::Initialized)
             return true;
-        MV state = Ld(M::Mem::U8, Ty::I32, K(Ptr(c)), OffInit);
+        MV state = Ld(M::Mem::U8, Ty::I32, KClass(c), OffInit);
         MB slow = NewBlock(true), done = NewBlock();
         Branch(Cmp(M::Cond::Ne, state, K(i64(InitState::Initialized), Ty::I32)), slow, done);
         m_cur = slow;
         SetSite(x.bci);
-        Call(Fn(&HInitClass), Ty::I64, {m_thread, K(Ptr(c))});
+        Call(Fn(&HInitClass), Ty::I64, {m_thread, KClass(c)});
         CheckException();
         F.Jump(m_cur, done);
         m_cur = done;
@@ -919,7 +989,7 @@ bool Lowering::LowerValue(H::ValueId v) {
     }
     case H::Op::LinkError: {
         SetSite(x.bci);
-        Call(Fn(&HLinkError), Ty::I64, {m_thread, K(i64(x.aux))});
+        Call(Fn(&HLinkError), Ty::I64, {m_thread, KId(i64(x.aux), "symid:" + Str(Symbol{u32(x.aux)}))});
         F.Jump(m_cur, ExitTarget());
         m_cur = NewBlock(); // unreachable remainder
         return true;
@@ -933,16 +1003,16 @@ bool Lowering::LowerValue(H::ValueId v) {
         F.Branch(m_cur, Cmp(M::Cond::Eq, o, K(0)), join, check, {zero}, {});
         m_cur = check;
         MV k = Ld(M::Mem::U64, Ty::I64, o, OffKlass);
-        F.Branch(m_cur, Cmp(M::Cond::Eq, k, K(Ptr(target))), join, slow, {one}, {});
+        F.Branch(m_cur, Cmp(M::Cond::Eq, k, KClass(target)), join, slow, {one}, {});
         m_cur = slow;
-        MV res = Call(Fn(&HAssignable), Ty::I64, {m_thread, k, K(Ptr(target))});
+        MV res = Call(Fn(&HAssignable), Ty::I64, {m_thread, k, KClass(target)});
         F.Jump(m_cur, join, {E(M::Op::Bool, Ty::I32, {E(M::Op::Trunc, Ty::I32, {res})})});
         m_cur = join;
         break;
     }
     case H::Op::ClassIs: {
         MV o = op(0);
-        MV target = K(Ptr(m_vm.Class(x.Ptr<JClass>())));
+        MV target = KClass(m_vm.Class(x.Ptr<JClass>()));
         if (G.StampOf(G.Operand(v, 0)).IsNonNull()) {
             r = Cmp(M::Cond::Eq, Ld(M::Mem::U64, Ty::I64, o, OffKlass), target);
             break;
@@ -972,14 +1042,14 @@ bool Lowering::LowerValue(H::ValueId v) {
     }
     case H::Op::GetStatic: {
         u8* addr = m_vm.StaticAddress(x.Ptr<JField>());
-        r = Ld(LoadMem(x.type), ty, K(Ptr(addr)), 0);
+        r = Ld(LoadMem(x.type), ty, KS(addr, StaticSym(x.Ptr<JField>())), 0);
         if (x.type == H::Type::Bool)
             r = E(M::Op::Bool, Ty::I32, {r});
         break;
     }
     case H::Op::PutStatic: {
         u8* addr = m_vm.StaticAddress(x.Ptr<JField>());
-        St(StoreMem(opType(0)), K(Ptr(addr)), 0, op(0));
+        St(StoreMem(opType(0)), KS(addr, StaticSym(x.Ptr<JField>())), 0, op(0));
         return true;
     }
     case H::Op::ArrayLoad: {
@@ -1010,7 +1080,7 @@ bool Lowering::LowerValue(H::ValueId v) {
         RClass* c = m_vm.Class(x.Ptr<JClass>());
         SetSite(x.bci);
         if (c->jc->IsAbstract() || c->jc->IsInterface()) {
-            Call(Fn(&HThrow), Ty::I64, {m_thread, K(i64(ThrowKind::Instantiation)), K(Ptr(c)), K(0)});
+            Call(Fn(&HThrow), Ty::I64, {m_thread, K(i64(ThrowKind::Instantiation)), KClass(c), K(0)});
             F.Jump(m_cur, ExitTarget());
             m_cur = NewBlock();
             r = K(0);
@@ -1018,18 +1088,18 @@ bool Lowering::LowerValue(H::ValueId v) {
         }
         u32 size = (c->instanceSize + 7) & ~7u;
         if (size >= Heap::LargeObjectSize) {
-            r = Call(Fn(&HNew), Ty::I64, {m_thread, K(Ptr(c))});
+            r = Call(Fn(&HNew), Ty::I64, {m_thread, KClass(c)});
             CheckException();
             break;
         }
-        r = Allocate(K(size), c, M::None, [&] { return Call(Fn(&HNew), Ty::I64, {m_thread, K(Ptr(c))}); });
+        r = Allocate(K(size), c, M::None, [&] { return Call(Fn(&HNew), Ty::I64, {m_thread, KClass(c)}); });
         break;
     }
     case H::Op::NewArray: {
         RClass* c = m_vm.Class(x.Ptr<JClass>());
         SetSite(x.bci);
         MV len = op(0);
-        auto slow = [&] { return Call(Fn(&HNewArray), Ty::I64, {m_thread, K(Ptr(c)), E(M::Op::SExt32, Ty::I64, {len})}); };
+        auto slow = [&] { return Call(Fn(&HNewArray), Ty::I64, {m_thread, KClass(c), E(M::Op::SExt32, Ty::I64, {len})}); };
         u32 maxLen = u32((Heap::LargeObjectSize - ArrayHeaderSize - 8) >> c->elemShift);
         MB small = NewBlock(), big = NewBlock(true), done = NewBlock();
         r = F.AddParam(done, Ty::I64);
@@ -1049,7 +1119,7 @@ bool Lowering::LowerValue(H::ValueId v) {
         RClass* c = m_vm.Class(x.Ptr<JClass>());
         MV area = StoreArgs(v, 0);
         SetSite(x.bci);
-        r = Call(Fn(&HNewMulti), Ty::I64, {m_thread, K(Ptr(c)), area, K(G.OperandCount(v))});
+        r = Call(Fn(&HNewMulti), Ty::I64, {m_thread, KClass(c), area, K(G.OperandCount(v))});
         CheckException();
         break;
     }
@@ -1074,7 +1144,7 @@ bool Lowering::LowerValue(H::ValueId v) {
             Branch(Cmp(M::Cond::Eq, recv, K(0)), slow, check);
             m_cur = check;
             MV k = Ld(M::Mem::U64, Ty::I64, recv, OffKlass);
-            MV c = K(Ptr(cache));
+            MV c = KS(cache, std::format("self:cache:{}", m_cacheCount++));
             Branch(Cmp(M::Cond::Eq, k, Ld(M::Mem::U64, Ty::I64, c, offsetof(InlineCache, klass))), hit0, second);
             m_cur = second;
             Branch(Cmp(M::Cond::Eq, k, Ld(M::Mem::U64, Ty::I64, c, offsetof(InlineCache, klass) + 8)), hit1, slow);
@@ -1087,24 +1157,25 @@ bool Lowering::LowerValue(H::ValueId v) {
             m_cur = fast;
             F.Jump(m_cur, join, {F.EmitN(m_cur, M::Op::CallInd, Ty::I64, {e, m_thread, area})});
             m_cur = slow;
-            F.Jump(m_cur, join, {Call(Fn(&HInvokeVirtual), Ty::I64, {m_thread, K(Ptr(m)), area, n, K(Ptr(cache))})});
+            F.Jump(m_cur, join, {Call(Fn(&HInvokeVirtual), Ty::I64, {m_thread, KMethod(m), area, n, c})});
             m_cur = join;
         } else if (x.op == H::Op::InvokeHandle) {
             Symbol desc = CallSiteDescriptor(G.Method(), x.bci);
+            Unrelocatable("method handle call");
             res = Call(Fn(&HInvokeHandle), Ty::I64, {m_thread, K(Ptr(m)), K(desc.id), area, n});
         } else if (NativeFn fn = m_vm.Native().Find(m)) {
-            res = Call(Fn(fn), Ty::I64, {m_thread, area});
+            res = CallNamed(Fn(fn), "native:" + MethodKey(m), Ty::I64, {m_thread, area});
         } else if (m->IsNative() || m->IsAbstract() || m->id >= Jit::TableSize) {
-            res = Call(Fn(&HInvoke), Ty::I64, {m_thread, K(Ptr(m)), area, n});
+            res = Call(Fn(&HInvoke), Ty::I64, {m_thread, KMethod(m), area, n});
         } else {
-            MV e = Ld(M::Mem::U64, Ty::I64, K(Ptr(m_table + m->id)), 0);
+            MV e = Ld(M::Mem::U64, Ty::I64, KS(m_table + m->id, "slot:" + MethodKey(m)), 0);
             MB join = NewBlock(), fast = NewBlock(), slow = NewBlock();
             res = F.AddParam(join, Ty::I64);
             Branch(Cmp(M::Cond::Eq, e, K(0)), slow, fast);
             m_cur = fast;
             F.Jump(m_cur, join, {F.EmitN(m_cur, M::Op::CallInd, Ty::I64, {e, m_thread, area})});
             m_cur = slow;
-            F.Jump(m_cur, join, {Call(Fn(&HInvoke), Ty::I64, {m_thread, K(Ptr(m)), area, n})});
+            F.Jump(m_cur, join, {Call(Fn(&HInvoke), Ty::I64, {m_thread, KMethod(m), area, n})});
             m_cur = join;
         }
         CheckException();
@@ -1537,6 +1608,10 @@ bool Lowering::Run(std::string& error) {
                 error = m_error.empty() ? "lowering failed" : m_error;
                 return false;
             }
+        }
+        if (!m_aotError.empty()) {
+            error = m_aotError;
+            return false;
         }
     }
     return true;

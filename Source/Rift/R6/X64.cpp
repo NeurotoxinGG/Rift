@@ -128,6 +128,16 @@ void Assembler::MovRIKeepFlags(Gpr dst, i64 imm) {
     MovRI(dst, imm);
 }
 
+u32 Assembler::MovRI64(Gpr dst, i64 imm) {
+    u8 d = R(dst);
+    Rex(true, 0, 0, d);
+    Byte(u8(0xb8 | Low(d)));
+    u32 at = u32(m_code.size());
+    Bytes32(u32(u64(imm)));
+    Bytes32(u32(u64(imm) >> 32));
+    return at;
+}
+
 void Assembler::MovRI(Gpr dst, i64 imm) {
     u8 d = R(dst);
     if (imm == 0) {
