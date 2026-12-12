@@ -78,6 +78,10 @@ Cc IntCc(Cond c) {
 
 bool FitsI32(i64 v) { return v >= INT32_MIN && v <= INT32_MAX; }
 
+// I32 values live zero-extended in 64-bit registers, so a 32-bit constant is held as its unsigned bits; any of
+// them encodes as the imm32 of a 32-bit instruction.
+bool ImmFits(i64 v, bool w64) { return w64 ? FitsI32(v) : true; }
+
 class Gen {
 public:
     Gen(const Function& f, std::string& error) : F(f), m_error(error) {}
@@ -290,7 +294,7 @@ void Gen::Allocate() {
             if (mask)
                 m_clobbers.push_back({m_pos[v], mask});
             if (in.op == Op::Const)
-                m_loc[v] = Loc{Loc::Imm, 0, 0, in.imm};
+                m_loc[v] = Loc{Loc::Imm, 0, 0, in.ty == Ty::I32 ? i64(u32(in.imm)) : in.imm};
         }
     std::vector<ValueId> order;
     for (BlockId b : m_order) {
@@ -617,7 +621,7 @@ Cc Gen::Compare(ValueId c, bool& floatEq, bool& floatNe) {
         bool w64 = IsWide(F.I(a).ty);
         Gpr ra = GprOf(a, Scratch0);
         const Loc& lb = L(b);
-        if (lb.kind == Loc::Imm && FitsI32(lb.imm))
+        if (lb.kind == Loc::Imm && ImmFits(lb.imm, w64))
             A.AluRI(Alu::Cmp, w64, ra, i32(lb.imm));
         else
             A.AluRR(Alu::Cmp, w64, ra, GprOf(b, Scratch1));
@@ -677,7 +681,7 @@ void Gen::EmitInst(ValueId v) {
             d = Scratch0;
         ToGpr(d, L(a));
         if (in.op == Op::Mul) {
-            if (lb.kind == Loc::Imm && FitsI32(lb.imm))
+            if (lb.kind == Loc::Imm && ImmFits(lb.imm, w64))
                 A.ImulRRI(w64, d, d, i32(lb.imm));
             else
                 A.ImulRR(w64, d, GprOf(b, Scratch1));
@@ -687,7 +691,7 @@ void Gen::EmitInst(ValueId v) {
                       : in.op == Op::And ? Alu::And
                       : in.op == Op::Or  ? Alu::Or
                                          : Alu::Xor;
-            if (lb.kind == Loc::Imm && FitsI32(lb.imm))
+            if (lb.kind == Loc::Imm && ImmFits(lb.imm, w64))
                 A.AluRI(alu, w64, d, i32(lb.imm));
             else if (lb.kind == Loc::Stack)
                 A.AluRM(alu, w64, d, StackMem(lb.off));
@@ -848,7 +852,8 @@ void Gen::EmitInst(ValueId v) {
             A.Movsxd(d, s);
             break;
         case Op::ZExt32:
-            A.MovRR(false, d, s);
+            if (d != s)
+                A.MovRR(false, d, s);
             break;
         default:
             A.MovRR(false, d, s);
@@ -921,13 +926,13 @@ void Gen::EmitInst(ValueId v) {
             A.Load(1, false, d, m);
             break;
         case MIR::Mem::I8:
-            A.Load(1, true, d, m);
+            A.Load(1, true, d, m, w64);
             break;
         case MIR::Mem::U16:
             A.Load(2, false, d, m);
             break;
         case MIR::Mem::I16:
-            A.Load(2, true, d, m);
+            A.Load(2, true, d, m, w64);
             break;
         case MIR::Mem::U32:
             A.Load(4, false, d, m);
@@ -954,7 +959,7 @@ void Gen::EmitInst(ValueId v) {
             }
             // Bits held elsewhere store like integers of the same size.
         }
-        if (lv.kind == Loc::Imm && FitsI32(lv.imm)) {
+        if (lv.kind == Loc::Imm && ImmFits(lv.imm, size == 8)) {
             A.StoreImm(size, m, i32(lv.imm));
             break;
         }

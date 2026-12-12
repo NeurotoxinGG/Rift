@@ -137,14 +137,14 @@ void Assembler::MovRI(Gpr dst, i64 imm) {
     }
 }
 
-void Assembler::Load(u8 size, bool signExtend, Gpr dst, Mem m) {
+void Assembler::Load(u8 size, bool signExtend, Gpr dst, Mem m, bool wide) {
     u8 d = R(dst);
     switch (size) {
     case 1:
-        OpRM(signExtend, {0x0f, u8(signExtend ? 0xbe : 0xb6)}, d, m);
+        OpRM(signExtend && wide, {0x0f, u8(signExtend ? 0xbe : 0xb6)}, d, m);
         break;
     case 2:
-        OpRM(signExtend, {0x0f, u8(signExtend ? 0xbf : 0xb7)}, d, m);
+        OpRM(signExtend && wide, {0x0f, u8(signExtend ? 0xbf : 0xb7)}, d, m);
         break;
     case 4:
         if (signExtend)

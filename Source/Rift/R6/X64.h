@@ -48,7 +48,8 @@ public:
 
     void MovRR(bool w64, Gpr dst, Gpr src);
     void MovRI(Gpr dst, i64 imm);
-    void Load(u8 size, bool signExtend, Gpr dst, Mem m); // sizes 1/2 extend into 32 or 64 bits as asked
+    // Sign-extending 1- and 2-byte loads extend into 32 bits unless wide.
+    void Load(u8 size, bool signExtend, Gpr dst, Mem m, bool wide = true);
     void Load64(Gpr dst, Mem m) { Load(8, false, dst, m); }
     void Store(u8 size, Mem m, Gpr src);
     void StoreImm(u8 size, Mem m, i32 imm);

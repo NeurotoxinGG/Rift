@@ -873,8 +873,8 @@ bool Lowering::LowerValue(H::ValueId v) {
         if (G.V(hi).op == H::Op::Const) {
             r = Ld(LoadMem(x.type), ty, op(0), ArrayHeaderSize + (i64(u32(G.V(hi).aux)) << shift));
         } else {
-            MV idx = E(M::Op::ZExt32, Ty::I64, {op(1)});
-            r = Ld(LoadMem(x.type), ty, op(0), ArrayHeaderSize, idx, u8(1u << shift));
+            // I32 values are zero-extended in registers, and a checked index is non-negative.
+            r = Ld(LoadMem(x.type), ty, op(0), ArrayHeaderSize, op(1), u8(1u << shift));
         }
         if (x.type == H::Type::Bool)
             r = E(M::Op::Bool, Ty::I32, {r});
@@ -887,8 +887,7 @@ bool Lowering::LowerValue(H::ValueId v) {
         if (G.V(hi).op == H::Op::Const) {
             St(StoreMem(et), op(0), ArrayHeaderSize + (i64(u32(G.V(hi).aux)) << shift), op(2));
         } else {
-            MV idx = E(M::Op::ZExt32, Ty::I64, {op(1)});
-            St(StoreMem(et), op(0), ArrayHeaderSize, op(2), idx, u8(1u << shift));
+            St(StoreMem(et), op(0), ArrayHeaderSize, op(2), op(1), u8(1u << shift));
         }
         return true;
     }
