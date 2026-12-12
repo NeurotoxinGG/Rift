@@ -69,6 +69,23 @@ JClass* Universe::Lookup(Symbol name) {
     return Load(name);
 }
 
+JClass* Universe::FindLoaded(Symbol name) const {
+    auto it = m_byName.find(name.id);
+    return it != m_byName.end() && it->second->state == ClassState::Linked ? it->second : nullptr;
+}
+
+JClass* Universe::FindLoadedDescriptor(std::string_view desc) const {
+    if (desc.size() > 2 && desc[0] == 'L') {
+        Symbol s = m_symbols.Find(desc.substr(1, desc.size() - 2));
+        return s ? FindLoaded(s) : nullptr;
+    }
+    if (!desc.empty() && desc[0] == '[') {
+        Symbol s = m_symbols.Find(desc);
+        return s ? FindLoaded(s) : nullptr;
+    }
+    return nullptr;
+}
+
 JClass* Universe::FromDescriptor(std::string_view desc) {
     TypeDesc t;
     if (!ParseFieldDescriptor(desc, t))

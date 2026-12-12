@@ -93,6 +93,8 @@ public:
 
     JClass* Lookup(Symbol name);
     JClass* Lookup(std::string_view name);
+    JClass* FindLoaded(Symbol name) const;
+    JClass* FindLoadedDescriptor(std::string_view desc) const;
     JClass* ArrayOf(JClass* component);
     JClass* Primitive(BasicType t) { return m_primitives[u32(t)]; }
     JClass* FromDescriptor(std::string_view desc);
