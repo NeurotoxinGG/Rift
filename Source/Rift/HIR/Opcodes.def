@@ -38,6 +38,8 @@ X(NegativeSizeCheck, Guard)
 X(CheckCast, Guard)
 X(ArrayStoreCheck, Guard)
 X(ClassInit, Effect | MayThrow)
+// Throws the LinkageError subclass named by aux (a Symbol: "class\nmessage") of a reference that did not resolve.
+X(LinkError, Effect | MayThrow)
 
 X(InstanceOf, Pure)
 X(ArrayLength, Read)

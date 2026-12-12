@@ -658,6 +658,11 @@ u64 Interpreter::Execute(VmThread& t, MethodCode& code, const u64* args, u32 arg
                 THROW_NEW("java/lang/ArrayStoreException", JavaName(v->klass->Name()))
             break;
         }
+        case Op::LinkError: {
+            std::string_view what = m_vm.Sym().Str(Symbol{u32(in.aux)});
+            usize nl = what.find('\n');
+            THROW_NEW(what.substr(0, nl), what.substr(nl + 1))
+        }
         case Op::ClassInit: {
             auto* c = reinterpret_cast<RClass*>(in.aux);
             if (c->init != InitState::Initialized) {

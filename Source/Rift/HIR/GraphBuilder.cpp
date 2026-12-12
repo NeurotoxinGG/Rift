@@ -46,6 +46,15 @@ public:
     std::unique_ptr<Graph> Run();
 
 private:
+    // Inside bytecode, a reference that does not resolve throws when reached, as the JVM resolves lazily.
+    bool LinkFail(std::string_view errorClass, std::string msg) {
+        if (!m_lazyLinking)
+            return Fail(std::move(msg));
+        if (m_linkError.empty())
+            m_linkError = std::string(errorClass) + "\n" + msg;
+        return false;
+    }
+
     bool Fail(std::string msg) {
         if (m_error.empty())
             m_error = std::string(m_symbols.Str(m_method->owner->name)) + "." +
@@ -107,6 +116,8 @@ private:
     u32 m_len = 0;
     u32 m_maxLocals = 0;
     u32 m_pc = 0;
+    bool m_lazyLinking = false;
+    std::string m_linkError;
     BlockId m_cur = NoIndex;
     std::vector<BcBlock> m_blocks;
     std::vector<u32> m_blockOf;
@@ -458,9 +469,10 @@ void Builder::BuildDispatch(u32 chain, Dispatch& d) {
             m_g->Terminate(b, Op::Jump, {}, {{m_blocks[target].block, args}});
             return;
         }
-        JClass* c = ResolveClass(eh.catchType);
+        // No instance of a class missing from the closed world can be thrown, so its handler never matches.
+        JClass* c = m_u.Lookup(eh.catchType);
         if (!c)
-            return;
+            continue;
         ValueId test = m_g->Append(b, Op::InstanceOf, Type::Bool, {exc}, u64(c));
         auto args = EnterBlock(b, hs, target);
         BlockId next = m_g->NewBlock();
@@ -541,7 +553,7 @@ void Builder::Store(State& s, u32 idx, ValueId v) {
 JClass* Builder::ResolveClass(Symbol name) {
     JClass* c = m_u.Lookup(name);
     if (!c)
-        Fail("unresolved class " + std::string(m_symbols.Str(name)));
+        LinkFail("java/lang/NoClassDefFoundError", std::string(m_symbols.Str(name)));
     return c;
 }
 
@@ -556,11 +568,11 @@ JField* Builder::ResolveField(u16 index, bool isStatic) {
         return nullptr;
     JField* f = m_u.ResolveField(c, ref.name, ref.desc);
     if (!f) {
-        Fail("unresolved field " + std::string(m_symbols.Str(ref.owner)) + "." + std::string(m_symbols.Str(ref.name)));
+        LinkFail("java/lang/NoSuchFieldError", std::string(m_symbols.Str(ref.owner)) + "." + std::string(m_symbols.Str(ref.name)));
         return nullptr;
     }
     if (f->IsStatic() != isStatic) {
-        Fail("incompatible class change on field access");
+        LinkFail("java/lang/IncompatibleClassChangeError", "field access changed static-ness");
         return nullptr;
     }
     return f;
@@ -582,12 +594,12 @@ JMethod* Builder::ResolveMethod(u16 index, Bc op, Symbol& callDesc) {
     else
         m = m_u.ResolveMethod(c, ref.name, ref.desc);
     if (!m) {
-        Fail("unresolved method " + std::string(m_symbols.Str(ref.owner)) + "." +
+        LinkFail("java/lang/NoSuchMethodError", std::string(m_symbols.Str(ref.owner)) + "." +
              std::string(m_symbols.Str(ref.name)) + std::string(m_symbols.Str(ref.desc)));
         return nullptr;
     }
     if (m->IsStatic() != (op == Bc::InvokeStatic)) {
-        Fail("incompatible class change on invoke");
+        LinkFail("java/lang/IncompatibleClassChangeError", "invoke changed static-ness");
         return nullptr;
     }
     return m;
@@ -716,8 +728,17 @@ bool Builder::ProcessBlock(u32 index) {
     for (; p < params.size(); ++p)
         s.stack.push_back(params[p]);
     bool terminated = false;
-    if (!Interpret(s, blk.start, blk.end, terminated))
-        return false;
+    m_lazyLinking = true;
+    bool ok = Interpret(s, blk.start, blk.end, terminated);
+    m_lazyLinking = false;
+    if (!ok) {
+        if (m_linkError.empty() || !m_error.empty())
+            return false;
+        EmitChecked(s, Op::LinkError, Type::Void, {}, m_symbols.Intern(m_linkError).id);
+        m_linkError.clear();
+        m_g->Terminate(m_cur, Op::Unreachable, {}, {});
+        return true;
+    }
     if (!terminated) {
         m_pc = blk.end;
         if (blk.end >= m_len)
@@ -1437,7 +1458,7 @@ bool Builder::Interpret(State& s, u32 pc, u32 end, bool& terminated) {
             break;
         }
         if (!ok || !m_error.empty())
-            return Fail("failed to translate instruction");
+            return m_linkError.empty() ? Fail("failed to translate instruction") : false;
         pc = next;
         if (terminated && pc < end)
             return Fail("unreachable code after terminator in block");
