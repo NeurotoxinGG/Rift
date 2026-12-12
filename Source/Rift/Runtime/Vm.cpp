@@ -147,6 +147,87 @@ void Vm::SetDisplay(RClass* rc) {
         rc->display[rc->depth] = rc;
 }
 
+namespace {
+RClass::ItableEntry g_emptyItable{nullptr, nullptr};
+
+void SetSlot(std::vector<u32>& slots, u32 id, u32 slot) {
+    if (slots.size() <= id)
+        slots.resize(usize(id) + 4096, Vm::NoSlot);
+    slots[id] = slot;
+}
+} // namespace
+
+void Vm::BuildDispatch(RClass* rc) {
+    rc->itable = &g_emptyItable;
+    JClass* c = rc->jc;
+    if (c->IsArray() || !c->file) {
+        if (rc->super)
+            rc->vtable = rc->super->vtable;
+        rc->vtableData = rc->vtable.data();
+        return;
+    }
+    if (c->IsInterface()) {
+        for (JMethod& m : c->methods)
+            if (!m.IsStatic() && !m.IsPrivate() && m.name != m_u.Names().clinit) {
+                SetSlot(m_islot, m.id, u32(rc->imethods.size()));
+                rc->imethods.push_back(&m);
+            }
+        return;
+    }
+    if (rc->super)
+        rc->vtable = rc->super->vtable;
+    auto package = [&](const JMethod* m) {
+        std::string_view n = Sym().Str(m->owner->name);
+        return n.substr(0, n.rfind('/') == std::string_view::npos ? 0 : n.rfind('/'));
+    };
+    // m overrides what a slot holds when that is public or protected, or package-private in m's package; a method
+    // may take over several slots, and keeps the first as its own.
+    for (JMethod& m : c->methods) {
+        if (m.IsStatic() || m.IsPrivate() || m.name == m_u.Names().init || m.name == m_u.Names().clinit)
+            continue;
+        std::vector<u32>& candidates = m_signatureSlots[u64(m.name.id) << 32 | m.desc.id];
+        u32 slot = NoSlot;
+        for (u32 s : candidates) {
+            if (s >= rc->vtable.size())
+                continue;
+            const JMethod* held = rc->vtable[s];
+            if (held->name != m.name || held->desc != m.desc)
+                continue;
+            if (!(held->access & (AccPublic | AccProtected)) && package(held) != package(&m))
+                continue;
+            rc->vtable[s] = &m;
+            if (slot == NoSlot)
+                slot = s;
+        }
+        if (slot == NoSlot) {
+            slot = u32(rc->vtable.size());
+            rc->vtable.push_back(&m);
+            if (std::find(candidates.begin(), candidates.end(), slot) == candidates.end())
+                candidates.push_back(slot);
+        }
+        SetSlot(m_vslot, m.id, slot);
+    }
+    rc->vtableData = rc->vtable.data();
+}
+
+void Vm::EnsureItable(RClass* k, RClass* iface) {
+    for (const RClass::ItableEntry& e : k->itableStore)
+        if (e.iface == iface)
+            return;
+    std::vector<JMethod*> methods;
+    methods.reserve(iface->imethods.size());
+    for (JMethod* im : iface->imethods) {
+        JMethod* m = Dispatch(k, im);
+        methods.push_back(m && !m->IsAbstract() ? m : nullptr);
+    }
+    k->itableMethods.push_back(std::move(methods));
+    if (!k->itableStore.empty())
+        k->itableStore.pop_back();
+    k->itableStore.push_back({iface, k->itableMethods.back().data()});
+    k->itableStore.push_back({nullptr, nullptr});
+    k->itable = k->itableStore.data();
+}
+
 bool Vm::Link(RClass* rc) {
     JClass* c = rc->jc;
     if (c->isPrimitive) {
@@ -163,10 +244,12 @@ bool Vm::Link(RClass* rc) {
         rc->super = Class(m_u.Object());
         rc->init = InitState::Initialized;
         SetDisplay(rc);
+        BuildDispatch(rc);
         return true;
     }
     rc->super = c->super ? Class(c->super) : nullptr;
     SetDisplay(rc);
+    BuildDispatch(rc);
     u32 size = rc->super ? rc->super->instanceSize : ObjectHeaderSize;
     if (rc->super)
         rc->refOffsets = rc->super->refOffsets;
@@ -366,6 +449,11 @@ JMethod* Vm::Method(std::string_view owner, std::string_view name, std::string_v
 }
 
 JMethod* Vm::Dispatch(RClass* receiver, JMethod* resolved) {
+    if (u32 s = VSlot(resolved); s < receiver->vtable.size()) {
+        JMethod* m = receiver->vtable[s];
+        if (!m->IsAbstract())
+            return m;
+    }
     auto it = receiver->dispatch.find(resolved);
     if (it != receiver->dispatch.end())
         return it->second;

@@ -59,6 +59,19 @@ struct RClass {
     u32 depth = 0;
     RClass* display[DisplayDepth] = {};
     RClass* lastSuper = nullptr;
+    // Virtual dispatch. vtable[slot] is what a call of the slot's method runs on this class; slots belong to the
+    // public and protected methods classes declare. itable holds, for each interface a call reached this class
+    // through, what each of the interface's methods runs here, up to a null interface. Compiled code reads both.
+    struct ItableEntry {
+        RClass* iface;
+        JMethod** methods;
+    };
+    std::vector<JMethod*> vtable;
+    JMethod** vtableData = nullptr;
+    ItableEntry* itable = nullptr;
+    std::vector<ItableEntry> itableStore;
+    std::vector<std::vector<JMethod*>> itableMethods;
+    std::vector<JMethod*> imethods; // an interface's methods, in itable order
 
     std::string_view Name() const;
 };
@@ -220,6 +233,12 @@ public:
     bool Initialize(VmThread& t, RClass* c);
     bool IsInstance(Object* o, RClass* c);
     bool IsAssignable(RClass* from, RClass* to);
+    static constexpr u32 NoSlot = ~0u;
+    // The vtable slot of a class method, or the itable index of an interface method; NoSlot otherwise.
+    u32 VSlot(const JMethod* m) const { return m->id < m_vslot.size() ? m_vslot[m->id] : NoSlot; }
+    u32 ISlot(const JMethod* m) const { return m->id < m_islot.size() ? m_islot[m->id] : NoSlot; }
+    // Adds what iface's methods run on k to k's itable.
+    void EnsureItable(RClass* k, RClass* iface);
     // Whether subtype checks against to compare one display entry: classes that are neither arrays nor interfaces,
     // and shallow enough.
     static bool UsesDisplay(const RClass* to) {
@@ -326,6 +345,10 @@ private:
     bool Boot(VmThread& t);
     bool Link(RClass* rc);
     void SetDisplay(RClass* rc);
+    void BuildDispatch(RClass* rc);
+    std::vector<u32> m_vslot;
+    std::vector<u32> m_islot;
+    std::unordered_map<u64, std::vector<u32>> m_signatureSlots; // name and descriptor -> slots using them
     void InitStatics(RClass* rc);
 
     Universe& m_u;

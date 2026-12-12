@@ -152,6 +152,8 @@ u64 HInvokeVirtual(VmThread* t, JMethod* m, const u64* args, u64 n, InlineCache*
         return 0;
     }
     Jit& jit = vm.Interp().GetJit();
+    if (vm.ISlot(m) != Vm::NoSlot)
+        vm.EnsureItable(recv->klass, vm.Class(m->owner));
     u32 slot = cache->klass[0] == recv->klass ? 0 : cache->klass[1] == recv->klass ? 1 : 2;
     JMethod* target;
     if (slot < 2) {
@@ -268,6 +270,9 @@ constexpr i64 OffInit = offsetof(RClass, init);
 constexpr i64 OffComponent = offsetof(RClass, component);
 constexpr i64 OffDisplay = offsetof(RClass, display);
 constexpr i64 OffLastSuper = offsetof(RClass, lastSuper);
+constexpr i64 OffVtable = offsetof(RClass, vtableData);
+constexpr i64 OffItable = offsetof(RClass, itable);
+constexpr i64 OffMethodId = offsetof(JMethod, id);
 
 Symbol CallSiteDescriptor(JMethod* m, u32 bci) {
     const Code* c = m->info ? m->info->code : nullptr;
@@ -1223,7 +1228,59 @@ bool Lowering::LowerValue(H::ValueId v) {
         MV n = K(G.OperandCount(v));
         SetSite(x.bci);
         MV res;
+        u32 vslot = Vm::NoSlot, islot = Vm::NoSlot;
         if (x.op == H::Op::InvokeVirtual || x.op == H::Op::InvokeInterface) {
+            m_vm.Class(m->owner);
+            vslot = m_vm.VSlot(m);
+            islot = m_vm.ISlot(m);
+        }
+        if (vslot != Vm::NoSlot || islot != Vm::NoSlot) {
+            // Megamorphic dispatch through the receiver's vtable or itable, then the compiled-entry table.
+            InlineCache* cache = &m_caches.emplace_back();
+            MV recv = Get(G.Operand(v, 0));
+            MB join = NewBlock(), check = NewBlock(), found = NewBlock(), have = NewBlock(), fast = NewBlock();
+            MB slow = NewBlock(true);
+            res = F.AddParam(join, Ty::I64);
+            MV target = F.AddParam(found, Ty::I64);
+            Branch(Cmp(M::Cond::Eq, recv, K(0)), slow, check);
+            m_cur = check;
+            MV k = Ld(M::Mem::U64, Ty::I64, recv, OffKlass);
+            if (vslot != Vm::NoSlot) {
+                Check("vslot:" + MethodKey(m), vslot);
+                MV vt = Ld(M::Mem::U64, Ty::I64, k, OffVtable);
+                F.Jump(m_cur, found, {Ld(M::Mem::U64, Ty::I64, vt, i64(vslot) * 8)});
+            } else {
+                Check("islot:" + MethodKey(m), islot);
+                MB head = NewBlock(), hit = NewBlock(), miss = NewBlock(), next = NewBlock();
+                MV first = Ld(M::Mem::U64, Ty::I64, k, OffItable);
+                MV p = F.AddParam(head, Ty::I64);
+                F.Jump(m_cur, head, {first});
+                m_cur = head;
+                MV iface = Ld(M::Mem::U64, Ty::I64, p, 0);
+                Branch(Cmp(M::Cond::Eq, iface, KClass(m_vm.Class(m->owner))), hit, miss);
+                m_cur = miss;
+                Branch(Cmp(M::Cond::Eq, iface, K(0)), slow, next);
+                m_cur = next;
+                F.Jump(m_cur, head, {E(M::Op::Add, Ty::I64, {p, K(i64(sizeof(RClass::ItableEntry)))})});
+                m_cur = hit;
+                MV methods = Ld(M::Mem::U64, Ty::I64, p, offsetof(RClass::ItableEntry, methods));
+                F.Jump(m_cur, found, {Ld(M::Mem::U64, Ty::I64, methods, i64(islot) * 8)});
+            }
+            m_cur = found;
+            Branch(Cmp(M::Cond::Eq, target, K(0)), slow, have);
+            m_cur = have;
+            MV id = E(M::Op::ZExt32, Ty::I64, {Ld(M::Mem::U32, Ty::I32, target, OffMethodId)});
+            MV slotAddr = E(M::Op::Add, Ty::I64, {KS(m_table, "vm:jit.table"), E(M::Op::Shl, Ty::I64, {id, K(3)})});
+            MV e = Ld(M::Mem::U64, Ty::I64, slotAddr, 0);
+            Branch(Cmp(M::Cond::Eq, e, K(0)), slow, fast);
+            m_cur = fast;
+            F.Jump(m_cur, join, {F.EmitN(m_cur, M::Op::CallInd, Ty::I64, EntryArgs(e, v))});
+            m_cur = slow;
+            MV c = KS(cache, std::format("self:cache:{}", m_cacheCount++));
+            MV area = StoreArgs(v, 0);
+            F.Jump(m_cur, join, {Call(Fn(&HInvokeVirtual), Ty::I64, {m_thread, KMethod(m), area, n, c})});
+            m_cur = join;
+        } else if (x.op == H::Op::InvokeVirtual || x.op == H::Op::InvokeInterface) {
             InlineCache* cache = &m_caches.emplace_back();
             MV recv = Get(G.Operand(v, 0));
             MB join = NewBlock(), check = NewBlock(), second = NewBlock(), hit0 = NewBlock(), hit1 = NewBlock();
@@ -2027,6 +2084,7 @@ bool Jit::Resolve(VmThread& t, std::string_view sym, MethodCode* frame, u64& out
                         : name == "heap.next" ? static_cast<const void*>(h.nextCollection)
                         : name == "heap.current" ? static_cast<const void*>(h.current)
                         : name == "lock.waiters" ? static_cast<const void*>(m_vm.Lock().WaitersCounter())
+                        : name == "jit.table" ? static_cast<const void*>(m_table)
                                                  : nullptr;
         return p ? (out = u64(Ptr(p)), true) : fail();
     }
@@ -2103,6 +2161,11 @@ bool Jit::Install(VmThread& t, const ImageMethod& im, std::string& err) {
         } else if (k.starts_with("depth:")) {
             RClass* c = m_vm.Class(k.substr(6));
             actual = c ? c->depth : ~0ull;
+        } else if (k.starts_with("vslot:") || k.starts_with("islot:")) {
+            JMethod* target = FindMethod(k.substr(6));
+            if (target)
+                m_vm.Class(target->owner);
+            actual = !target ? ~0ull : k[0] == 'v' ? m_vm.VSlot(target) : m_vm.ISlot(target);
         }
         if (actual != value) {
             err = std::format("{}: layout changed for {}", im.key, key);
