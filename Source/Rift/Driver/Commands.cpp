@@ -5,6 +5,7 @@
 #include "Rift/Cli/Progress.h"
 #include "Rift/ClassFile/ClassPath.h"
 #include "Rift/ClassFile/Opcodes.h"
+#include "Rift/Driver/AnalyzeCommand.h"
 #include "Rift/Driver/ClassPathOptions.h"
 #include "Rift/Driver/Highlight.h"
 #include "Rift/HIR/GraphBuilder.h"
@@ -398,6 +399,13 @@ void RegisterCommands(App& app) {
                                        {.name = "trace", .help = "Print each method before processing it"}}),
              .examples = {"rift hir-check -cp client.jar", "rift hir-check --include-library"},
              .run = HirCheck});
+    app.Add({.name = "analyze",
+             .summary = "Find all code reachable from a main class with points-to analysis",
+             .options = WithClassPath({{.name = "natives", .help = "List the reachable native methods"},
+                                       {.name = "no-runtime-roots", .help = "Only analyze from main"}}),
+             .positionals = {{.name = "main", .help = "Main class, e.g. net.minecraft.client.main.Main"}},
+             .examples = {"rift analyze -cp Out/Smoke Hello", "rift analyze @Out/mc.args net.minecraft.client.main.Main"},
+             .run = Analyze});
 }
 
 } // namespace Rift::Driver
