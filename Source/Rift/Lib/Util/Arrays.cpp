@@ -1,5 +1,6 @@
 #include "Rift/Lib/Core/Abi.h"
 #include "Rift/Lib/Core/Tables.h"
+#include "Rift/Lib/Kernels/Sort.h"
 #include "Rift/Lib/Util/ArrayElems.h"
 #include "Rift/Lib/Util/ArrayOps.h"
 
@@ -30,6 +31,16 @@ bool NotNull(VmThread* t, Array* a, std::string_view local) {
         return true;
     ThrowNpe(*t, "Cannot read the array length because \"" + std::string(local) + "\" is null");
     return false;
+}
+
+template <typename S> void SortAll(VmThread* t, Array* a) {
+    if (NotNull(t, a, "a"))
+        Kernels::Sort(Data<S>(a), usize(Len(a)));
+}
+
+template <typename S> void SortRange(VmThread* t, Array* a, i32 from, i32 to) {
+    if (NotNull(t, a, "a") && RangeCheck(t, Len(a), from, to))
+        Kernels::Sort(Data<S>(a) + from, usize(to - from));
 }
 
 template <typename S> bool Equals(Array* a, Array* b) {
@@ -188,6 +199,11 @@ namespace Rift::Lib {
         Entry<MismatchArrays<S>>(A, "mismatch", "([" D "[" D ")I", NoAlloc | ReadsArrayOnly | MayThrowNpe, Npe),    \
         Entry<CompareArrays<S, false>>(A, "compare", "([" D "[" D ")I", ArrayLeaf)
 
+#define RIFT_ARRAYS_SORT(S, D)                                                                                       \
+    Entry<SortAll<S>>(A, "sort", "([" D ")V", NoAlloc | WritesArgs | MayThrowNpe, Npe),                              \
+        Entry<SortRange<S>>(A, "sort", "([" D "II)V",                                                                \
+                            NoAlloc | WritesArgs | MayThrowNpe | MayThrowAioobe | MayThrowOther, RangeErrors)
+
 #define RIFT_ARRAYS_UNSIGNED(S, D)                                                                                   \
     Entry<CompareArrays<S, true>>(A, "compareUnsigned", "([" D "[" D ")I", ArrayLeaf)
 
@@ -204,6 +220,13 @@ std::span<const LibIntrinsic> ArraysIntrinsics() {
         RIFT_ARRAYS(i64, "J"),
         RIFT_ARRAYS(f32, "F"),
         RIFT_ARRAYS(f64, "D"),
+        RIFT_ARRAYS_SORT(i8, "B"),
+        RIFT_ARRAYS_SORT(u16, "C"),
+        RIFT_ARRAYS_SORT(i16, "S"),
+        RIFT_ARRAYS_SORT(i32, "I"),
+        RIFT_ARRAYS_SORT(i64, "J"),
+        RIFT_ARRAYS_SORT(f32, "F"),
+        RIFT_ARRAYS_SORT(f64, "D"),
         RIFT_ARRAYS_UNSIGNED(i8, "B"),
         RIFT_ARRAYS_UNSIGNED(i16, "S"),
         RIFT_ARRAYS_UNSIGNED(i32, "I"),
@@ -220,5 +243,6 @@ std::span<const LibIntrinsic> ArraysIntrinsics() {
 
 #undef RIFT_ARRAYS
 #undef RIFT_ARRAYS_UNSIGNED
+#undef RIFT_ARRAYS_SORT
 
 } // namespace Rift::Lib
