@@ -52,6 +52,7 @@ private:
     };
 
     bool CallJni(VmThread& t, JMethod* m, const u64* args, u32 argc, u64& result);
+    void* FindJniEntry(JMethod* m);
     bool OnLibraryLoaded(VmThread& t, void* library);
 
     Vm& m_vm;
@@ -79,6 +80,7 @@ void RegisterZipNatives(Natives& n);
 void RegisterInvokeNatives(Natives& n);
 void RegisterNioFsNatives(Natives& n);
 void RegisterManagementNatives(Natives& n);
+void RegisterNetNatives(Natives& n);
 
 // Helpers for native implementations.
 inline Object* ArgRef(const u64* args, u32 i) { return reinterpret_cast<Object*>(args[i]); }

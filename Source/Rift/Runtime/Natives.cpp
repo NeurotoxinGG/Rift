@@ -18,6 +18,7 @@ Natives::Natives(Vm& vm) : m_vm(vm) {
     RegisterInvokeNatives(*this);
     RegisterNioFsNatives(*this);
     RegisterManagementNatives(*this);
+    RegisterNetNatives(*this);
 }
 
 Natives::~Natives() = default;
@@ -95,7 +96,12 @@ void Natives::ForEachRoot(const std::function<void(Object*&)>& f) {
 
 void PurgeMembers(const std::function<bool(Object*)>& isLive);
 
-void Natives::AfterMark(const std::function<bool(Object*)>& isLive) { PurgeMembers(isLive); }
+void JniPurgeWeak(const std::function<bool(Object*)>& isLive);
+
+void Natives::AfterMark(const std::function<bool(Object*)>& isLive) {
+    PurgeMembers(isLive);
+    JniPurgeWeak(isLive);
+}
 
 namespace {
 

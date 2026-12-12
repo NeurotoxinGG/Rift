@@ -20,10 +20,12 @@ list(FILTER RIFT_SOURCES EXCLUDE REGEX "Source/Rift/Driver/.*")
 
 add_library(RiftCore STATIC ${RIFT_SOURCES})
 target_include_directories(RiftCore PUBLIC Source)
+set(RIFT_JDK "C:/Program Files/Java/27" CACHE PATH "JDK whose jni.h the runtime implements")
+target_include_directories(RiftCore PRIVATE "${RIFT_JDK}/include" "${RIFT_JDK}/include/win32")
 
 file(GLOB RIFT_DRIVER_SOURCES CONFIGURE_DEPENDS Source/Rift/Driver/*.cpp)
 add_executable(rift ${RIFT_DRIVER_SOURCES})
 target_link_libraries(rift PRIVATE RiftCore)
 if(WIN32)
-  target_link_libraries(RiftCore PUBLIC dbghelp)
+  target_link_libraries(RiftCore PUBLIC dbghelp ws2_32 synchronization)
 endif()
