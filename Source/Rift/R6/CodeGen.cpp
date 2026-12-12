@@ -308,13 +308,34 @@ void Gen::Allocate() {
             mask |= it->second;
         return mask;
     };
+    // Values that would rather share a register: edge arguments and their parameters, results and first operands.
+    std::vector<std::vector<ValueId>> hints(n);
+    for (BlockId b : m_order) {
+        const Block& blk = F.B(b);
+        for (const Succ& s : blk.succs)
+            for (u32 i = 0; i < s.argCount; ++i) {
+                ValueId a = F.EdgeArg(s, i), p = F.B(s.target).params[i];
+                if (Needed(a)) {
+                    hints[a].push_back(p);
+                    hints[p].push_back(a);
+                }
+            }
+        for (ValueId v : blk.insts) {
+            const Inst& in = F.I(v);
+            if (in.operandCount && Needed(v) && in.op != Op::Call && in.op != Op::Load && in.op != Op::Store &&
+                Needed(F.Operand(v, 0)))
+                hints[v].push_back(F.Operand(v, 0));
+        }
+    }
     std::vector<ValueId> active;
     std::vector<ValueId> owner(32, None);
     auto spill = [&](ValueId v) { m_loc[v] = Loc{Loc::Stack, 0, i32(m_spillSlots++ * 8)}; };
     for (ValueId v : order) {
         bool fp = IsFloat(F.I(v).ty);
         for (usize i = 0; i < active.size();) {
-            if (m_end[active[i]] < m_start[v]) {
+            // An operand that dies at this value's own instruction may hand over its register.
+            ValueId a = active[i];
+            if (m_end[a] < m_start[v] || (m_end[a] == m_start[v] && F.I(v).op != Op::Param)) {
                 const Loc& l = m_loc[active[i]];
                 owner[(l.kind == Loc::Fp ? 16 : 0) + l.reg] = None;
                 active[i] = active.back();
@@ -326,7 +347,18 @@ void Gen::Allocate() {
         u64 bad = forbidden(v);
         u32 badMask = fp ? u32(bad >> 32) : u32(bad);
         i32 pick = -1;
-        if (fp) {
+        for (ValueId h : hints[v]) {
+            const Loc& l = m_loc[h];
+            if ((l.kind == Loc::Fp) != fp || (l.kind != Loc::Gp && l.kind != Loc::Fp))
+                continue;
+            u32 r = l.reg;
+            if (!(badMask >> r & 1) && owner[(fp ? 16 : 0) + r] == None && (!fp || (XmmAllocatable >> r & 1))) {
+                pick = i32(r);
+                break;
+            }
+        }
+        if (pick >= 0) {
+        } else if (fp) {
             for (u32 r = 0; r < 14; ++r)
                 if (!(badMask >> r & 1) && owner[16 + r] == None && (XmmAllocatable >> r & 1)) {
                     // Prefer volatile registers for intervals that cross no call.

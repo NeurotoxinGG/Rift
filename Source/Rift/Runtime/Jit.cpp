@@ -2,6 +2,7 @@
 
 #include "Rift/HIR/GraphBuilder.h"
 #include "Rift/MIR/Mir.h"
+#include "Rift/Opt/Inline.h"
 #include "Rift/Opt/Pipeline.h"
 #include "Rift/R6/CodeGen.h"
 #include "Rift/Runtime/Interpreter.h"
@@ -485,11 +486,8 @@ M::ValueId Lowering::StoreArgs(H::ValueId v, u32 first) {
 }
 
 void Lowering::Poll() {
-    const void* next = m_vm.Lock().NextCounter();
-    const void* serving = m_vm.Lock().ServingCounter();
-    MV n = Ld(M::Mem::U64, Ty::I64, K(Ptr(next)), 0);
-    MV s = Ld(M::Mem::U64, Ty::I64, K(Ptr(serving)), 0);
-    MV c = Cmp(M::Cond::Above, E(M::Op::Sub, Ty::I64, {n, s}), K(1));
+    MV waiters = Ld(M::Mem::U32, Ty::I32, K(Ptr(m_vm.Lock().WaitersCounter())), 0);
+    MV c = Cmp(M::Cond::Ne, waiters, K(0, Ty::I32));
     MB slow = NewBlock(true), cont = NewBlock();
     Branch(c, slow, cont);
     m_cur = slow;
@@ -1061,6 +1059,8 @@ Jit::Jit(Vm& vm) : m_vm(vm) {
     if (const char* e = std::getenv("RIFT_JIT_DUMP"))
         m_options.dump = e;
     m_options.trace = std::getenv("RIFT_JIT_TRACE") != nullptr;
+    if (const char* e = std::getenv("RIFT_INLINE"))
+        m_options.inlining = std::string_view(e) != "0";
 }
 
 Jit::~Jit() {
@@ -1080,6 +1080,15 @@ JitEntry Jit::Compile(VmThread& t, JMethod* m) {
         return nullptr;
     Opt::PipelineStats st;
     Opt::Optimize(*g, st);
+    if (m_options.inlining) {
+        Opt::InlineOptions io;
+        io.allow = [&](JMethod* callee) { return !m_vm.Native().Find(callee); };
+        io.dispatch = [&](JClass* receiver, JMethod* resolved) -> JMethod* {
+            JMethod* target = m_vm.Dispatch(m_vm.Class(receiver), resolved);
+            return target && !target->IsAbstract() ? target : nullptr;
+        };
+        Opt::Inline(*g, io);
+    }
 
     static std::deque<InlineCache> caches;
     auto* frameCode = new MethodCode();

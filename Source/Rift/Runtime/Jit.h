@@ -17,6 +17,7 @@ struct JitOptions {
     std::string only;          // compile only methods whose name contains this
     std::string dump;          // print the MIR of methods whose name contains this
     bool trace = false;
+    bool inlining = true;
 };
 
 // Compiles hot methods from their optimized HIR through MIR and R6 into executable memory.
