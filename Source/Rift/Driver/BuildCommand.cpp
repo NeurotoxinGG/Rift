@@ -1,0 +1,97 @@
+#include "Rift/Driver/BuildCommand.h"
+
+#include "Rift/Analysis/PointsTo.h"
+#include "Rift/Cli/Command.h"
+#include "Rift/Cli/Diagnostics.h"
+#include "Rift/Cli/Progress.h"
+#include "Rift/ClassFile/ClassPath.h"
+#include "Rift/Driver/ClassPathOptions.h"
+#include "Rift/Runtime/Image.h"
+#include "Rift/Runtime/Interpreter.h"
+#include "Rift/Runtime/Jit.h"
+#include "Rift/Runtime/Vm.h"
+#include "Rift/Universe/Universe.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <format>
+#include <fstream>
+
+namespace Rift::Driver {
+
+using namespace Cli;
+
+int Build(const Args& args) {
+    auto start = std::chrono::steady_clock::now();
+    SymbolTable symbols;
+    ClassPath cp(symbols);
+    std::vector<std::string> entries;
+    if (!ConfigureClassPath(args, cp, &entries))
+        return 1;
+    Universe universe(cp, symbols);
+    std::string mainName(args.Positionals()[0]);
+    std::replace(mainName.begin(), mainName.end(), '.', '/');
+    JClass* mainClass = universe.Lookup(mainName);
+    if (!mainClass) {
+        Diagnostics::Get().Error("main class not found: " + mainName);
+        return 1;
+    }
+    std::string output(args.Get("output", "app.rimg"));
+
+    Analysis::PointsTo pta(universe);
+    std::string err;
+    if (!pta.AddMain(mainClass, err)) {
+        Diagnostics::Get().Error(err);
+        return 1;
+    }
+    pta.AddRuntimeRoots();
+    pta.Run();
+    std::vector<JMethod*> methods;
+    for (const auto& m : pta.Methods())
+        // Static initializers run once; the interpreter handles them without spending image space.
+        if (m->method->info && m->method->info->code && !m->method->IsNative() && !m->method->IsAbstract() &&
+            symbols.Str(m->method->name) != "<clinit>")
+            methods.push_back(m->method);
+    std::vector<JClass*> instantiated(pta.Instantiated().begin(), pta.Instantiated().end());
+
+    Runtime::Vm vm(universe, cp, entries);
+    return vm.RunTask([&](Runtime::VmThread& t) {
+        // Every class the program can instantiate is loaded first, so class hierarchy facts the compiler uses
+        // cover the whole program.
+        for (JClass* c : instantiated)
+            vm.Class(c);
+        Runtime::Jit& jit = vm.Interp().GetJit();
+        Runtime::Image image;
+        u32 failed = 0;
+        Progress progress;
+        Task* task = progress.Add("Compiling", u32(methods.size()), "methods");
+        for (JMethod* m : methods) {
+            task->Advance();
+            if (!vm.Class(m->owner))
+                continue;
+            Runtime::ImageMethod im;
+            std::string why;
+            if (jit.CompileForImage(t, m, im, why))
+                image.methods.push_back(std::move(im));
+            else
+                ++failed;
+            t.exception = nullptr;
+        }
+        task->Finish(std::format("{} compiled, {} left to the interpreter", image.methods.size(), failed));
+        progress.Stop();
+        std::vector<u8> bytes = image.Serialize();
+        std::ofstream out(output, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+        if (!out) {
+            Diagnostics::Get().Error("cannot write " + output);
+            return 1;
+        }
+        double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        std::printf("%s: %zu methods, %zu KiB in %.1f s\n", output.c_str(), image.methods.size(), bytes.size() / 1024,
+                    secs);
+        return 0;
+    });
+}
+
+} // namespace Rift::Driver

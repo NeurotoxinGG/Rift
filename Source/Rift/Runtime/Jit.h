@@ -3,11 +3,18 @@
 #include "Rift/R6/CodeHeap.h"
 #include "Rift/Runtime/Vm.h"
 
+#include <deque>
 #include <map>
 #include <memory>
 #include <string>
 
+namespace Rift::HIR {
+class Graph;
+}
+
 namespace Rift::Runtime {
+
+struct ImageMethod;
 
 using JitEntry = u64 (*)(VmThread* thread, const u64* args);
 
@@ -38,6 +45,11 @@ public:
     JitEntry* Table() const { return m_table; }
     JitEntry Entry(JMethod* m) const { return m->id < TableSize ? m_table[m->id] : nullptr; }
 
+    // Ahead-of-time compilation: code with relocations instead of addresses, and installing it in a later run.
+    bool CompileForImage(VmThread& t, JMethod* m, ImageMethod& out, std::string& err);
+    bool Install(VmThread& t, const ImageMethod& im, std::string& err);
+    u32 Compiled() const { return m_compiled; }
+
 private:
     Vm& m_vm;
     JitOptions m_options;
@@ -47,6 +59,10 @@ private:
     };
     std::map<std::pair<JClass*, JMethod*>, ReceiverSet> m_receivers;
     std::vector<std::pair<JClass*, JMethod*>> Receivers(JClass* bound, JMethod* resolved, u32 limit);
+    std::unique_ptr<HIR::Graph> Optimized(JMethod* m, std::string& err, bool aot = false);
+    JMethod* FindMethod(std::string_view key);
+    JField* FindField(std::string_view key);
+    bool Resolve(VmThread& t, std::string_view sym, MethodCode* frame, u64& out, std::string& err);
     R6::CodeHeap m_heap;
     JitEntry* m_table = nullptr;
     u32 m_compiled = 0;

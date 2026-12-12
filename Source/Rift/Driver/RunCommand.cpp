@@ -4,10 +4,17 @@
 #include "Rift/Cli/Diagnostics.h"
 #include "Rift/ClassFile/ClassPath.h"
 #include "Rift/Driver/ClassPathOptions.h"
+#include "Rift/Runtime/Image.h"
+#include "Rift/Runtime/Interpreter.h"
+#include "Rift/Runtime/Jit.h"
 #include "Rift/Runtime/Vm.h"
 #include "Rift/Universe/Universe.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <iterator>
 
 namespace Rift::Driver {
 
@@ -34,6 +41,34 @@ int Run(const Args& args) {
     for (const std::string& d : args.List("define")) {
         usize eq = d.find('=');
         vm.SetProperty(d.substr(0, eq), eq == std::string::npos ? "" : d.substr(eq + 1));
+    }
+    if (args.Has("image")) {
+        std::string path(args.Get("image"));
+        vm.SetBootHook([&vm, path](Runtime::VmThread& t) {
+            std::ifstream in(path, std::ios::binary);
+            std::vector<u8> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            Runtime::Image image;
+            std::string err;
+            if (!in.good() && bytes.empty()) {
+                Diagnostics::Get().Error("cannot read image " + path);
+                return false;
+            }
+            if (!image.Deserialize(bytes, err)) {
+                Diagnostics::Get().Error(path + ": " + err);
+                return false;
+            }
+            Runtime::Jit& jit = vm.Interp().GetJit();
+            u32 installed = 0;
+            for (const Runtime::ImageMethod& m : image.methods) {
+                if (jit.Install(t, m, err))
+                    ++installed;
+                else if (std::getenv("RIFT_IMAGE_TRACE"))
+                    std::fprintf(stderr, "[image] %s\n", err.c_str());
+            }
+            if (std::getenv("RIFT_IMAGE_TRACE"))
+                std::fprintf(stderr, "[image] installed %u of %zu methods\n", installed, image.methods.size());
+            return true;
+        });
     }
     return vm.Run(mainClass, programArgs);
 }

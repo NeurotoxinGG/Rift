@@ -903,6 +903,48 @@ LONG WINAPI CrashFilter(EXCEPTION_POINTERS* info) {
 void WaitForTicket(std::atomic<u64>& serving, u64 seen) { WaitOnAddress(&serving, &seen, sizeof(seen), INFINITE); }
 void WakeTicketWaiters(std::atomic<u64>& serving) { WakeByAddressAll(&serving); }
 
+namespace {
+
+void RunOnLargeStack(const std::function<void()>& body) {
+#ifdef _WIN32
+    HANDLE h = CreateThread(
+        nullptr, 512u << 20,
+        [](void* p) -> DWORD {
+            (*static_cast<const std::function<void()>*>(p))();
+            return 0;
+        },
+        const_cast<std::function<void()>*>(&body), STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    WaitForSingleObject(h, INFINITE);
+    CloseHandle(h);
+#else
+    body();
+#endif
+}
+
+} // namespace
+
+int Vm::RunTask(const std::function<int(VmThread&)>& task) {
+    int exitCode = 0;
+    RunOnLargeStack([&] {
+        m_lock.lock();
+        VmThread& t = *NewThread();
+        t.stack.resize(usize(4) << 20);
+        InitThreadStack(t);
+        CurrentThread = &t;
+        if (!Boot(t)) {
+            std::fprintf(stderr, "rift: VM bootstrap failed\n");
+            if (t.exception)
+                PrintException(*this, t);
+            exitCode = 1;
+        } else {
+            exitCode = task(t);
+        }
+        m_lock.unlock();
+    });
+    std::fflush(stdout);
+    return exitCode;
+}
+
 int Vm::Run(JClass* mainClass, const std::vector<std::string>& args) {
     m_args = args;
     SetUnhandledExceptionFilter(CrashFilter);
@@ -915,6 +957,13 @@ int Vm::Run(JClass* mainClass, const std::vector<std::string>& args) {
         CurrentThread = &t;
         if (!Boot(t)) {
             std::fprintf(stderr, "rift: VM bootstrap failed\n");
+            if (t.exception)
+                PrintException(*this, t);
+            exitCode = 1;
+            m_lock.unlock();
+            return;
+        }
+        if (m_bootHook && !m_bootHook(t)) {
             if (t.exception)
                 PrintException(*this, t);
             exitCode = 1;

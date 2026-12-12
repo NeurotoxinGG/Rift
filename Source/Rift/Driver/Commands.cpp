@@ -6,6 +6,7 @@
 #include "Rift/ClassFile/ClassPath.h"
 #include "Rift/ClassFile/Opcodes.h"
 #include "Rift/Driver/AnalyzeCommand.h"
+#include "Rift/Driver/BuildCommand.h"
 #include "Rift/Driver/RunCommand.h"
 #include "Rift/Driver/ClassPathOptions.h"
 #include "Rift/Driver/Highlight.h"
@@ -415,10 +416,19 @@ void RegisterCommands(App& app) {
              .options = {{.name = "verbose", .shortName = 'v', .help = "Print each function and its code size"}},
              .examples = {"rift r6-test"},
              .run = [](const Args& args) { return R6::RunSelfTest(args.Has("verbose")); }});
+    app.Add({.name = "build",
+             .summary = "Compile a program ahead of time into an image",
+             .options = WithClassPath({{.name = "output", .shortName = 'o', .kind = Cli::OptionKind::Value,
+                                        .valueName = "file", .help = "Image to write", .defaultValue = "app.rimg"}}),
+             .positionals = {{.name = "main", .help = "Main class"}},
+             .examples = {"rift build -cp Out/Smoke Hello -o hello.rimg"},
+             .run = Build});
     app.Add({.name = "run",
              .summary = "Run a program on the Rift runtime",
              .options = WithClassPath({{.name = "define", .shortName = 'D', .kind = Cli::OptionKind::List,
-                                        .valueName = "key=value", .help = "Set a system property"}}),
+                                        .valueName = "key=value", .help = "Set a system property"},
+                                       {.name = "image", .kind = Cli::OptionKind::Value, .valueName = "file",
+                                        .help = "Install the methods of an image built by rift build"}}),
              .positionals = {{.name = "main", .help = "Main class"}},
              .examples = {"rift run -cp Out/Smoke Hello",
                           "rift run @Out/mc.args net.minecraft.client.main.Main -- --version 1.8.9"},

@@ -15,6 +15,7 @@
 #include "Rift/R6/CodeGen.h"
 #include "Rift/R6/Cpu.h"
 #include "Rift/Runtime/Heap.h"
+#include "Rift/Runtime/Image.h"
 #include "Rift/Runtime/Interpreter.h"
 #include "Rift/Runtime/Natives.h"
 
@@ -23,6 +24,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <format>
 #include <functional>
@@ -354,6 +356,7 @@ public:
         : m_vm(vm), m_t(t), G(g), F(f), m_frameCode(frameCode), m_caches(caches), m_table(table), m_aot(aot) {}
 
     u32 CacheCount() const { return m_cacheCount; }
+    const std::vector<std::pair<std::string, u64>>& Checks() const { return m_checks; }
 
     bool Run(std::string& error);
 
@@ -410,7 +413,8 @@ private:
     std::string Str(Symbol s) const { return std::string(m_vm.Sym().Str(s)); }
     std::string ClassSym(RClass* c) const { return "class:" + std::string(c->Name()); }
     std::string MethodKey(JMethod* m) const { return Str(m->owner->name) + "." + Str(m->name) + Str(m->desc); }
-    std::string StaticSym(JField* f) const { return "static:" + Str(f->owner->name) + "." + Str(f->name) + ":" + Str(f->desc); }
+    std::string FieldKey(JField* f) const { return Str(f->owner->name) + "." + Str(f->name) + ":" + Str(f->desc); }
+    std::string StaticSym(JField* f) const { return "static:" + FieldKey(f); }
     MV KClass(RClass* c) { return KS(c, ClassSym(c)); }
     MV KMethod(JMethod* m) { return KS(m, "method:" + MethodKey(m)); }
     void Unrelocatable(std::string_view what) {
@@ -476,6 +480,11 @@ private:
     JitEntry* m_table;
     bool m_aot = false;
     std::string m_aotError;
+    std::vector<std::pair<std::string, u64>> m_checks;
+    void Check(std::string key, u64 value) {
+        if (m_aot)
+            m_checks.push_back({std::move(key), value});
+    }
     u32 m_cacheCount = 0;
     std::vector<MV> m_map;
     std::vector<MB> m_head;
@@ -1030,6 +1039,7 @@ bool Lowering::LowerValue(H::ValueId v) {
         break;
     case H::Op::GetField: {
         u32 off = m_vm.FieldOffset(x.Ptr<JField>());
+        Check("offset:" + FieldKey(x.Ptr<JField>()), off);
         r = Ld(LoadMem(x.type), ty, op(0), off);
         if (x.type == H::Type::Bool)
             r = E(M::Op::Bool, Ty::I32, {r});
@@ -1037,6 +1047,7 @@ bool Lowering::LowerValue(H::ValueId v) {
     }
     case H::Op::PutField: {
         u32 off = m_vm.FieldOffset(x.Ptr<JField>());
+        Check("offset:" + FieldKey(x.Ptr<JField>()), off);
         St(StoreMem(opType(1)), op(0), off, op(1));
         return true;
     }
@@ -1087,6 +1098,7 @@ bool Lowering::LowerValue(H::ValueId v) {
             break;
         }
         u32 size = (c->instanceSize + 7) & ~7u;
+        Check("size:" + std::string(c->Name()), c->instanceSize);
         if (size >= Heap::LargeObjectSize) {
             r = Call(Fn(&HNew), Ty::I64, {m_thread, KClass(c)});
             CheckException();
@@ -1617,6 +1629,19 @@ bool Lowering::Run(std::string& error) {
     return true;
 }
 
+std::deque<InlineCache>& Caches() {
+    static std::deque<InlineCache> caches;
+    return caches;
+}
+
+u64 CpuMask(const R6::CpuFeatures& f) {
+    bool bits[] = {f.popcnt, f.lzcnt, f.bmi1, f.bmi2, f.sse41, f.sse42, f.avx, f.avx2, f.fma, f.pclmul};
+    u64 m = 0;
+    for (usize i = 0; i < std::size(bits); ++i)
+        m |= u64(bits[i]) << i;
+    return m;
+}
+
 std::string MethodName(Vm& vm, JMethod* m) {
     return std::format("{}.{}{}", vm.Sym().Str(m->owner->name), vm.Sym().Str(m->name), vm.Sym().Str(m->desc));
 }
@@ -1677,13 +1702,7 @@ Jit::~Jit() {
         std::fprintf(stderr, "[jit] %u methods, %zu bytes of code\n", m_compiled, m_codeBytes);
 }
 
-JitEntry Jit::Compile(VmThread& t, JMethod* m) {
-    if (m_compiled >= m_options.limit)
-        return nullptr;
-    std::string name = MethodName(m_vm, m);
-    if (!m_options.only.empty() && name.find(m_options.only) == std::string::npos)
-        return nullptr;
-    std::string err;
+std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot) {
     auto g = H::BuildGraph(m_vm.U(), m, {}, err);
     if (!g)
         return nullptr;
@@ -1692,6 +1711,8 @@ JitEntry Jit::Compile(VmThread& t, JMethod* m) {
     Opt::Optimize(*g, st);
     if (m_options.inlining) {
         Opt::InlineOptions io;
+        if (aot)
+            io.growthFactor = 2; // no profile says which code is hot, so code size stays proportional
         io.allow = [&](JMethod* callee) {
             return !m_vm.Native().Find(callee) && !Opt::FindIntrinsic(m_vm.U(), callee);
         };
@@ -1720,8 +1741,21 @@ JitEntry Jit::Compile(VmThread& t, JMethod* m) {
         Opt::Optimize(*g, st);
     if (Opt::MemoryStats ms = Opt::OptimizeMemory(*g); ms.boundsChecksRemoved || ms.loadsForwarded)
         Opt::Optimize(*g, st);
+    return g;
+}
 
-    static std::deque<InlineCache> caches;
+JitEntry Jit::Compile(VmThread& t, JMethod* m) {
+    if (m_compiled >= m_options.limit)
+        return nullptr;
+    std::string name = MethodName(m_vm, m);
+    if (!m_options.only.empty() && name.find(m_options.only) == std::string::npos)
+        return nullptr;
+    std::string err;
+    auto g = Optimized(m, err);
+    if (!g)
+        return nullptr;
+
+    auto& caches = Caches();
     auto* frameCode = new MethodCode();
     frameCode->method = m;
     M::Function f;
@@ -1753,6 +1787,179 @@ JitEntry Jit::Compile(VmThread& t, JMethod* m) {
         std::fprintf(stderr, "[jit] #%u %s: %zu bytes, %u spills\n", m_compiled, name.c_str(), code.size(),
                      stats.spills);
     return reinterpret_cast<JitEntry>(entry);
+}
+
+bool Jit::CompileForImage(VmThread& t, JMethod* m, ImageMethod& out, std::string& err) {
+    auto g = Optimized(m, err, true);
+    if (!g)
+        return false;
+    std::deque<InlineCache> caches;
+    MethodCode frameCode;
+    frameCode.method = m;
+    M::Function f;
+    f.name = MethodName(m_vm, m);
+    Lowering lower(m_vm, t, *g, f, frameCode, caches, m_table, true);
+    if (!lower.Run(err)) {
+        t.exception = nullptr;
+        return false;
+    }
+    R6::CodeStats stats;
+    if (!R6::Generate(f, out.code, err, &stats))
+        return false;
+    out.key = f.name;
+    out.symbols = std::move(f.symbols);
+    out.relocs = std::move(stats.relocs);
+    for (const Insn& in : frameCode.insns)
+        out.siteBcis.push_back(in.bci);
+    out.checks = lower.Checks();
+    out.checks.push_back({"cpu", CpuMask(R6::Target())});
+    return true;
+}
+
+JMethod* Jit::FindMethod(std::string_view key) {
+    usize paren = key.find('(');
+    usize dot = key.rfind('.', paren);
+    if (paren == std::string_view::npos || dot == std::string_view::npos)
+        return nullptr;
+    RClass* c = m_vm.Class(key.substr(0, dot));
+    if (!c || !c->jc)
+        return nullptr;
+    return c->jc->DeclaredMethod(m_vm.Sym().Intern(key.substr(dot + 1, paren - dot - 1)), m_vm.Sym().Intern(key.substr(paren)));
+}
+
+JField* Jit::FindField(std::string_view key) {
+    usize colon = key.find(':');
+    usize dot = key.rfind('.', colon);
+    if (colon == std::string_view::npos || dot == std::string_view::npos)
+        return nullptr;
+    RClass* c = m_vm.Class(key.substr(0, dot));
+    if (!c || !c->jc)
+        return nullptr;
+    return c->jc->DeclaredField(m_vm.Sym().Intern(key.substr(dot + 1, colon - dot - 1)), m_vm.Sym().Intern(key.substr(colon + 1)));
+}
+
+bool Jit::Resolve(VmThread& t, std::string_view sym, MethodCode* frame, u64& out, std::string& err) {
+    usize colon = sym.find(':');
+    std::string_view kind = sym.substr(0, colon), name = sym.substr(colon + 1);
+    auto fail = [&] {
+        err = std::format("unresolved symbol {}", sym);
+        return false;
+    };
+    if (kind == "fn") {
+        for (const HelperInfo& h : Helpers())
+            if (name == h.name)
+                return out = u64(h.address), true;
+        return fail();
+    }
+    if (kind == "class") {
+        RClass* c = m_vm.Class(name);
+        return c ? (out = u64(Ptr(c)), true) : fail();
+    }
+    if (kind == "mirror") {
+        RClass* c = m_vm.Class(name);
+        Object* mirror = c ? m_vm.Mirror(t, c) : nullptr;
+        return mirror ? (out = u64(Ptr(mirror)), true) : fail();
+    }
+    if (kind == "method" || kind == "slot" || kind == "native") {
+        JMethod* m = FindMethod(name);
+        if (!m)
+            return fail();
+        if (kind == "method")
+            out = u64(Ptr(m));
+        else if (kind == "slot")
+            out = m->id < TableSize ? u64(Ptr(m_table + m->id)) : 0;
+        else if (NativeFn fn = m_vm.Native().Find(m))
+            out = u64(Fn(fn));
+        else
+            return fail();
+        return out != 0 || fail();
+    }
+    if (kind == "static") {
+        JField* f = FindField(name);
+        u8* addr = f ? m_vm.StaticAddress(f) : nullptr;
+        return addr ? (out = u64(Ptr(addr)), true) : fail();
+    }
+    if (kind == "str") {
+        Object* s = m_vm.ConstantString(t, m_vm.Sym().Intern(name));
+        return s ? (out = u64(Ptr(s)), true) : fail();
+    }
+    if (kind == "symid")
+        return out = m_vm.Sym().Intern(name).id, true;
+    if (kind == "vm") {
+        Heap::InlineState h = m_vm.GetHeap().Inline();
+        const void* p = name == "heap.top" ? static_cast<const void*>(h.top)
+                        : name == "heap.end" ? static_cast<const void*>(h.end)
+                        : name == "heap.used" ? static_cast<const void*>(h.used)
+                        : name == "heap.next" ? static_cast<const void*>(h.nextCollection)
+                        : name == "heap.current" ? static_cast<const void*>(h.current)
+                        : name == "lock.waiters" ? static_cast<const void*>(m_vm.Lock().WaitersCounter())
+                                                 : nullptr;
+        return p ? (out = u64(Ptr(p)), true) : fail();
+    }
+    if (kind == "self") {
+        if (name == "frame")
+            return out = u64(Ptr(frame)), true;
+        if (name.starts_with("cache:"))
+            return out = u64(Ptr(&Caches().emplace_back())), true;
+    }
+    return fail();
+}
+
+bool Jit::Install(VmThread& t, const ImageMethod& im, std::string& err) {
+    JMethod* m = FindMethod(im.key);
+    if (!m || m->id >= TableSize) {
+        err = "method not found: " + im.key;
+        return false;
+    }
+    for (auto& [key, value] : im.checks) {
+        u64 actual = 0;
+        std::string_view k = key;
+        if (k == "cpu") {
+            if ((value & ~CpuMask(R6::HostCpu())) != 0) {
+                err = "image needs CPU features this machine lacks";
+                return false;
+            }
+            continue;
+        }
+        if (k.starts_with("offset:")) {
+            JField* f = FindField(k.substr(7));
+            actual = f ? m_vm.FieldOffset(f) : ~0ull;
+        } else if (k.starts_with("size:")) {
+            RClass* c = m_vm.Class(k.substr(5));
+            actual = c ? c->instanceSize : ~0ull;
+        }
+        if (actual != value) {
+            err = std::format("{}: layout changed for {}", im.key, key);
+            return false;
+        }
+    }
+    auto* frame = new MethodCode();
+    frame->method = m;
+    for (u32 bci : im.siteBcis) {
+        Insn in{};
+        in.bci = bci;
+        frame->insns.push_back(in);
+    }
+    std::vector<u64> values(im.symbols.size());
+    for (usize i = 0; i < im.symbols.size(); ++i)
+        if (!Resolve(t, im.symbols[i], frame, values[i], err)) {
+            delete frame;
+            t.exception = nullptr;
+            return false;
+        }
+    std::vector<u8> code = im.code;
+    for (const R6::Reloc& r : im.relocs)
+        std::memcpy(code.data() + r.offset, &values[r.sym], 8);
+    void* entry = m_heap.Install(code);
+    if (!entry) {
+        delete frame;
+        err = "code heap full";
+        return false;
+    }
+    m_table[m->id] = reinterpret_cast<JitEntry>(entry);
+    ++m_compiled;
+    m_codeBytes += code.size();
+    return true;
 }
 
 } // namespace Rift::Runtime

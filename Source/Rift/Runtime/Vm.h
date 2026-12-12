@@ -167,6 +167,10 @@ public:
     ~Vm();
 
     int Run(JClass* mainClass, const std::vector<std::string>& args);
+    // Boots the VM and runs task on its main thread instead of a program.
+    int RunTask(const std::function<int(VmThread&)>& task);
+    // Called after boot, before the main class initializes; false aborts the run.
+    void SetBootHook(std::function<bool(VmThread&)> hook) { m_bootHook = std::move(hook); }
 
     Universe& U() { return m_u; }
     SymbolTable& Sym() { return m_u.Symbols(); }
@@ -279,6 +283,7 @@ private:
     std::unique_ptr<Natives> m_natives;
     std::unique_ptr<Heap> m_heap;
     std::vector<RClass*> m_classes;
+    std::function<bool(VmThread&)> m_bootHook;
     std::vector<u32> m_fieldOffsets;
     RClass* m_primitives[u32(BasicType::Array) + 1] = {};
     std::unordered_map<std::u16string, Object*> m_interned;

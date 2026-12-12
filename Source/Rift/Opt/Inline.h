@@ -19,6 +19,9 @@ struct InlineOptions {
     u32 maxCalleeSize = 60; // live values of the optimized callee
     u32 maxGrowth = 3000;   // values the caller may grow by in total
     u32 rounds = 3;         // inlining depth
+    // With a factor, the growth budget is also bounded by factor times the caller's size, at least minGrowth.
+    u32 growthFactor = 0;
+    u32 minGrowth = 300;
     // False for callees that must keep their own frame or whose code the runtime replaces.
     std::function<bool(JMethod*)> allow;
     // The method a virtual call on an exact receiver class runs, or nullptr.

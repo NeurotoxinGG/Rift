@@ -53,6 +53,7 @@ private:
     Universe& U;
     InlineStats m_stats;
     u32 m_growth = 0;
+    u32 m_budget = 0;
     u32 m_round = 0;
     std::unordered_map<JMethod*, bool> m_rejected;
     std::unordered_set<ValueId> m_fallbacks;
@@ -123,7 +124,7 @@ std::unique_ptr<Graph> Inliner::Callee(JMethod* m) {
         m_rejected[m] = true;
         return nullptr;
     }
-    if (m_growth + size > O.maxGrowth)
+    if (m_growth + size > m_budget)
         return nullptr;
     m_growth += size;
     return g;
@@ -316,6 +317,13 @@ bool Inliner::GuardedDispatch(ValueId invoke, std::vector<ValueId>& sites) {
 }
 
 InlineStats Inliner::Run() {
+    m_budget = O.maxGrowth;
+    if (O.growthFactor) {
+        u32 size = 0;
+        for (BlockId b : G.ReversePostOrder())
+            G.ForEachValue(b, [&](ValueId) { ++size; });
+        m_budget = std::min(O.maxGrowth, std::max(O.minGrowth, size * O.growthFactor));
+    }
     for (u32 round = 0; round < O.rounds; ++round) {
         m_round = round;
         std::vector<ValueId> sites;
