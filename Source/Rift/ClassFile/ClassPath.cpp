@@ -17,6 +17,16 @@ bool ClassPath::AddJar(const std::string& path, std::string& error, bool library
     return true;
 }
 
+bool ClassPath::AddJarMemory(std::vector<u8> data, std::string& error, bool library) {
+    auto zip = std::make_unique<ZipArchive>();
+    if (!zip->OpenMemory(std::move(data))) {
+        error = zip->Error();
+        return false;
+    }
+    m_jars.push_back({std::move(zip), library});
+    return true;
+}
+
 bool ClassPath::AddJImage(const std::string& path, std::string& error, bool library) {
     auto image = std::make_unique<JImage>();
     if (!image->Open(path)) {

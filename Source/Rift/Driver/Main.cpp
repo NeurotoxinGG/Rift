@@ -1,5 +1,6 @@
 #include "Rift/Cli/Command.h"
 #include "Rift/Cli/Diagnostics.h"
+#include "Rift/Driver/Bundle.h"
 #include "Rift/Driver/Commands.h"
 
 #include <cstdlib>
@@ -26,6 +27,8 @@ int main(int argc, char** argv) {
     }
 #endif
 #endif
+    if (auto payload = Rift::Driver::EmbeddedPayload(); !payload.empty())
+        return Rift::Driver::RunBundle(payload, argc, argv);
     using namespace Rift::Cli;
     App app("rift", "0.1.0", "Ahead-of-time compiler for Java bytecode");
     app.AddGlobal({.name = "color", .kind = OptionKind::Value, .valueName = "when", .help = "Colorize output",

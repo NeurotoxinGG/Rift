@@ -17,6 +17,7 @@ public:
     explicit ClassPath(SymbolTable& symbols) : m_symbols(symbols), m_parser(m_arena, symbols) {}
 
     bool AddJar(const std::string& path, std::string& error, bool library = false);
+    bool AddJarMemory(std::vector<u8> data, std::string& error, bool library = false);
     bool AddDirectory(const std::string& path, bool library = false);
     bool AddJImage(const std::string& path, std::string& error, bool library = false);
 

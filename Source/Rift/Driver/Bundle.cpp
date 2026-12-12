@@ -1,0 +1,348 @@
+#include "Rift/Driver/Bundle.h"
+
+#include "Rift/Archive/ZipArchive.h"
+#include "Rift/Cli/Diagnostics.h"
+#include "Rift/ClassFile/ClassPath.h"
+#include "Rift/Driver/ClassPathOptions.h"
+#include "Rift/Runtime/Image.h"
+#include "Rift/Runtime/Interpreter.h"
+#include "Rift/Runtime/Jit.h"
+#include "Rift/Runtime/Vm.h"
+#include "Rift/Universe/Universe.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <iterator>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+namespace Rift::Driver {
+
+namespace {
+
+constexpr char Magic[8] = {'R', 'I', 'F', 'T', 'A', 'P', 'P', '1'};
+
+void Put32(std::vector<u8>& out, u32 v) {
+    for (int i = 0; i < 4; ++i)
+        out.push_back(u8(v >> (8 * i)));
+}
+void Put16(std::vector<u8>& out, u16 v) {
+    out.push_back(u8(v));
+    out.push_back(u8(v >> 8));
+}
+void Put64(std::vector<u8>& out, u64 v) {
+    Put32(out, u32(v));
+    Put32(out, u32(v >> 32));
+}
+void PutBytes(std::vector<u8>& out, std::span<const u8> b) {
+    Put64(out, b.size());
+    out.insert(out.end(), b.begin(), b.end());
+}
+void PutStr(std::vector<u8>& out, std::string_view s) { PutBytes(out, {reinterpret_cast<const u8*>(s.data()), s.size()}); }
+
+struct Reader {
+    std::span<const u8> in;
+    usize pos = 0;
+    bool ok = true;
+    u64 Get64() {
+        if (in.size() - pos < 8)
+            return ok = false, 0;
+        u64 v;
+        std::memcpy(&v, in.data() + pos, 8);
+        pos += 8;
+        return v;
+    }
+    std::span<const u8> Bytes() {
+        u64 n = Get64();
+        if (!ok || in.size() - pos < n)
+            return ok = false, std::span<const u8>{};
+        auto b = in.subspan(pos, usize(n));
+        pos += usize(n);
+        return b;
+    }
+    std::string Str() {
+        auto b = Bytes();
+        return {b.begin(), b.end()};
+    }
+};
+
+template <typename T> T Read(std::span<const u8> b, usize at) {
+    T v{};
+    if (at + sizeof(T) <= b.size())
+        std::memcpy(&v, b.data() + at, sizeof(T));
+    return v;
+}
+
+template <typename T> void Write(std::vector<u8>& b, usize at, T v) { std::memcpy(b.data() + at, &v, sizeof(T)); }
+
+u32 AlignUp(u32 v, u32 a) { return (v + a - 1) / a * a; }
+
+} // namespace
+
+std::vector<u8> Bundle::Serialize() const {
+    std::vector<u8> out(Magic, Magic + 8);
+    PutStr(out, mainClass);
+    Put64(out, defines.size());
+    for (auto& d : defines)
+        PutStr(out, d);
+    Put64(out, arguments.size());
+    for (auto& a : arguments)
+        PutStr(out, a);
+    Put64(out, jars.size());
+    for (auto& [name, data] : jars) {
+        PutStr(out, name);
+        PutBytes(out, data);
+    }
+    PutBytes(out, image);
+    return out;
+}
+
+bool Bundle::Deserialize(std::span<const u8> bytes, std::string& error) {
+    if (bytes.size() < 8 || std::memcmp(bytes.data(), Magic, 8) != 0) {
+        error = "not a Rift bundle";
+        return false;
+    }
+    Reader r{bytes, 8};
+    mainClass = r.Str();
+    for (u64 n = r.Get64(); n-- && r.ok;)
+        defines.push_back(r.Str());
+    for (u64 n = r.Get64(); n-- && r.ok;)
+        arguments.push_back(r.Str());
+    for (u64 n = r.Get64(); n-- && r.ok;) {
+        std::string name = r.Str();
+        auto data = r.Bytes();
+        jars.push_back({name, {data.begin(), data.end()}});
+    }
+    auto img = r.Bytes();
+    image.assign(img.begin(), img.end());
+    if (!r.ok)
+        error = "corrupt bundle";
+    return r.ok;
+}
+
+std::vector<u8> JarOfDirectory(const std::string& dir) {
+    namespace fs = std::filesystem;
+    std::vector<u8> out, central;
+    u16 count = 0;
+    std::error_code ec;
+    for (auto it = fs::recursive_directory_iterator(dir, ec); !ec && it != fs::recursive_directory_iterator(); ++it) {
+        if (!it->is_regular_file())
+            continue;
+        std::string name = fs::relative(it->path(), dir).generic_string();
+        std::ifstream in(it->path(), std::ios::binary);
+        std::vector<u8> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        u32 crc = Crc32(data.data(), data.size());
+        u32 offset = u32(out.size());
+        Put32(out, 0x04034b50);
+        Put16(out, 10);
+        Put16(out, 0);
+        Put16(out, 0); // stored
+        Put32(out, 0);
+        Put32(out, crc);
+        Put32(out, u32(data.size()));
+        Put32(out, u32(data.size()));
+        Put16(out, u16(name.size()));
+        Put16(out, 0);
+        out.insert(out.end(), name.begin(), name.end());
+        out.insert(out.end(), data.begin(), data.end());
+        Put32(central, 0x02014b50);
+        Put16(central, 20);
+        Put16(central, 10);
+        Put16(central, 0);
+        Put16(central, 0);
+        Put32(central, 0);
+        Put32(central, crc);
+        Put32(central, u32(data.size()));
+        Put32(central, u32(data.size()));
+        Put16(central, u16(name.size()));
+        Put16(central, 0);
+        Put16(central, 0);
+        Put16(central, 0);
+        Put16(central, 0);
+        Put32(central, 0);
+        Put32(central, offset);
+        central.insert(central.end(), name.begin(), name.end());
+        ++count;
+    }
+    u32 centralAt = u32(out.size());
+    out.insert(out.end(), central.begin(), central.end());
+    Put32(out, 0x06054b50);
+    Put16(out, 0);
+    Put16(out, 0);
+    Put16(out, count);
+    Put16(out, count);
+    Put32(out, u32(central.size()));
+    Put32(out, centralAt);
+    Put16(out, 0);
+    return out;
+}
+
+bool WriteExecutable(const std::string& path, std::span<const u8> payload, std::string& error) {
+#ifdef _WIN32
+    wchar_t self[MAX_PATH];
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    std::ifstream in(self, std::ios::binary);
+    std::vector<u8> exe((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    u32 pe = Read<u32>(exe, 0x3c);
+    if (Read<u32>(exe, pe) != 0x4550) {
+        error = "runtime executable is not a PE file";
+        return false;
+    }
+    usize fileHeader = pe + 4;
+    u16 sections = Read<u16>(exe, fileHeader + 2);
+    u16 optSize = Read<u16>(exe, fileHeader + 16);
+    usize opt = fileHeader + 20;
+    if (Read<u16>(exe, opt) != 0x20b) {
+        error = "runtime executable is not PE32+";
+        return false;
+    }
+    u32 sectionAlign = Read<u32>(exe, opt + 32), fileAlign = Read<u32>(exe, opt + 36);
+    u32 headersSize = Read<u32>(exe, opt + 60);
+    usize table = opt + optSize;
+    usize newHeader = table + usize(sections) * 40;
+    if (newHeader + 40 > headersSize) {
+        error = "no room for another section header";
+        return false;
+    }
+    u32 nextVa = 0;
+    for (u16 i = 0; i < sections; ++i) {
+        usize h = table + usize(i) * 40;
+        nextVa = std::max(nextVa, AlignUp(Read<u32>(exe, h + 12) + std::max(Read<u32>(exe, h + 8), Read<u32>(exe, h + 16)),
+                                          sectionAlign));
+    }
+    // Any signature or debug data past the last section stays where it is; the section goes after it.
+    exe.resize(AlignUp(u32(exe.size()), fileAlign), 0);
+    u32 raw = u32(exe.size());
+    u32 rawSize = AlignUp(u32(payload.size()), fileAlign);
+    exe.insert(exe.end(), payload.begin(), payload.end());
+    exe.resize(usize(raw) + rawSize, 0);
+    std::memcpy(exe.data() + newHeader, ".rift\0\0\0", 8);
+    Write<u32>(exe, newHeader + 8, u32(payload.size()));
+    Write<u32>(exe, newHeader + 12, nextVa);
+    Write<u32>(exe, newHeader + 16, rawSize);
+    Write<u32>(exe, newHeader + 20, raw);
+    Write<u32>(exe, newHeader + 24, 0);
+    Write<u32>(exe, newHeader + 28, 0);
+    Write<u32>(exe, newHeader + 32, 0);
+    Write<u32>(exe, newHeader + 36, 0x40000040); // initialized data, readable
+    Write<u16>(exe, fileHeader + 2, u16(sections + 1));
+    Write<u32>(exe, opt + 56, AlignUp(nextVa + u32(payload.size()), sectionAlign)); // SizeOfImage
+    Write<u32>(exe, opt + 64, 0);                                                    // checksum
+    Write<u32>(exe, opt + 112 + 4 * 8, 0); // the certificate table no longer covers the file
+    Write<u32>(exe, opt + 112 + 4 * 8 + 4, 0);
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(exe.data()), std::streamsize(exe.size()));
+    if (!out) {
+        error = "cannot write " + path;
+        return false;
+    }
+    return true;
+#else
+    error = "executables are only written on Windows";
+    return false;
+#endif
+}
+
+std::span<const u8> EmbeddedPayload() {
+#ifdef _WIN32
+    auto* base = reinterpret_cast<const u8*>(GetModuleHandleW(nullptr));
+    u32 pe = *reinterpret_cast<const u32*>(base + 0x3c);
+    const u8* fileHeader = base + pe + 4;
+    u16 sections = *reinterpret_cast<const u16*>(fileHeader + 2);
+    u16 optSize = *reinterpret_cast<const u16*>(fileHeader + 16);
+    const u8* table = fileHeader + 20 + optSize;
+    for (u16 i = 0; i < sections; ++i) {
+        const u8* h = table + usize(i) * 40;
+        if (std::memcmp(h, ".rift\0\0\0", 8) == 0)
+            return {base + *reinterpret_cast<const u32*>(h + 12), *reinterpret_cast<const u32*>(h + 8)};
+    }
+#endif
+    return {};
+}
+
+int RunBundle(std::span<const u8> payload, int argc, char** argv) {
+    Bundle b;
+    std::string err;
+    if (!b.Deserialize(payload, err)) {
+        std::fprintf(stderr, "%s\n", err.c_str());
+        return 1;
+    }
+    SymbolTable symbols;
+    ClassPath cp(symbols);
+    std::string lib = AutoDetectJdk();
+    if (lib.empty() || !AddEntry(cp, lib, true)) {
+        std::fprintf(stderr, "no Java class library found; set JAVA_HOME\n");
+        return 1;
+    }
+    // The class library opens class path jars itself for resources, so they live in a cache folder named by the
+    // bundle's contents and are written there once.
+    namespace fs = std::filesystem;
+    u64 hash = 1469598103934665603ull;
+    for (usize i = 0; i < payload.size(); i += 4093)
+        hash = (hash ^ payload[i]) * 1099511628211ull;
+    hash ^= payload.size();
+    std::error_code ec;
+    fs::path cache = fs::temp_directory_path(ec) / std::format("rift-{:016x}", hash);
+    fs::create_directories(cache, ec);
+    std::vector<std::string> entries;
+    for (usize i = 0; i < b.jars.size(); ++i) {
+        auto& [name, data] = b.jars[i];
+        fs::path file = cache / std::format("{}-{}", i, name);
+        if (fs::file_size(file, ec) != data.size()) {
+            fs::path part = file;
+            part += ".part";
+            std::ofstream out(part, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size()));
+            out.close();
+            fs::rename(part, file, ec);
+        }
+        std::string path = file.string();
+        if (!cp.AddJar(path, err)) {
+            std::fprintf(stderr, "%s: %s\n", name.c_str(), err.c_str());
+            return 1;
+        }
+        entries.push_back(path);
+        std::vector<u8>().swap(data);
+    }
+    Universe universe(cp, symbols);
+    JClass* mainClass = universe.Lookup(b.mainClass);
+    if (!mainClass) {
+        std::fprintf(stderr, "main class not found: %s\n", b.mainClass.c_str());
+        return 1;
+    }
+    std::vector<std::string> args = b.arguments;
+    for (int i = 1; i < argc; ++i)
+        args.push_back(argv[i]);
+    Runtime::Vm vm(universe, cp, entries);
+    for (const std::string& d : b.defines) {
+        usize eq = d.find('=');
+        vm.SetProperty(d.substr(0, eq), eq == std::string::npos ? "" : d.substr(eq + 1));
+    }
+    std::vector<u8> imageBytes = std::move(b.image);
+    vm.SetBootHook([&vm, &imageBytes](Runtime::VmThread& t) {
+        Runtime::Image image;
+        std::string why;
+        if (imageBytes.empty())
+            return true;
+        if (!image.Deserialize(imageBytes, why)) {
+            std::fprintf(stderr, "image: %s\n", why.c_str());
+            return false;
+        }
+        Runtime::Jit& jit = vm.Interp().GetJit();
+        for (const Runtime::ImageMethod& m : image.methods)
+            jit.Install(t, m, why);
+        imageBytes.clear();
+        imageBytes.shrink_to_fit();
+        return true;
+    });
+    return vm.Run(mainClass, args);
+}
+
+} // namespace Rift::Driver

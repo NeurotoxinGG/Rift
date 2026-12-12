@@ -51,8 +51,6 @@ std::string FindJdkLibrary(std::string_view home) {
     return {};
 }
 
-namespace {
-
 std::string AutoDetectJdk() {
     if (const char* home = std::getenv("JAVA_HOME"))
         if (std::string lib = FindJdkLibrary(home); !lib.empty())
@@ -86,8 +84,6 @@ bool AddEntry(ClassPath& cp, const std::string& path, bool library) {
         Cli::Diagnostics::Get().Error(std::format("cannot open class path entry '{}': {}", path, err));
     return ok;
 }
-
-} // namespace
 
 bool ConfigureClassPath(const Cli::Args& args, ClassPath& cp, std::vector<std::string>* userEntries) {
     std::string_view jdk = args.Get("jdk", "auto");

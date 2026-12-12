@@ -419,10 +419,15 @@ void RegisterCommands(App& app) {
     app.Add({.name = "build",
              .summary = "Compile a program ahead of time into an image",
              .options = WithClassPath({{.name = "output", .shortName = 'o', .kind = Cli::OptionKind::Value,
-                                        .valueName = "file", .help = "Image to write", .defaultValue = "app.rimg"}}),
+                                        .valueName = "file", .help = "Image (.rimg) or executable (.exe) to write",
+                                        .defaultValue = "app.rimg"},
+                                       {.name = "define", .shortName = 'D', .kind = Cli::OptionKind::List,
+                                        .valueName = "key=value", .help = "Bake a system property into an executable"}}),
              .positionals = {{.name = "main", .help = "Main class"}},
-             .examples = {"rift build -cp Out/Smoke Hello -o hello.rimg"},
-             .run = Build});
+             .examples = {"rift build -cp Out/Smoke Hello -o hello.exe",
+                          "rift build @Out/mc.args net.minecraft.client.main.Main -o mc.exe -- --version 1.8.9"},
+             .run = Build,
+             .acceptsRest = true});
     app.Add({.name = "run",
              .summary = "Run a program on the Rift runtime",
              .options = WithClassPath({{.name = "define", .shortName = 'D', .kind = Cli::OptionKind::List,

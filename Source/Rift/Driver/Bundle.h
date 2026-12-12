@@ -1,0 +1,32 @@
+#pragma once
+
+#include "Rift/Support/Types.h"
+
+#include <span>
+#include <string>
+#include <vector>
+
+namespace Rift::Driver {
+
+// A program packed into a Rift executable: its class path, launch settings and ahead-of-time image.
+struct Bundle {
+    std::string mainClass;
+    std::vector<std::string> defines;   // key=value system properties
+    std::vector<std::string> arguments; // passed before the command line's own
+    std::vector<std::pair<std::string, std::vector<u8>>> jars;
+    std::vector<u8> image;
+
+    std::vector<u8> Serialize() const;
+    bool Deserialize(std::span<const u8> bytes, std::string& error);
+};
+
+// Packs a directory of class and resource files into an uncompressed jar.
+std::vector<u8> JarOfDirectory(const std::string& dir);
+// Writes a copy of the running executable with payload as an added .rift section.
+bool WriteExecutable(const std::string& path, std::span<const u8> payload, std::string& error);
+// The .rift section of the running executable, or empty.
+std::span<const u8> EmbeddedPayload();
+// Runs the bundled program with the command line's arguments.
+int RunBundle(std::span<const u8> payload, int argc, char** argv);
+
+} // namespace Rift::Driver

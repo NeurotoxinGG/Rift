@@ -5,6 +5,7 @@
 #include "Rift/Cli/Diagnostics.h"
 #include "Rift/Cli/Progress.h"
 #include "Rift/ClassFile/ClassPath.h"
+#include "Rift/Driver/Bundle.h"
 #include "Rift/Driver/ClassPathOptions.h"
 #include "Rift/Runtime/Image.h"
 #include "Rift/Runtime/Interpreter.h"
@@ -14,6 +15,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
+#include <iterator>
 #include <cstdio>
 #include <format>
 #include <fstream>
@@ -81,11 +84,36 @@ int Build(const Args& args) {
         task->Finish(std::format("{} compiled, {} left to the interpreter", image.methods.size(), failed));
         progress.Stop();
         std::vector<u8> bytes = image.Serialize();
-        std::ofstream out(output, std::ios::binary);
-        out.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
-        if (!out) {
-            Diagnostics::Get().Error("cannot write " + output);
-            return 1;
+        if (output.ends_with(".exe")) {
+            Bundle b;
+            b.mainClass = mainName;
+            b.defines.assign(args.List("define").begin(), args.List("define").end());
+            b.arguments.assign(args.Rest().begin(), args.Rest().end());
+            for (const std::string& e : entries) {
+                std::error_code ec;
+                std::vector<u8> data;
+                if (std::filesystem::is_directory(e, ec)) {
+                    data = JarOfDirectory(e);
+                } else {
+                    std::ifstream in(e, std::ios::binary);
+                    data.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+                }
+                b.jars.push_back({std::filesystem::path(e).filename().string(), std::move(data)});
+            }
+            b.image = std::move(bytes);
+            bytes = b.Serialize();
+            std::string why;
+            if (!WriteExecutable(output, bytes, why)) {
+                Diagnostics::Get().Error(why);
+                return 1;
+            }
+        } else {
+            std::ofstream out(output, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+            if (!out) {
+                Diagnostics::Get().Error("cannot write " + output);
+                return 1;
+            }
         }
         double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         std::printf("%s: %zu methods, %zu KiB in %.1f s\n", output.c_str(), image.methods.size(), bytes.size() / 1024,
