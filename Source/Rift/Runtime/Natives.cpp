@@ -17,6 +17,7 @@ Natives::Natives(Vm& vm) : m_vm(vm) {
     RegisterZipNatives(*this);
     RegisterInvokeNatives(*this);
     RegisterNioFsNatives(*this);
+    RegisterManagementNatives(*this);
 }
 
 Natives::~Natives() = default;

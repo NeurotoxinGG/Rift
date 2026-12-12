@@ -66,7 +66,7 @@ u64 DefineClass0(VmThread& t, const u64* a) {
 u64 GetSystemPackageNames(VmThread& t, const u64*) { return Ret(StringArray(t, {})); }
 
 bool IsJdkLibrary(std::string_view n) {
-    static const char* libs[] = {"java", "net", "nio", "zip", "jimage", "prefs", "verify", "management", "extnet",
+    static const char* libs[] = {"java", "net", "nio", "zip", "jimage", "prefs", "verify", "management", "management_ext", "extnet",
                                  "sunmscapi", "j2pkcs11", "jsound", "awt", "fontmanager", "lcms", "mlib_image",
                                  "javajpeg", "splashscreen", "jaas", "sspi_bridge", "attach", "rmi", "instrument"};
     for (const char* l : libs)

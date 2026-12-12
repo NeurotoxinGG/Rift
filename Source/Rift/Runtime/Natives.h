@@ -78,6 +78,7 @@ void RegisterReflectNatives(Natives& n);
 void RegisterZipNatives(Natives& n);
 void RegisterInvokeNatives(Natives& n);
 void RegisterNioFsNatives(Natives& n);
+void RegisterManagementNatives(Natives& n);
 
 // Helpers for native implementations.
 inline Object* ArgRef(const u64* args, u32 i) { return reinterpret_cast<Object*>(args[i]); }

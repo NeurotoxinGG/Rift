@@ -410,6 +410,40 @@ u64 GetCallerClass(VmThread& t, const u64*) {
     return 0;
 }
 
+u64 GetClassContext(VmThread& t, const u64*) {
+    Vm& vm = V(t);
+    std::vector<RClass*> classes;
+    for (Frame* f = t.top; f; f = f->parent) {
+        JMethod* m = f->code->method;
+        std::string_view owner = vm.Sym().Str(m->owner->name);
+        if (owner.starts_with("jdk/internal/reflect/") ||
+            (owner == "java/lang/reflect/Method" && vm.Sym().Str(m->name) == "invoke"))
+            continue;
+        classes.push_back(vm.Class(m->owner));
+    }
+    RootScope roots(t);
+    auto* a = static_cast<Array*>(roots(vm.NewArray(t, vm.ArrayClass(vm.wk.klass), i32(classes.size()))));
+    for (usize i = 0; a && i < classes.size(); ++i)
+        a->Elements<Object*>()[i] = vm.Mirror(t, classes[i]);
+    return Ret(a);
+}
+
+// StackWalker.getCallerClass: the caller of the method that called getCallerClass.
+u64 WalkerCallerClass(VmThread& t, const u64*) {
+    Vm& vm = V(t);
+    int depth = 0;
+    for (Frame* f = t.top; f; f = f->parent) {
+        JMethod* m = f->code->method;
+        std::string_view owner = vm.Sym().Str(m->owner->name);
+        if (owner.starts_with("jdk/internal/reflect/") ||
+            (owner == "java/lang/reflect/Method" && vm.Sym().Str(m->name) == "invoke"))
+            continue;
+        if (depth++ == 1)
+            return Ret(vm.Mirror(t, vm.Class(m->owner)));
+    }
+    return Throw(t, "java/lang/IllegalCallerException", "no caller frame");
+}
+
 u64 GetClassAccessFlags(VmThread& t, const u64* a) {
     RClass* c = V(t).FromMirror(ArgRef(a, 0));
     return RetInt(c ? c->jc->access : 0);
@@ -606,6 +640,8 @@ void RegisterLangNatives(Natives& n) {
     n.Register("sun/nio/ch/IOUtil", "initIDs", "()V", Noop);
     n.Register("sun/nio/ch/IOUtil", "fdVal", "(Ljava/io/FileDescriptor;)I", FdVal);
     n.Register("java/io/FileCleanable", "cleanupClose0", "(IJ)V", CleanupClose0);
+    n.Register("java/lang/SecurityManager", "getClassContext", "()[Ljava/lang/Class;", GetClassContext);
+    n.Register("java/lang/StackWalker", "getCallerClass", "()Ljava/lang/Class;", WalkerCallerClass);
     n.Register("jdk/internal/reflect/Reflection", "getCallerClass", "()Ljava/lang/Class;", GetCallerClass);
     n.Register("jdk/internal/reflect/Reflection", "getClassAccessFlags", "(Ljava/lang/Class;)I", GetClassAccessFlags);
     n.Register("jdk/internal/reflect/Reflection", "areNestMates", "(Ljava/lang/Class;Ljava/lang/Class;)Z", AreNestMates);
