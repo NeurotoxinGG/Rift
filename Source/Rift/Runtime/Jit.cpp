@@ -5,6 +5,7 @@
 #include "Rift/Opt/Inline.h"
 #include "Rift/Opt/Pipeline.h"
 #include "Rift/Opt/IfConvert.h"
+#include "Rift/Opt/DivConst.h"
 #include "Rift/Opt/Intrinsics.h"
 #include "Rift/Opt/Licm.h"
 #include "Rift/Opt/LoopUnroll.h"
@@ -1639,6 +1640,8 @@ JitEntry Jit::Compile(VmThread& t, JMethod* m) {
     if (m_options.unroll && Opt::UnrollLoops(*g).loops)
         Opt::Optimize(*g, st);
     if (Opt::Reassociate(*g).trees)
+        Opt::Optimize(*g, st);
+    if (Opt::ReduceConstantDivision(*g))
         Opt::Optimize(*g, st);
     if (Opt::MemoryStats ms = Opt::OptimizeMemory(*g); ms.boundsChecksRemoved || ms.loadsForwarded)
         Opt::Optimize(*g, st);
