@@ -7,6 +7,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <bcrypt.h>
 
 namespace Rift::Runtime {
 
@@ -31,6 +32,12 @@ u64 Processors(VmThread&, const u64*) { return RetInt(i32(std::max(1u, std::thre
 u64 VmArguments(VmThread& t, const u64*) { return Ret(StringArray(t, {})); }
 u64 OneThread(VmThread&, const u64*) { return RetInt(1); }
 
+u64 GenerateSeed(VmThread&, const u64* a) {
+    auto* bytes = static_cast<Array*>(ArgRef(a, 0));
+    return BCRYPT_SUCCESS(BCryptGenRandom(nullptr, bytes->Elements<u8>(), ULONG(bytes->length),
+                                          BCRYPT_USE_SYSTEM_PREFERRED_RNG));
+}
+
 } // namespace
 
 void RegisterManagementNatives(Natives& n) {
@@ -51,6 +58,7 @@ void RegisterManagementNatives(Natives& n) {
     n.Register(M, "getStartupTime", "", StartupTime);
     n.Register(M, "getUptime0", "", Uptime);
     n.Register(M, "getAvailableProcessors", "", Processors);
+    n.Register("sun/security/provider/NativeSeedGenerator", "nativeGenerateSeed", "([B)Z", GenerateSeed);
 }
 
 } // namespace Rift::Runtime

@@ -41,6 +41,9 @@ NativeFn Natives::Find(JMethod* m) {
     if (it == m_registry.end())
         it = m_registry.find(key);
     NativeFn fn = it == m_registry.end() ? nullptr : it->second;
+    // initIDs natives only cache JNI field and method ids, which Rift never needs.
+    if (!fn && (m->access & AccNative) && sym.Str(m->name) == "initIDs" && sym.Str(m->desc) == "()V")
+        fn = [](VmThread&, const u64*) -> u64 { return 0; };
     m_byMethod[m->id] = fn;
     return fn;
 }

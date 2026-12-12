@@ -2,6 +2,7 @@
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <iphlpapi.h>
 
 namespace Rift::Runtime {
 
@@ -128,6 +129,163 @@ u64 HostByAddr(VmThread& t, const u64* a) {
 
 u64 NotReachable(VmThread&, const u64*) { return 0; }
 
+// java.net.NetworkInterface over GetAdaptersAddresses; interfaces are named "if<index>".
+
+struct AdapterList {
+    std::vector<u8> buffer;
+    AdapterList() {
+        ULONG size = 16 << 10;
+        for (int tries = 0; tries < 4; ++tries) {
+            buffer.resize(size);
+            ULONG r = GetAdaptersAddresses(AF_UNSPEC,
+                                           GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_ANYCAST,
+                                           nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()), &size);
+            if (r == ERROR_BUFFER_OVERFLOW)
+                continue;
+            if (r != NO_ERROR)
+                buffer.clear();
+            return;
+        }
+        buffer.clear();
+    }
+    IP_ADAPTER_ADDRESSES* First() {
+        return buffer.empty() ? nullptr : reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
+    }
+};
+
+i32 IndexOf(const IP_ADAPTER_ADDRESSES* a) { return i32(a->IfIndex ? a->IfIndex : a->Ipv6IfIndex); }
+
+template <typename F> IP_ADAPTER_ADDRESSES* FindAdapter(AdapterList& list, F&& match) {
+    for (IP_ADAPTER_ADDRESSES* a = list.First(); a; a = a->Next)
+        if (match(a))
+            return a;
+    return nullptr;
+}
+
+Object* MakeInterface(VmThread& t, IP_ADAPTER_ADDRESSES* ad) {
+    Vm& vm = V(t);
+    RootScope roots(t);
+    RClass* c = vm.Class("java/net/NetworkInterface");
+    if (!vm.Initialize(t, c))
+        return nullptr;
+    i32 count = 0;
+    for (auto* u = ad->FirstUnicastAddress; u; u = u->Next)
+        ++count;
+    auto* addrs = static_cast<Array*>(roots(vm.NewArray(t, vm.ArrayClass(vm.Class("java/net/InetAddress")), count)));
+    i32 i = 0;
+    for (auto* u = ad->FirstUnicastAddress; addrs && u; u = u->Next) {
+        Object* a = NewAddress(t, nullptr, u->Address.lpSockaddr);
+        if (!a)
+            return nullptr;
+        addrs->Elements<Object*>()[i++] = a;
+    }
+    Object* name = roots(Str(t, std::format("if{}", IndexOf(ad))));
+    Object* display = roots(vm.NewString(
+        t, std::u16string_view(reinterpret_cast<const char16_t*>(ad->Description), wcslen(ad->Description))));
+    auto* bindings = roots(vm.NewArray(t, vm.ArrayClass(vm.Class("java/net/InterfaceAddress")), 0));
+    auto* childs = roots(vm.NewArray(t, vm.ArrayClass(c), 0));
+    Object* o = roots(vm.New(t, c));
+    if (!o || !bindings || !childs)
+        return nullptr;
+    vm.Call(t, vm.Method("java/net/NetworkInterface", "<init>", "(Ljava/lang/String;I[Ljava/net/InetAddress;)V"),
+            {Ret(o), Ret(name), u64(i64(IndexOf(ad))), Ret(addrs)});
+    if (t.exception)
+        return nullptr;
+    constexpr std::string_view N = "java/net/NetworkInterface";
+    o->At<Object*>(Off(t, N, "displayName")) = display;
+    o->At<Object*>(Off(t, N, "bindings")) = bindings;
+    o->At<Object*>(Off(t, N, "childs")) = childs;
+    return o;
+}
+
+u64 IfGetAll(VmThread& t, const u64*) {
+    Vm& vm = V(t);
+    AdapterList list;
+    std::vector<IP_ADAPTER_ADDRESSES*> adapters;
+    for (IP_ADAPTER_ADDRESSES* a = list.First(); a; a = a->Next)
+        adapters.push_back(a);
+    RootScope roots(t);
+    auto* arr = static_cast<Array*>(
+        roots(vm.NewArray(t, vm.ArrayClass(vm.Class("java/net/NetworkInterface")), i32(adapters.size()))));
+    for (usize i = 0; arr && i < adapters.size(); ++i) {
+        Object* o = MakeInterface(t, adapters[i]);
+        if (!o)
+            return 0;
+        arr->Elements<Object*>()[i] = o;
+    }
+    return Ret(arr);
+}
+
+u64 IfByName(VmThread& t, const u64* a) {
+    std::string name = Utf8(t, ArgRef(a, 0));
+    AdapterList list;
+    auto* ad = FindAdapter(list, [&](auto* x) { return std::format("if{}", IndexOf(x)) == name; });
+    return ad ? Ret(MakeInterface(t, ad)) : 0;
+}
+
+u64 IfByIndex(VmThread& t, const u64* a) {
+    AdapterList list;
+    auto* ad = FindAdapter(list, [&](auto* x) { return IndexOf(x) == i32(a[0]); });
+    return ad ? Ret(MakeInterface(t, ad)) : 0;
+}
+
+bool HasAddress(VmThread& t, IP_ADAPTER_ADDRESSES* ad, Object* inet) {
+    Vm& vm = V(t);
+    u64 bytes = vm.Call(t, vm.Method("java/net/InetAddress", "getAddress", "()[B"), {Ret(inet)});
+    auto* arr = reinterpret_cast<Array*>(bytes);
+    if (t.exception || !arr)
+        return false;
+    for (auto* u = ad->FirstUnicastAddress; u; u = u->Next) {
+        const sockaddr* sa = u->Address.lpSockaddr;
+        if (sa->sa_family == AF_INET && arr->length == 4 &&
+            std::memcmp(&reinterpret_cast<const sockaddr_in*>(sa)->sin_addr, arr->Elements<u8>(), 4) == 0)
+            return true;
+        if (sa->sa_family == AF_INET6 && arr->length == 16 &&
+            std::memcmp(&reinterpret_cast<const sockaddr_in6*>(sa)->sin6_addr, arr->Elements<u8>(), 16) == 0)
+            return true;
+    }
+    return false;
+}
+
+u64 IfByInetAddress(VmThread& t, const u64* a) {
+    AdapterList list;
+    auto* ad = FindAdapter(list, [&](auto* x) { return HasAddress(t, x, ArgRef(a, 0)); });
+    return ad ? Ret(MakeInterface(t, ad)) : 0;
+}
+
+u64 IfBound(VmThread& t, const u64* a) {
+    AdapterList list;
+    return FindAdapter(list, [&](auto* x) { return HasAddress(t, x, ArgRef(a, 0)); }) != nullptr;
+}
+
+template <typename F> u64 IfQuery(const u64* a, F&& f) {
+    AdapterList list;
+    auto* ad = FindAdapter(list, [&](auto* x) { return IndexOf(x) == i32(a[1]); });
+    return ad ? f(ad) : 0;
+}
+
+u64 IfIsUp(VmThread&, const u64* a) { return IfQuery(a, [](auto* x) { return u64(x->OperStatus == IfOperStatusUp); }); }
+u64 IfIsLoopback(VmThread&, const u64* a) {
+    return IfQuery(a, [](auto* x) { return u64(x->IfType == IF_TYPE_SOFTWARE_LOOPBACK); });
+}
+u64 IfMulticast(VmThread&, const u64* a) {
+    return IfQuery(a, [](auto* x) { return u64(!(x->Flags & IP_ADAPTER_NO_MULTICAST)); });
+}
+u64 IfIsP2P(VmThread&, const u64* a) { return IfQuery(a, [](auto* x) { return u64(x->IfType == IF_TYPE_PPP); }); }
+u64 IfMtu(VmThread&, const u64* a) { return IfQuery(a, [](auto* x) { return RetInt(i32(x->Mtu)); }); }
+
+u64 IfMac(VmThread& t, const u64* a) {
+    AdapterList list;
+    auto* ad = FindAdapter(list, [&](auto* x) { return IndexOf(x) == i32(a[2]); });
+    if (!ad || ad->PhysicalAddressLength == 0)
+        return 0;
+    Vm& vm = V(t);
+    auto* arr = vm.NewArray(t, vm.ArrayClass(vm.PrimitiveClass(BasicType::Byte)), i32(ad->PhysicalAddressLength));
+    if (arr)
+        std::memcpy(arr->Elements<u8>(), ad->PhysicalAddress, ad->PhysicalAddressLength);
+    return Ret(arr);
+}
+
 } // namespace
 
 void RegisterNetNatives(Natives& n) {
@@ -142,6 +300,19 @@ void RegisterNetNatives(Natives& n) {
         n.Register(impl, "isReachable0", "", NotReachable);
     }
     n.Register("java/net/Inet4AddressImpl", "lookupAllHostAddr", "", Lookup4);
+    constexpr std::string_view I = "java/net/NetworkInterface";
+    n.Register(I, "init", "()V", Nop);
+    n.Register(I, "getAll", "", IfGetAll);
+    n.Register(I, "getByName0", "", IfByName);
+    n.Register(I, "getByIndex0", "", IfByIndex);
+    n.Register(I, "getByInetAddress0", "", IfByInetAddress);
+    n.Register(I, "boundInetAddress0", "", IfBound);
+    n.Register(I, "isUp0", "", IfIsUp);
+    n.Register(I, "isLoopback0", "", IfIsLoopback);
+    n.Register(I, "supportsMulticast0", "", IfMulticast);
+    n.Register(I, "isP2P0", "", IfIsP2P);
+    n.Register(I, "getMacAddr0", "", IfMac);
+    n.Register(I, "getMTU0", "", IfMtu);
     n.Register("java/net/Inet6AddressImpl", "lookupAllHostAddr", "", Lookup6);
 }
 
