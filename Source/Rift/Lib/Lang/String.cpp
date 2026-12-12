@@ -307,8 +307,8 @@ std::span<const LibIntrinsic> StringIntrinsics() {
     constexpr u32 Reads = Leaf | ReadsHeap;
     constexpr u32 ReadsNpe = NoAlloc | ReadsHeap | MayThrowNpe;
     static const LibIntrinsic table[] = {
-        Entry<RiftStringHashCode>(S, "hashCode", "()I", Leaf | ReadsHeap | WritesHeap),
-        Entry<RiftStringEquals>(S, "equals", "(Ljava/lang/Object;)Z", Reads),
+        Entry<RiftStringHashCode>(S, "hashCode", "()I", Leaf | ReadsHeap | WritesHeap | TableOnly),
+        Entry<RiftStringEquals>(S, "equals", "(Ljava/lang/Object;)Z", Reads | TableOnly),
         Entry<RiftStringIndexOfChar>(S, "indexOf", "(I)I", Reads),
         Entry<RiftStringIndexOfCharFrom>(S, "indexOf", "(II)I", Reads),
         Entry<RiftStringLastIndexOfChar>(S, "lastIndexOf", "(I)I", Reads),

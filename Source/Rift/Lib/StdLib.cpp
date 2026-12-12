@@ -12,7 +12,8 @@ void RegisterStdLib(Runtime::Natives& n) {
     if (const char* e = std::getenv("RIFT_STDLIB"); e && std::string_view(e) == "0")
         return;
     for (const LibIntrinsic& e : LibIntrinsics())
-        n.Register(e.owner, e.name, e.desc, e.native);
+        if (!(e.flags & TableOnly))
+            n.Register(e.owner, e.name, e.desc, e.native);
 }
 
 } // namespace Rift::Lib

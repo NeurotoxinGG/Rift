@@ -16,7 +16,7 @@ namespace Rift::Lib {
 enum LibFlag : u32 {
     Pure = 1 << 0,           // result depends only on scalar arguments
     NoThrow = 1 << 1,        // never raises; arguments were validated by the Java caller
-    NoAlloc = 1 << 2,        // never allocates
+    NoAlloc = 1 << 2,        // never allocates, except to raise one of its declared exceptions
     NoSafepoint = 1 << 3,    // never collects, blocks or calls back into the VM
     ReadsArrayOnly = 1 << 4, // reads only the contents of its array arguments
     WritesArgs = 1 << 5,     // writes only into memory of its reference arguments
@@ -27,6 +27,9 @@ enum LibFlag : u32 {
     NeedsThread = 1 << 10,   // first parameter is the VmThread*; raises by setting its pending exception
     ReadsHeap = 1 << 11,     // reads fields of its reference arguments
     WritesHeap = 1 << 12,    // writes fields of its reference arguments (e.g. cached hashes)
+    // Exported to the compiler only: behind today's native-call transition the Java code is faster, so the
+    // interpreter and JIT keep running it until compiled code calls the leaf directly.
+    TableOnly = 1 << 13,
 };
 
 inline constexpr u32 Leaf = NoThrow | NoAlloc | NoSafepoint;

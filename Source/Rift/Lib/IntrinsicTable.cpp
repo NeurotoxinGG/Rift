@@ -10,7 +10,8 @@ std::span<const LibIntrinsic> LibIntrinsics() {
     static const std::vector<LibIntrinsic> all = [] {
         std::vector<LibIntrinsic> v;
         for (auto area : {StringIntrinsics, StringLatin1Intrinsics, StringUtf16Intrinsics, SystemIntrinsics,
-                          ArraysIntrinsics, ArraysSupportIntrinsics}) {
+                          ArraysIntrinsics, ArraysSupportIntrinsics, NumberIntrinsics, CharacterIntrinsics,
+                          StringBuilderIntrinsics}) {
             std::span<const LibIntrinsic> s = area();
             v.insert(v.end(), s.begin(), s.end());
         }
