@@ -2109,7 +2109,9 @@ bool Jit::CompileForImage(VmThread& t, JMethod* m, ImageMethod& out, std::string
         err = "generated class";
         return false;
     }
+    m_vm.compilingImage = true;
     auto g = Optimized(m, err, true);
+    m_vm.compilingImage = false;
     if (!g)
         return false;
     std::deque<InlineCache> caches;

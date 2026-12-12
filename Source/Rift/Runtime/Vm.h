@@ -246,6 +246,9 @@ public:
     }
     u32 FieldOffset(JField* f);
     u8* StaticAddress(JField* f);
+    // Set while code for an image is compiled: classes initialize again when the image runs, so no static value
+    // seen now may be built into it.
+    bool compilingImage = false;
     JField* FindField(JClass* c, std::string_view name, std::string_view desc = {});
     JMethod* FindMethod(JClass* c, std::string_view name, std::string_view desc);
     JMethod* Dispatch(RClass* receiver, JMethod* resolved);

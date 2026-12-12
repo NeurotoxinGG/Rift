@@ -4,6 +4,8 @@
 #include "Rift/ClassFile/Descriptor.h"
 #include "Rift/Support/Arena.h"
 
+#include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -90,6 +92,12 @@ struct WellKnown {
 class Universe {
 public:
     Universe(ClassPath& classPath, SymbolTable& symbols);
+
+    // The value of a primitive static final field that can no longer change (its class is initialized), as a
+    // canonical HIR constant; set by a running VM for the code it compiles.
+    std::function<std::optional<u64>(const JField*)> constantStatic;
+    // Whether a static final field holds the same reference from now on; set by a running VM.
+    std::function<bool(const JField*)> stableStatic;
 
     JClass* Lookup(Symbol name);
     usize ArenaBytes() const { return m_arena.BytesAllocated(); }

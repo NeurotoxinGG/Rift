@@ -682,6 +682,27 @@ ValueId Canonicalizer::Simplify(ValueId v) {
             return ++m_stats.folded, MakeBool(v, false);
         return NoIndex;
     }
+    case Op::GetStatic: {
+        const JField* f = x.Ptr<JField>();
+        if (!f->IsFinal() || f->IsVolatile() || x.type == Type::Ref)
+            return NoIndex;
+        Universe& u = m_g.GetUniverse();
+        // Rift never enables assertions, so every class reads its own flag as true.
+        if (x.type == Type::Bool && (f->access & AccSynthetic) && u.Symbols().Str(f->name) == "$assertionsDisabled")
+            return ++m_stats.folded, MakeBool(v, true);
+        if (!u.constantStatic)
+            return NoIndex;
+        auto bits = u.constantStatic(f);
+        if (!bits)
+            return NoIndex;
+        ++m_stats.folded;
+        if (IsFloat(x.type)) {
+            ValueId c = m_g.InsertBefore(v, Op::Const, x.type, {}, *bits);
+            Track(c, 1);
+            return c;
+        }
+        return MakeInt(v, x.type, i64(*bits));
+    }
     case Op::ArrayLength: {
         ValueId arr = m_g.Operand(v, 0);
         while (m_g.V(arr).op == Op::NullCheck)

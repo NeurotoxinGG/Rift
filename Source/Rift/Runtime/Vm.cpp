@@ -106,6 +106,43 @@ Vm::Vm(Universe& u, ClassPath& cp, std::vector<std::string> classPath)
     AddMemorySource("interpreter code", [this] { return m_interp ? m_interp->CodeBytes() : 0; });
     StartMemoryReport();
     m_trace = std::getenv("RIFT_TRACE") != nullptr;
+    // A static final of an initialized class never changes again, except System.in, out and err, which their
+    // setters rewrite natively.
+    auto settled = [this](const JField* f) -> RClass* {
+        if (compilingImage || !f->IsStatic() || !f->IsFinal() || f->IsVolatile())
+            return nullptr;
+        if (f->owner->id >= m_classes.size())
+            return nullptr;
+        RClass* c = m_classes[f->owner->id];
+        if (!c || c->init != InitState::Initialized || Sym().Str(f->owner->name) == "java/lang/System")
+            return nullptr;
+        return c;
+    };
+    m_u.constantStatic = [this, settled](const JField* f) -> std::optional<u64> {
+        if (!settled(f))
+            return std::nullopt;
+        const u8* p = StaticAddress(const_cast<JField*>(f));
+        switch (f->type) {
+        case BasicType::Boolean:
+            return u64(*p & 1);
+        case BasicType::Byte:
+            return u64(i64(*reinterpret_cast<const i8*>(p)));
+        case BasicType::Char:
+            return u64(*reinterpret_cast<const u16*>(p));
+        case BasicType::Short:
+            return u64(i64(*reinterpret_cast<const i16*>(p)));
+        case BasicType::Int:
+            return u64(i64(*reinterpret_cast<const i32*>(p)));
+        case BasicType::Float:
+            return u64(*reinterpret_cast<const u32*>(p));
+        case BasicType::Long:
+        case BasicType::Double:
+            return *reinterpret_cast<const u64*>(p);
+        default:
+            return std::nullopt;
+        }
+    };
+    m_u.stableStatic = [settled](const JField* f) { return settled(f) != nullptr; };
 }
 
 Vm::~Vm() = default;
