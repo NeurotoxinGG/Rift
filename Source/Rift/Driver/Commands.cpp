@@ -13,6 +13,7 @@
 #include "Rift/HIR/Printer.h"
 #include "Rift/HIR/Verifier.h"
 #include "Rift/Opt/Pipeline.h"
+#include "Rift/R6/SelfTest.h"
 #include "Rift/Universe/Universe.h"
 
 #include <algorithm>
@@ -409,6 +410,11 @@ void RegisterCommands(App& app) {
              .positionals = {{.name = "main", .help = "Main class, e.g. net.minecraft.client.main.Main"}},
              .examples = {"rift analyze -cp Out/Smoke Hello", "rift analyze @Out/mc.args net.minecraft.client.main.Main"},
              .run = Analyze});
+    app.Add({.name = "r6-test",
+             .summary = "Compile and run the R6 code generator self test",
+             .options = {{.name = "verbose", .shortName = 'v', .help = "Print each function and its code size"}},
+             .examples = {"rift r6-test"},
+             .run = [](const Args& args) { return R6::RunSelfTest(args.Has("verbose")); }});
     app.Add({.name = "run",
              .summary = "Run a program on the Rift runtime",
              .options = WithClassPath({{.name = "define", .shortName = 'D', .kind = Cli::OptionKind::List,

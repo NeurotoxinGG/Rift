@@ -1,0 +1,1130 @@
+#include "Rift/R6/CodeGen.h"
+
+#include "Rift/R6/X64.h"
+
+#include <algorithm>
+#include <bit>
+#include <format>
+
+namespace Rift::R6 {
+
+using namespace MIR;
+
+namespace {
+
+struct Loc {
+    enum Kind : u8 { None, Gp, Fp, Stack, Imm, Area };
+    Kind kind = None;
+    u8 reg = 0;
+    i32 off = 0;
+    i64 imm = 0;
+
+    bool operator==(const Loc& o) const {
+        if (kind != o.kind)
+            return false;
+        switch (kind) {
+        case Gp:
+        case Fp:
+            return reg == o.reg;
+        case Stack:
+        case Area:
+            return off == o.off;
+        case Imm:
+            return imm == o.imm;
+        default:
+            return true;
+        }
+    }
+};
+
+constexpr Gpr Scratch0 = Gpr::R10, Scratch1 = Gpr::R11;
+constexpr Xmm FScratch0 = Xmm::X15, FScratch1 = Xmm::X14;
+
+// Allocation order: caller-saved first (free to use), then callee-saved (one push each).
+constexpr Gpr GprOrder[] = {Gpr::Rax, Gpr::Rcx, Gpr::Rdx, Gpr::R8,  Gpr::R9,  Gpr::Rbx, Gpr::Rsi,
+                            Gpr::Rdi, Gpr::R12, Gpr::R13, Gpr::R14, Gpr::R15, Gpr::Rbp};
+constexpr u32 GprCalleeSaved = 1u << u32(Gpr::Rbx) | 1u << u32(Gpr::Rbp) | 1u << u32(Gpr::Rsi) | 1u << u32(Gpr::Rdi) |
+                               1u << u32(Gpr::R12) | 1u << u32(Gpr::R13) | 1u << u32(Gpr::R14) | 1u << u32(Gpr::R15);
+constexpr u32 GprCallClobber = 1u << u32(Gpr::Rax) | 1u << u32(Gpr::Rcx) | 1u << u32(Gpr::Rdx) | 1u << u32(Gpr::R8) |
+                               1u << u32(Gpr::R9);
+constexpr u32 XmmAllocatable = 0x3fff; // xmm0-13
+constexpr u32 XmmCalleeSaved = 0x3fc0; // xmm6-13 of those
+constexpr u32 XmmCallClobber = 0x003f;
+
+Cc IntCc(Cond c) {
+    switch (c) {
+    case Cond::Eq:
+        return Cc::E;
+    case Cond::Ne:
+        return Cc::NE;
+    case Cond::Lt:
+        return Cc::L;
+    case Cond::Ge:
+        return Cc::GE;
+    case Cond::Gt:
+        return Cc::G;
+    case Cond::Le:
+        return Cc::LE;
+    case Cond::Below:
+        return Cc::B;
+    case Cond::AboveEq:
+        return Cc::AE;
+    case Cond::Above:
+        return Cc::A;
+    default:
+        return Cc::BE;
+    }
+}
+
+bool FitsI32(i64 v) { return v >= INT32_MIN && v <= INT32_MAX; }
+
+class Gen {
+public:
+    Gen(const Function& f, std::string& error) : F(f), m_error(error) {}
+
+    bool Run(std::vector<u8>& out, CodeStats* stats);
+
+private:
+    void Order();
+    void Number();
+    void Liveness();
+    void Allocate();
+    void Layout();
+    void Emit();
+    void EmitBlock(BlockId b, BlockId next);
+    void EmitInst(ValueId v);
+    void EmitTerminator(BlockId b, ValueId v, BlockId next);
+    void EmitEdge(BlockId from, u32 succ);
+    void EmitReturn();
+
+    bool Remat(ValueId v) const { return F.I(v).op == Op::Const || F.I(v).op == Op::StackAddr; }
+    bool Needed(ValueId v) const { return F.I(v).ty != Ty::Void && !Remat(v); }
+    Loc L(ValueId v) const { return m_loc[v]; }
+    Mem StackMem(i32 off) const { return At(Gpr::Rsp, off); }
+
+    void ToGpr(Gpr dst, const Loc& src);
+    void FromGpr(const Loc& dst, Gpr src);
+    void ToXmm(Xmm dst, const Loc& src, bool dbl);
+    void FromXmm(const Loc& dst, Xmm src, bool dbl);
+    Gpr GprOf(ValueId v, Gpr scratch);
+    Xmm XmmOf(ValueId v, Xmm scratch);
+    Gpr DestGpr(ValueId v) { return L(v).kind == Loc::Gp ? Gpr(L(v).reg) : Scratch0; }
+    Xmm DestXmm(ValueId v) { return L(v).kind == Loc::Fp ? Xmm(L(v).reg) : FScratch0; }
+    void FinishGpr(ValueId v, Gpr r) {
+        if (L(v).kind != Loc::Gp || Gpr(L(v).reg) != r)
+            FromGpr(L(v), r);
+    }
+    void FinishXmm(ValueId v, Xmm r) {
+        if (L(v).kind != Loc::Fp || Xmm(L(v).reg) != r)
+            FromXmm(L(v), r, F.I(v).ty == Ty::F64);
+    }
+    Mem Address(ValueId v);
+    Cc Compare(ValueId c, bool& floatEq, bool& floatNe);
+    void ParallelMove(std::vector<std::pair<Loc, Loc>> moves);
+    void MoveOne(const Loc& dst, const Loc& src);
+
+    const Function& F;
+    std::string& m_error;
+    Assembler A;
+    std::vector<BlockId> m_order;
+    std::vector<u32> m_pos;
+    std::vector<u32> m_blockStart, m_blockEnd;
+    std::vector<u32> m_uses;
+    std::vector<u32> m_start, m_end;
+    std::vector<Loc> m_loc;
+    std::vector<std::pair<u32, u64>> m_clobbers; // position -> gpr mask | xmm mask << 32
+    std::vector<Label> m_labels;
+    std::vector<i32> m_areaOffset;
+    u32 m_spillSlots = 0;
+    u32 m_usedGpr = 0, m_usedXmm = 0;
+    u32 m_maxStackArgs = 0;
+    u32 m_areaBytes = 0;
+    u32 m_frame = 0;   // bytes subtracted from rsp after the pushes
+    u32 m_spillBase = 0;
+    u32 m_xmmSave = 0;
+    std::vector<Gpr> m_pushed;
+    ValueId m_skip = None; // a compare fused into the following branch
+};
+
+void Gen::Order() {
+    std::vector<u8> seen(F.BlockCount(), 0);
+    std::vector<BlockId> post;
+    std::vector<std::pair<BlockId, u32>> stack{{0, 0}};
+    seen[0] = 1;
+    while (!stack.empty()) {
+        auto& [b, i] = stack.back();
+        const auto& succs = F.B(b).succs;
+        if (i < succs.size()) {
+            BlockId s = succs[i++].target;
+            if (!seen[s]) {
+                seen[s] = 1;
+                stack.push_back({s, 0});
+            }
+        } else {
+            post.push_back(b);
+            stack.pop_back();
+        }
+    }
+    std::reverse(post.begin(), post.end());
+    for (BlockId b : post)
+        if (!F.B(b).cold)
+            m_order.push_back(b);
+    for (BlockId b : post)
+        if (F.B(b).cold)
+            m_order.push_back(b);
+}
+
+void Gen::Number() {
+    m_pos.assign(F.InstCount(), 0);
+    m_blockStart.assign(F.BlockCount(), 0);
+    m_blockEnd.assign(F.BlockCount(), 0);
+    m_uses.assign(F.InstCount(), 0);
+    u32 p = 2;
+    for (BlockId b : m_order) {
+        const Block& blk = F.B(b);
+        m_blockStart[b] = p;
+        for (ValueId v : blk.params)
+            m_pos[v] = p;
+        p += 2;
+        for (ValueId v : blk.insts) {
+            m_pos[v] = p;
+            p += 2;
+            for (u32 i = 0; i < F.OperandCount(v); ++i)
+                ++m_uses[F.Operand(v, i)];
+        }
+        m_blockEnd[b] = p - 2;
+        for (const Succ& s : blk.succs)
+            for (u32 i = 0; i < s.argCount; ++i)
+                ++m_uses[F.EdgeArg(s, i)];
+    }
+}
+
+void Gen::Liveness() {
+    u32 n = F.InstCount();
+    u32 words = (n + 63) / 64;
+    u32 nb = F.BlockCount();
+    std::vector<u64> liveIn(usize(nb) * words, 0), liveOut(usize(nb) * words, 0), gen(usize(nb) * words, 0),
+        kill(usize(nb) * words, 0);
+    auto set = [&](std::vector<u64>& s, BlockId b, ValueId v) { s[usize(b) * words + v / 64] |= 1ull << (v % 64); };
+    auto has = [&](const std::vector<u64>& s, BlockId b, ValueId v) {
+        return (s[usize(b) * words + v / 64] >> (v % 64)) & 1;
+    };
+    for (BlockId b : m_order) {
+        const Block& blk = F.B(b);
+        for (ValueId v : blk.params)
+            set(kill, b, v);
+        for (ValueId v : blk.insts) {
+            for (u32 i = 0; i < F.OperandCount(v); ++i) {
+                ValueId o = F.Operand(v, i);
+                if (Needed(o) && !has(kill, b, o))
+                    set(gen, b, o);
+            }
+            set(kill, b, v);
+        }
+        for (const Succ& s : blk.succs)
+            for (u32 i = 0; i < s.argCount; ++i) {
+                ValueId o = F.EdgeArg(s, i);
+                if (Needed(o) && !has(kill, b, o))
+                    set(gen, b, o);
+            }
+    }
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (usize k = m_order.size(); k-- > 0;) {
+            BlockId b = m_order[k];
+            const Block& blk = F.B(b);
+            for (u32 w = 0; w < words; ++w) {
+                u64 out = 0;
+                for (const Succ& s : blk.succs)
+                    out |= liveIn[usize(s.target) * words + w];
+                liveOut[usize(b) * words + w] = out;
+            }
+            for (u32 w = 0; w < words; ++w) {
+                u64 in = gen[usize(b) * words + w] |
+                         (liveOut[usize(b) * words + w] & ~kill[usize(b) * words + w]);
+                if (in != liveIn[usize(b) * words + w]) {
+                    liveIn[usize(b) * words + w] = in;
+                    changed = true;
+                }
+            }
+        }
+    }
+    m_start.assign(n, 0);
+    m_end.assign(n, 0);
+    for (ValueId v = 0; v < n; ++v)
+        m_start[v] = m_end[v] = m_pos[v];
+    for (BlockId b : m_order) {
+        const Block& blk = F.B(b);
+        for (u32 w = 0; w < words; ++w)
+            for (u64 bits = liveOut[usize(b) * words + w]; bits; bits &= bits - 1) {
+                ValueId v = w * 64 + u32(std::countr_zero(bits));
+                m_end[v] = std::max(m_end[v], m_blockEnd[b] + 1);
+            }
+        for (ValueId v : blk.insts)
+            for (u32 i = 0; i < F.OperandCount(v); ++i) {
+                ValueId o = F.Operand(v, i);
+                m_end[o] = std::max(m_end[o], m_pos[v]);
+            }
+        for (const Succ& s : blk.succs)
+            for (u32 i = 0; i < s.argCount; ++i) {
+                ValueId o = F.EdgeArg(s, i);
+                m_end[o] = std::max(m_end[o], m_blockEnd[b]);
+            }
+    }
+}
+
+void Gen::Allocate() {
+    u32 n = F.InstCount();
+    m_loc.assign(n, Loc{});
+    for (BlockId b : m_order)
+        for (ValueId v : F.B(b).insts) {
+            const Inst& in = F.I(v);
+            u64 mask = 0;
+            if (in.op == Op::Call)
+                mask = GprCallClobber | u64(XmmCallClobber) << 32;
+            else if (in.op == Op::SDiv || in.op == Op::SRem)
+                mask = 1u << u32(Gpr::Rax) | 1u << u32(Gpr::Rdx);
+            else if ((in.op == Op::Shl || in.op == Op::Sar || in.op == Op::Shr) && F.I(F.Operand(v, 1)).op != Op::Const)
+                mask = 1u << u32(Gpr::Rcx);
+            if (mask)
+                m_clobbers.push_back({m_pos[v], mask});
+            if (in.op == Op::Const)
+                m_loc[v] = Loc{Loc::Imm, 0, 0, in.imm};
+        }
+    std::vector<ValueId> order;
+    for (BlockId b : m_order) {
+        for (ValueId v : F.B(b).params)
+            order.push_back(v);
+        for (ValueId v : F.B(b).insts)
+            if (Needed(v))
+                order.push_back(v);
+    }
+    std::stable_sort(order.begin(), order.end(), [&](ValueId a, ValueId b) { return m_start[a] < m_start[b]; });
+    auto forbidden = [&](ValueId v) {
+        u64 mask = 0;
+        auto it = std::upper_bound(m_clobbers.begin(), m_clobbers.end(), std::pair<u32, u64>{m_start[v], ~0ull});
+        for (; it != m_clobbers.end() && it->first < m_end[v]; ++it)
+            mask |= it->second;
+        return mask;
+    };
+    std::vector<ValueId> active;
+    std::vector<ValueId> owner(32, None);
+    auto spill = [&](ValueId v) { m_loc[v] = Loc{Loc::Stack, 0, i32(m_spillSlots++ * 8)}; };
+    for (ValueId v : order) {
+        bool fp = IsFloat(F.I(v).ty);
+        for (usize i = 0; i < active.size();) {
+            if (m_end[active[i]] < m_start[v]) {
+                const Loc& l = m_loc[active[i]];
+                owner[(l.kind == Loc::Fp ? 16 : 0) + l.reg] = None;
+                active[i] = active.back();
+                active.pop_back();
+            } else {
+                ++i;
+            }
+        }
+        u64 bad = forbidden(v);
+        u32 badMask = fp ? u32(bad >> 32) : u32(bad);
+        i32 pick = -1;
+        if (fp) {
+            for (u32 r = 0; r < 14; ++r)
+                if (!(badMask >> r & 1) && owner[16 + r] == None && (XmmAllocatable >> r & 1)) {
+                    // Prefer volatile registers for intervals that cross no call.
+                    pick = i32(r);
+                    break;
+                }
+        } else {
+            for (Gpr g : GprOrder) {
+                u32 r = u32(g);
+                if (!(badMask >> r & 1) && owner[r] == None) {
+                    pick = i32(r);
+                    break;
+                }
+            }
+        }
+        if (pick < 0) {
+            // Steal from the active interval that ends last, if it outlives this one.
+            ValueId victim = None;
+            for (ValueId a : active) {
+                const Loc& l = m_loc[a];
+                if ((l.kind == Loc::Fp) != fp || (badMask >> l.reg & 1))
+                    continue;
+                if (victim == None || m_end[a] > m_end[victim])
+                    victim = a;
+            }
+            if (victim != None && m_end[victim] > m_end[v]) {
+                pick = m_loc[victim].reg;
+                std::erase(active, victim);
+                spill(victim);
+            } else {
+                spill(v);
+                continue;
+            }
+        }
+        m_loc[v] = Loc{fp ? Loc::Fp : Loc::Gp, u8(pick)};
+        owner[(fp ? 16 : 0) + u32(pick)] = v;
+        active.push_back(v);
+        if (fp)
+            m_usedXmm |= 1u << pick;
+        else
+            m_usedGpr |= 1u << pick;
+    }
+}
+
+void Gen::Layout() {
+    m_areaOffset.assign(F.InstCount(), 0);
+    for (BlockId b : m_order)
+        for (ValueId v : F.B(b).insts) {
+            const Inst& in = F.I(v);
+            if (in.op == Op::Call && in.operandCount > 4)
+                m_maxStackArgs = std::max(m_maxStackArgs, in.operandCount - 4);
+        }
+    u32 off = 32 + 8 * m_maxStackArgs;
+    for (BlockId b : m_order)
+        for (ValueId v : F.B(b).insts)
+            if (F.I(v).op == Op::StackAddr) {
+                off = (off + 15) & ~15u;
+                m_areaOffset[v] = i32(off);
+                off += u32((F.I(v).imm + 7) & ~7);
+            }
+    m_spillBase = off;
+    off += 8 * m_spillSlots;
+    off = (off + 15) & ~15u;
+    m_xmmSave = off;
+    u32 savedXmm = std::popcount(m_usedXmm & XmmCalleeSaved);
+    off += 16 * savedXmm;
+    for (Gpr g : GprOrder)
+        if ((GprCalleeSaved >> u32(g) & 1) && (m_usedGpr >> u32(g) & 1))
+            m_pushed.push_back(g);
+    // On entry rsp is 8 mod 16; after pushes and the subtraction it must be 0 mod 16.
+    u32 pushed = u32(m_pushed.size()) * 8;
+    while ((8 + pushed + off) % 16)
+        off += 8;
+    m_frame = off;
+    for (ValueId v = 0; v < F.InstCount(); ++v) {
+        if (m_loc[v].kind == Loc::Stack)
+            m_loc[v].off += i32(m_spillBase);
+        if (F.I(v).op == Op::StackAddr)
+            m_loc[v] = Loc{Loc::Area, 0, m_areaOffset[v]};
+    }
+}
+
+void Gen::ToGpr(Gpr dst, const Loc& src) {
+    switch (src.kind) {
+    case Loc::Gp:
+        A.MovRR(true, dst, Gpr(src.reg));
+        break;
+    case Loc::Fp:
+        A.MovdFromX(true, dst, Xmm(src.reg));
+        break;
+    case Loc::Stack:
+        A.Load64(dst, StackMem(src.off));
+        break;
+    case Loc::Imm:
+        A.MovRI(dst, src.imm);
+        break;
+    case Loc::Area:
+        A.Lea(dst, StackMem(src.off));
+        break;
+    default:
+        break;
+    }
+}
+
+void Gen::FromGpr(const Loc& dst, Gpr src) {
+    if (dst.kind == Loc::Gp)
+        A.MovRR(true, Gpr(dst.reg), src);
+    else if (dst.kind == Loc::Fp)
+        A.MovdToX(true, Xmm(dst.reg), src);
+    else if (dst.kind == Loc::Stack)
+        A.Store(8, StackMem(dst.off), src);
+}
+
+void Gen::ToXmm(Xmm dst, const Loc& src, bool dbl) {
+    switch (src.kind) {
+    case Loc::Fp:
+        A.MovX(dbl, dst, Xmm(src.reg));
+        break;
+    case Loc::Stack:
+        A.LoadX(true, dst, StackMem(src.off));
+        break;
+    case Loc::Gp:
+        A.MovdToX(true, dst, Gpr(src.reg));
+        break;
+    default:
+        A.MovRI(Scratch1, src.imm);
+        A.MovdToX(true, dst, Scratch1);
+        break;
+    }
+}
+
+void Gen::FromXmm(const Loc& dst, Xmm src, bool dbl) {
+    if (dst.kind == Loc::Fp)
+        A.MovX(dbl, Xmm(dst.reg), src);
+    else if (dst.kind == Loc::Stack)
+        A.StoreX(true, StackMem(dst.off), src); // whole 64-bit slot, the upper half of an f32 is don't-care
+    else if (dst.kind == Loc::Gp)
+        A.MovdFromX(true, Gpr(dst.reg), src);
+}
+
+Gpr Gen::GprOf(ValueId v, Gpr scratch) {
+    const Loc& l = L(v);
+    if (l.kind == Loc::Gp)
+        return Gpr(l.reg);
+    ToGpr(scratch, l);
+    return scratch;
+}
+
+Xmm Gen::XmmOf(ValueId v, Xmm scratch) {
+    const Loc& l = L(v);
+    if (l.kind == Loc::Fp)
+        return Xmm(l.reg);
+    ToXmm(scratch, l, F.I(v).ty == Ty::F64);
+    return scratch;
+}
+
+void Gen::MoveOne(const Loc& dst, const Loc& src) {
+    if (dst == src)
+        return;
+    if (dst.kind == Loc::Gp) {
+        ToGpr(Gpr(dst.reg), src);
+    } else if (dst.kind == Loc::Fp) {
+        ToXmm(Xmm(dst.reg), src, true);
+    } else if (dst.kind == Loc::Stack) {
+        if (src.kind == Loc::Gp)
+            A.Store(8, StackMem(dst.off), Gpr(src.reg));
+        else if (src.kind == Loc::Fp)
+            A.StoreX(true, StackMem(dst.off), Xmm(src.reg));
+        else {
+            ToGpr(Scratch1, src);
+            A.Store(8, StackMem(dst.off), Scratch1);
+        }
+    }
+}
+
+// Performs the moves as if simultaneously. Cycles are broken through r10 or xmm15.
+void Gen::ParallelMove(std::vector<std::pair<Loc, Loc>> moves) {
+    std::erase_if(moves, [](const auto& m) { return m.first == m.second || m.first.kind == Loc::None; });
+    auto isSource = [&](const Loc& l, usize except) {
+        for (usize i = 0; i < moves.size(); ++i)
+            if (i != except && moves[i].second == l)
+                return true;
+        return false;
+    };
+    while (!moves.empty()) {
+        bool progress = false;
+        for (usize i = 0; i < moves.size(); ++i) {
+            if (!isSource(moves[i].first, i)) {
+                MoveOne(moves[i].first, moves[i].second);
+                moves.erase(moves.begin() + i);
+                progress = true;
+                break;
+            }
+        }
+        if (progress)
+            continue;
+        Loc d = moves[0].first;
+        Loc tmp = d.kind == Loc::Fp ? Loc{Loc::Fp, u8(FScratch0)} : Loc{Loc::Gp, u8(Scratch0)};
+        MoveOne(tmp, d);
+        for (auto& m : moves)
+            if (m.second == d)
+                m.second = tmp;
+    }
+}
+
+Mem Gen::Address(ValueId v) {
+    const Inst& in = F.I(v);
+    ValueId base = F.Operand(v, 0);
+    ValueId index = in.op == Op::Load ? (in.operandCount > 1 ? F.Operand(v, 1) : None)
+                                      : (in.operandCount > 2 ? F.Operand(v, 1) : None);
+    i64 disp = in.imm;
+    Gpr b;
+    const Loc& bl = L(base);
+    if (bl.kind == Loc::Area) {
+        b = Gpr::Rsp;
+        disp += bl.off;
+    } else if (bl.kind == Loc::Imm && index == None && FitsI32(bl.imm + disp)) {
+        return Mem{Gpr::None, Gpr::None, 1, i32(bl.imm + disp)};
+    } else {
+        b = GprOf(base, Scratch0);
+    }
+    if (index == None)
+        return At(b, i32(disp));
+    const Loc& il = L(index);
+    if (il.kind == Loc::Imm)
+        return At(b, i32(disp + il.imm * in.scale));
+    return At(b, GprOf(index, Scratch1), in.scale, i32(disp));
+}
+
+void Gen::EmitReturn() {
+    u32 slot = m_xmmSave;
+    for (u32 r = 0; r < 16; ++r)
+        if ((m_usedXmm & XmmCalleeSaved) >> r & 1) {
+            A.MovupsLoad(Xmm(r), StackMem(i32(slot)));
+            slot += 16;
+        }
+    if (m_frame)
+        A.AluRI(Alu::Add, true, Gpr::Rsp, i32(m_frame));
+    for (usize i = m_pushed.size(); i-- > 0;)
+        A.Pop(m_pushed[i]);
+    A.Ret();
+}
+
+// Emits the compare and returns the condition that holds when it is true. Float equality needs the parity flag
+// too, reported through floatEq/floatNe.
+Cc Gen::Compare(ValueId c, bool& floatEq, bool& floatNe) {
+    const Inst& in = F.I(c);
+    floatEq = floatNe = false;
+    ValueId a = F.Operand(c, 0), b = F.Operand(c, 1);
+    if (in.op == Op::Cmp) {
+        bool w64 = IsWide(F.I(a).ty);
+        Gpr ra = GprOf(a, Scratch0);
+        const Loc& lb = L(b);
+        if (lb.kind == Loc::Imm && FitsI32(lb.imm))
+            A.AluRI(Alu::Cmp, w64, ra, i32(lb.imm));
+        else
+            A.AluRR(Alu::Cmp, w64, ra, GprOf(b, Scratch1));
+        return IntCc(in.cond);
+    }
+    bool dbl = F.I(a).ty == Ty::F64;
+    switch (in.cond) {
+    case Cond::Lt:
+    case Cond::Le:
+        A.Ucomi(dbl, XmmOf(b, FScratch0), XmmOf(a, FScratch1));
+        return in.cond == Cond::Lt ? Cc::A : Cc::AE;
+    default:
+        A.Ucomi(dbl, XmmOf(a, FScratch0), XmmOf(b, FScratch1));
+        break;
+    }
+    switch (in.cond) {
+    case Cond::Gt:
+        return Cc::A;
+    case Cond::Ge:
+        return Cc::AE;
+    case Cond::Unordered:
+        return Cc::P;
+    case Cond::Ordered:
+        return Cc::NP;
+    case Cond::Eq:
+        floatEq = true;
+        return Cc::E;
+    default:
+        floatNe = true;
+        return Cc::NE;
+    }
+}
+
+void Gen::EmitInst(ValueId v) {
+    const Inst& in = F.I(v);
+    bool w64 = in.ty == Ty::I64;
+    auto op0 = [&] { return F.Operand(v, 0); };
+    auto op1 = [&] { return F.Operand(v, 1); };
+    switch (in.op) {
+    case Op::Param:
+    case Op::Thread:
+    case Op::Args:
+    case Op::Const:
+    case Op::StackAddr:
+        break;
+    case Op::Add:
+    case Op::Sub:
+    case Op::And:
+    case Op::Or:
+    case Op::Xor:
+    case Op::Mul: {
+        ValueId a = op0(), b = op1();
+        const Loc& lb = L(b);
+        Gpr d = DestGpr(v);
+        bool bInD = lb.kind == Loc::Gp && Gpr(lb.reg) == d;
+        if (bInD)
+            d = Scratch0;
+        ToGpr(d, L(a));
+        if (in.op == Op::Mul) {
+            if (lb.kind == Loc::Imm && FitsI32(lb.imm))
+                A.ImulRRI(w64, d, d, i32(lb.imm));
+            else
+                A.ImulRR(w64, d, GprOf(b, Scratch1));
+        } else {
+            Alu alu = in.op == Op::Add   ? Alu::Add
+                      : in.op == Op::Sub ? Alu::Sub
+                      : in.op == Op::And ? Alu::And
+                      : in.op == Op::Or  ? Alu::Or
+                                         : Alu::Xor;
+            if (lb.kind == Loc::Imm && FitsI32(lb.imm))
+                A.AluRI(alu, w64, d, i32(lb.imm));
+            else if (lb.kind == Loc::Stack)
+                A.AluRM(alu, w64, d, StackMem(lb.off));
+            else
+                A.AluRR(alu, w64, d, GprOf(b, Scratch1));
+        }
+        FinishGpr(v, d);
+        break;
+    }
+    case Op::Shl:
+    case Op::Sar:
+    case Op::Shr: {
+        Shift sh = in.op == Op::Shl ? Shift::Shl : in.op == Op::Sar ? Shift::Sar : Shift::Shr;
+        ValueId a = op0(), b = op1();
+        if (L(b).kind == Loc::Imm) {
+            Gpr d = DestGpr(v);
+            ToGpr(d, L(a));
+            A.ShiftI(sh, w64, d, u8(L(b).imm & (w64 ? 63 : 31)));
+            FinishGpr(v, d);
+        } else {
+            ToGpr(Scratch0, L(a));
+            ToGpr(Gpr::Rcx, L(b));
+            A.ShiftCl(sh, w64, Scratch0);
+            FromGpr(L(v), Scratch0);
+        }
+        break;
+    }
+    case Op::SDiv:
+    case Op::SRem: {
+        Label special = A.NewLabel(), done = A.NewLabel();
+        ToGpr(Scratch0, L(op1()));
+        ToGpr(Gpr::Rax, L(op0()));
+        A.AluRI(Alu::Cmp, w64, Scratch0, -1);
+        A.Jcc(Cc::E, special);
+        A.SignExtendAx(w64);
+        A.Idiv(w64, Scratch0);
+        if (in.op == Op::SRem)
+            A.MovRR(true, Gpr::Rax, Gpr::Rdx);
+        A.Jmp(done);
+        A.Bind(special);
+        if (in.op == Op::SDiv)
+            A.Neg(w64, Gpr::Rax);
+        else
+            A.MovRI(Gpr::Rax, 0);
+        A.Bind(done);
+        FromGpr(L(v), Gpr::Rax);
+        break;
+    }
+    case Op::Neg: {
+        Gpr d = DestGpr(v);
+        ToGpr(d, L(op0()));
+        A.Neg(w64, d);
+        FinishGpr(v, d);
+        break;
+    }
+    case Op::FAdd:
+    case Op::FSub:
+    case Op::FMul:
+    case Op::FDiv: {
+        bool dbl = in.ty == Ty::F64;
+        Sse op = in.op == Op::FAdd ? Sse::Add : in.op == Op::FSub ? Sse::Sub : in.op == Op::FMul ? Sse::Mul : Sse::Div;
+        ValueId b = op1();
+        Xmm d = DestXmm(v);
+        if (L(b).kind == Loc::Fp && Xmm(L(b).reg) == d)
+            d = FScratch0;
+        ToXmm(d, L(op0()), dbl);
+        A.SseOp(op, dbl, d, XmmOf(b, FScratch1));
+        FinishXmm(v, d);
+        break;
+    }
+    case Op::FSqrt: {
+        bool dbl = in.ty == Ty::F64;
+        Xmm d = DestXmm(v);
+        A.SseOp(Sse::Sqrt, dbl, d, XmmOf(op0(), FScratch1));
+        FinishXmm(v, d);
+        break;
+    }
+    case Op::FNeg: {
+        ToGpr(Scratch0, L(op0()));
+        if (in.ty == Ty::F64) {
+            A.MovRI(Scratch1, i64(0x8000000000000000ull));
+            A.AluRR(Alu::Xor, true, Scratch0, Scratch1);
+        } else {
+            A.AluRI(Alu::Xor, false, Scratch0, i32(0x80000000u));
+        }
+        FromGpr(L(v), Scratch0);
+        break;
+    }
+    case Op::Cmp:
+    case Op::FCmp: {
+        if (v == m_skip)
+            break;
+        bool feq, fne;
+        Cc cc = Compare(v, feq, fne);
+        if (feq || fne) {
+            A.Setcc(feq ? Cc::NP : Cc::P, Scratch0);
+            A.Setcc(cc, Scratch1);
+            A.MovZx(1, Scratch0, Scratch0);
+            A.MovZx(1, Scratch1, Scratch1);
+            A.AluRR(feq ? Alu::And : Alu::Or, false, Scratch0, Scratch1);
+        } else {
+            A.Setcc(cc, Scratch0);
+            A.MovZx(1, Scratch0, Scratch0);
+        }
+        FromGpr(L(v), Scratch0);
+        break;
+    }
+    case Op::Select: {
+        ValueId c = op0(), a = F.Operand(v, 1), b = F.Operand(v, 2);
+        if (IsFloat(in.ty)) {
+            bool dbl = in.ty == Ty::F64;
+            Label other = A.NewLabel(), done = A.NewLabel();
+            A.TestRI(false, GprOf(c, Scratch0), 1);
+            A.Jcc(Cc::E, other);
+            ToXmm(FScratch0, L(a), dbl);
+            A.Jmp(done);
+            A.Bind(other);
+            ToXmm(FScratch0, L(b), dbl);
+            A.Bind(done);
+            FromXmm(L(v), FScratch0, dbl);
+        } else {
+            ToGpr(Scratch0, L(b));
+            Gpr rc = GprOf(c, Scratch1);
+            A.TestRI(false, rc, 1);
+            A.Cmov(Cc::NE, true, Scratch0, GprOf(a, Scratch1));
+            FromGpr(L(v), Scratch0);
+        }
+        break;
+    }
+    case Op::SExt8:
+    case Op::SExt16:
+    case Op::ZExt8:
+    case Op::ZExt16:
+    case Op::Bool:
+    case Op::SExt32:
+    case Op::Trunc: {
+        Gpr s = GprOf(op0(), Scratch0);
+        Gpr d = DestGpr(v);
+        switch (in.op) {
+        case Op::SExt8:
+            A.MovSx(1, false, d, s);
+            break;
+        case Op::SExt16:
+            A.MovSx(2, false, d, s);
+            break;
+        case Op::ZExt8:
+            A.MovZx(1, d, s);
+            break;
+        case Op::ZExt16:
+            A.MovZx(2, d, s);
+            break;
+        case Op::Bool:
+            A.MovRR(false, d, s);
+            A.AluRI(Alu::And, false, d, 1);
+            break;
+        case Op::SExt32:
+            A.Movsxd(d, s);
+            break;
+        default:
+            A.MovRR(false, d, s);
+            break;
+        }
+        FinishGpr(v, d);
+        break;
+    }
+    case Op::IToF: {
+        bool dbl = in.ty == Ty::F64;
+        Gpr s = GprOf(op0(), Scratch0);
+        A.Xorps(FScratch0, FScratch0);
+        A.CvtSi2F(dbl, F.I(op0()).ty == Ty::I64, FScratch0, s);
+        FromXmm(L(v), FScratch0, dbl);
+        break;
+    }
+    case Op::FToI: {
+        bool dbl = F.I(op0()).ty == Ty::F64;
+        Xmm s = XmmOf(op0(), FScratch1);
+        Label done = A.NewLabel(), nan = A.NewLabel();
+        A.CvttF2Si(dbl, w64, Scratch0, s);
+        if (w64) {
+            A.MovRI(Scratch1, i64(0x8000000000000000ull));
+            A.AluRR(Alu::Cmp, true, Scratch0, Scratch1);
+        } else {
+            A.AluRI(Alu::Cmp, false, Scratch0, i32(0x80000000u));
+        }
+        A.Jcc(Cc::NE, done);
+        A.Ucomi(dbl, s, s);
+        A.Jcc(Cc::P, nan);
+        A.Xorps(FScratch0, FScratch0);
+        A.Ucomi(dbl, s, FScratch0);
+        A.Jcc(Cc::BE, done);
+        A.MovRI(Scratch0, w64 ? INT64_MAX : INT32_MAX);
+        A.Jmp(done);
+        A.Bind(nan);
+        A.MovRI(Scratch0, 0);
+        A.Bind(done);
+        FromGpr(L(v), Scratch0);
+        break;
+    }
+    case Op::FToF: {
+        bool toDbl = in.ty == Ty::F64;
+        Xmm s = XmmOf(op0(), FScratch1);
+        A.CvtF2F(toDbl, FScratch0, s);
+        FromXmm(L(v), FScratch0, toDbl);
+        break;
+    }
+    case Op::BitsToF:
+        ToXmm(FScratch0, L(op0()), true);
+        FromXmm(L(v), FScratch0, true);
+        break;
+    case Op::FToBits:
+        ToGpr(Scratch0, L(op0()));
+        if (in.ty == Ty::I32)
+            A.MovRR(false, Scratch0, Scratch0);
+        FromGpr(L(v), Scratch0);
+        break;
+    case Op::Load: {
+        Mem m = Address(v);
+        if (in.mem == MIR::Mem::F32 || in.mem == MIR::Mem::F64) {
+            Xmm d = DestXmm(v);
+            A.LoadX(in.mem == MIR::Mem::F64, d, m);
+            FinishXmm(v, d);
+            break;
+        }
+        Gpr d = DestGpr(v);
+        switch (in.mem) {
+        case MIR::Mem::U8:
+            A.Load(1, false, d, m);
+            break;
+        case MIR::Mem::I8:
+            A.Load(1, true, d, m);
+            break;
+        case MIR::Mem::U16:
+            A.Load(2, false, d, m);
+            break;
+        case MIR::Mem::I16:
+            A.Load(2, true, d, m);
+            break;
+        case MIR::Mem::U32:
+            A.Load(4, false, d, m);
+            break;
+        case MIR::Mem::I32:
+            A.Load(4, w64, d, m);
+            break;
+        default:
+            A.Load(8, false, d, m);
+            break;
+        }
+        FinishGpr(v, d);
+        break;
+    }
+    case Op::Store: {
+        Mem m = Address(v);
+        ValueId val = F.Operand(v, in.operandCount - 1);
+        const Loc& lv = L(val);
+        u8 size = MemSize(in.mem);
+        if (in.mem == MIR::Mem::F32 || in.mem == MIR::Mem::F64) {
+            if (lv.kind == Loc::Fp) {
+                A.StoreX(in.mem == MIR::Mem::F64, m, Xmm(lv.reg));
+                break;
+            }
+            // Bits held elsewhere store like integers of the same size.
+        }
+        if (lv.kind == Loc::Imm && FitsI32(lv.imm)) {
+            A.StoreImm(size, m, i32(lv.imm));
+            break;
+        }
+        // The address may use r10/r11 already, so take the value into a register they cannot hold.
+        Gpr r;
+        if (lv.kind == Loc::Gp) {
+            r = Gpr(lv.reg);
+        } else {
+            bool usesR11 = m.index == Scratch1 || m.base == Scratch1;
+            bool usesR10 = m.index == Scratch0 || m.base == Scratch0;
+            if (!usesR11)
+                r = Scratch1;
+            else if (!usesR10)
+                r = Scratch0;
+            else {
+                // Both scratch registers form the address: rebuild it in r10.
+                A.Lea(Scratch0, m);
+                m = At(Scratch0);
+                r = Scratch1;
+            }
+            ToGpr(r, lv);
+        }
+        A.Store(size, m, r);
+        break;
+    }
+    case Op::Call: {
+        std::vector<std::pair<Loc, Loc>> moves;
+        static constexpr Gpr ArgRegs[] = {Gpr::Rcx, Gpr::Rdx, Gpr::R8, Gpr::R9};
+        for (u32 i = 4; i < in.operandCount; ++i) {
+            ToGpr(Scratch0, L(F.Operand(v, i)));
+            A.Store(8, StackMem(i32(32 + 8 * (i - 4))), Scratch0);
+        }
+        for (u32 i = 0; i < in.operandCount && i < 4; ++i)
+            moves.push_back({Loc{Loc::Gp, u8(ArgRegs[i])}, L(F.Operand(v, i))});
+        ParallelMove(moves);
+        A.Call(reinterpret_cast<const void*>(in.imm));
+        if (in.ty != Ty::Void)
+            FromGpr(L(v), Gpr::Rax);
+        break;
+    }
+    default:
+        m_error = std::format("unsupported MIR op {}", u32(in.op));
+        break;
+    }
+}
+
+void Gen::EmitEdge(BlockId from, u32 succ) {
+    const Succ& s = F.B(from).succs[succ];
+    std::vector<std::pair<Loc, Loc>> moves;
+    const auto& params = F.B(s.target).params;
+    for (u32 i = 0; i < s.argCount; ++i)
+        moves.push_back({L(params[i]), L(F.EdgeArg(s, i))});
+    ParallelMove(moves);
+}
+
+void Gen::EmitTerminator(BlockId b, ValueId v, BlockId next) {
+    const Inst& in = F.I(v);
+    const Block& blk = F.B(b);
+    switch (in.op) {
+    case Op::Jump:
+        EmitEdge(b, 0);
+        if (blk.succs[0].target != next)
+            A.Jmp(m_labels[blk.succs[0].target]);
+        break;
+    case Op::Branch: {
+        ValueId c = F.Operand(v, 0);
+        Cc cc;
+        bool feq = false, fne = false;
+        if (c == m_skip) {
+            cc = Compare(c, feq, fne);
+        } else {
+            A.TestRI(false, GprOf(c, Scratch0), 1);
+            cc = Cc::NE;
+        }
+        const Succ& t = blk.succs[0];
+        const Succ& f = blk.succs[1];
+        Label tl = t.argCount ? A.NewLabel() : m_labels[t.target];
+        if (feq) {
+            Label fl = f.argCount ? A.NewLabel() : m_labels[f.target];
+            Label skip = A.NewLabel();
+            A.Jcc(Cc::P, skip);
+            A.Jcc(Cc::E, tl);
+            A.Bind(skip);
+            (void)fl;
+        } else if (fne) {
+            A.Jcc(Cc::P, tl);
+            A.Jcc(Cc::NE, tl);
+        } else {
+            A.Jcc(cc, tl);
+        }
+        EmitEdge(b, 1);
+        if (f.target != next || t.argCount)
+            A.Jmp(m_labels[f.target]);
+        if (t.argCount) {
+            A.Bind(tl);
+            EmitEdge(b, 0);
+            A.Jmp(m_labels[t.target]);
+        }
+        break;
+    }
+    case Op::Switch: {
+        Gpr key = GprOf(F.Operand(v, 0), Scratch0);
+        if (key == Scratch0) {
+            // Edge moves may use r10; keep the key in r11 instead.
+            A.MovRR(true, Scratch1, Scratch0);
+            key = Scratch1;
+        }
+        std::vector<std::pair<Label, u32>> stubs;
+        for (usize i = 0; i < blk.switchKeys.size(); ++i) {
+            const Succ& s = blk.succs[i + 1];
+            A.AluRI(Alu::Cmp, false, key, blk.switchKeys[i]);
+            if (s.argCount) {
+                Label l = A.NewLabel();
+                stubs.push_back({l, u32(i + 1)});
+                A.Jcc(Cc::E, l);
+            } else {
+                A.Jcc(Cc::E, m_labels[s.target]);
+            }
+        }
+        EmitEdge(b, 0);
+        A.Jmp(m_labels[blk.succs[0].target]);
+        for (auto [l, succ] : stubs) {
+            A.Bind(l);
+            EmitEdge(b, succ);
+            A.Jmp(m_labels[blk.succs[succ].target]);
+        }
+        break;
+    }
+    case Op::Ret:
+        if (in.operandCount)
+            ToGpr(Gpr::Rax, L(F.Operand(v, 0)));
+        EmitReturn();
+        break;
+    case Op::Trap:
+        A.Ud2();
+        break;
+    default:
+        break;
+    }
+}
+
+void Gen::EmitBlock(BlockId b, BlockId next) {
+    A.Bind(m_labels[b]);
+    const Block& blk = F.B(b);
+    for (usize i = 0; i < blk.insts.size(); ++i) {
+        ValueId v = blk.insts[i];
+        const Inst& in = F.I(v);
+        if (IsTerminator(in.op)) {
+            EmitTerminator(b, v, next);
+            break;
+        }
+        if ((in.op == Op::Cmp || in.op == Op::FCmp) && m_uses[v] == 1 && i + 1 < blk.insts.size()) {
+            ValueId t = blk.insts[i + 1];
+            if (F.I(t).op == Op::Branch && F.Operand(t, 0) == v)
+                m_skip = v;
+        }
+        EmitInst(v);
+        if (!m_error.empty())
+            return;
+    }
+}
+
+void Gen::Emit() {
+    for (Gpr g : m_pushed)
+        A.Push(g);
+    if (m_frame)
+        A.AluRI(Alu::Sub, true, Gpr::Rsp, i32(m_frame));
+    u32 slot = m_xmmSave;
+    for (u32 r = 0; r < 16; ++r)
+        if ((m_usedXmm & XmmCalleeSaved) >> r & 1) {
+            A.MovupsStore(StackMem(i32(slot)), Xmm(r));
+            slot += 16;
+        }
+    std::vector<std::pair<Loc, Loc>> entry;
+    for (ValueId v : F.B(0).insts) {
+        if (F.I(v).op == Op::Thread)
+            entry.push_back({L(v), Loc{Loc::Gp, u8(Gpr::Rcx)}});
+        else if (F.I(v).op == Op::Args)
+            entry.push_back({L(v), Loc{Loc::Gp, u8(Gpr::Rdx)}});
+    }
+    ParallelMove(entry);
+    m_labels.resize(F.BlockCount());
+    for (BlockId b = 0; b < F.BlockCount(); ++b)
+        m_labels[b] = A.NewLabel();
+    for (usize i = 0; i < m_order.size() && m_error.empty(); ++i)
+        EmitBlock(m_order[i], i + 1 < m_order.size() ? m_order[i + 1] : None);
+    A.Finish();
+}
+
+bool Gen::Run(std::vector<u8>& out, CodeStats* stats) {
+    Order();
+    Number();
+    Liveness();
+    Allocate();
+    Layout();
+    Emit();
+    if (!m_error.empty())
+        return false;
+    out = std::move(A.Code());
+    if (stats) {
+        stats->spills = m_spillSlots;
+        stats->frameSize = m_frame;
+    }
+    return true;
+}
+
+} // namespace
+
+bool Generate(const Function& f, std::vector<u8>& code, std::string& error, CodeStats* stats) {
+    Gen g(f, error);
+    return g.Run(code, stats);
+}
+
+} // namespace Rift::R6
