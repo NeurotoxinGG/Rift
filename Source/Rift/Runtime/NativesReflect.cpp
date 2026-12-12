@@ -1,0 +1,879 @@
+#include "Rift/Runtime/NativeSupport.h"
+
+namespace Rift::Runtime {
+
+namespace {
+
+Vm& VM(VmThread& t) { return *t.vm; }
+RClass* Of(VmThread& t, Object* mirror) { return VM(t).FromMirror(mirror); }
+Object* MirrorOf(VmThread& t, JClass* c) { return c ? VM(t).Mirror(t, VM(t).Class(c)) : nullptr; }
+
+std::string Dotted(std::string_view s) {
+    std::string r(s);
+    std::replace(r.begin(), r.end(), '/', '.');
+    return r;
+}
+
+JClass* ClassFromDesc(VmThread& t, std::string_view desc) { return VM(t).U().FromDescriptor(desc); }
+
+Array* ByteArray(VmThread& t, Blob b) {
+    if (b.empty())
+        return nullptr;
+    Array* a = VM(t).NewArray(t, VM(t).wk.byteArray, i32(b.size()));
+    if (a)
+        std::memcpy(a->Data(), b.data(), b.size());
+    return a;
+}
+
+Array* ClassArray(VmThread& t, const std::vector<JClass*>& classes) {
+    Vm& vm = VM(t);
+    RootScope roots(t);
+    auto* a = static_cast<Array*>(roots(vm.NewArray(t, vm.ArrayClass(vm.wk.klass), i32(classes.size()))));
+    for (usize i = 0; a && i < classes.size(); ++i)
+        a->Elements<Object*>()[i] = MirrorOf(t, classes[i]);
+    return a;
+}
+
+std::vector<JClass*> ParamClasses(VmThread& t, std::string_view desc, JClass** ret = nullptr) {
+    std::vector<JClass*> out;
+    MethodDescIterator it(desc);
+    TypeDesc td;
+    while (it.Next(td))
+        out.push_back(ClassFromDesc(t, td.text));
+    if (ret)
+        *ret = ClassFromDesc(t, it.Return().text);
+    return out;
+}
+
+std::vector<JClass*> Exceptions(VmThread& t, JMethod* m) {
+    std::vector<JClass*> out;
+    if (m->info)
+        for (Symbol s : m->info->exceptions)
+            if (JClass* c = VM(t).U().Lookup(s))
+                out.push_back(c);
+    return out;
+}
+
+Object* SignatureString(VmThread& t, Symbol s) { return s.id ? Str(t, VM(t).Sym().Str(s)) : nullptr; }
+
+u64 Noop(VmThread&, const u64*) { return 0; }
+u64 False(VmThread&, const u64*) { return 0; }
+u64 Null(VmThread&, const u64*) { return 0; }
+
+// java.lang.Class
+
+u64 IsInstance(VmThread& t, const u64* a) {
+    RClass* c = Of(t, ArgRef(a, 0));
+    Object* o = ArgRef(a, 1);
+    return o && !c->isPrimitive && VM(t).IsAssignable(o->klass, c);
+}
+
+u64 IsAssignableFrom(VmThread& t, const u64* a) {
+    RClass* to = Of(t, ArgRef(a, 0));
+    RClass* from = Of(t, ArgRef(a, 1));
+    if (!from)
+        return Throw(t, "java/lang/NullPointerException");
+    if (to->isPrimitive || from->isPrimitive)
+        return to == from;
+    return VM(t).IsAssignable(from, to);
+}
+
+u64 InitClassName(VmThread& t, const u64* a) {
+    RClass* c = Of(t, ArgRef(a, 0));
+    std::string name;
+    if (c->isPrimitive) {
+        static const char* names[] = {"void", "boolean", "byte", "char", "short", "int", "long", "float", "double"};
+        name = names[u32(c->jc->elementType)];
+    } else {
+        name = Dotted(c->Name());
+    }
+    Object* s = VM(t).Intern(t, Str(t, name));
+    ArgRef(a, 0)->At<Object*>(Off(t, "java/lang/Class", "name")) = s;
+    return Ret(s);
+}
+
+u64 GetSuperclass(VmThread& t, const u64* a) {
+    RClass* c = Of(t, ArgRef(a, 0));
+    if (c->isPrimitive || c->jc->IsInterface() || !c->super)
+        return 0;
+    return Ret(VM(t).Mirror(t, c->super));
+}
+
+u64 GetInterfaces0(VmThread& t, const u64* a) {
+    RClass* c = Of(t, ArgRef(a, 0));
+    std::vector<JClass*> list;
+    if (c->isArray)
+        list = {VM(t).U().Lookup("java/lang/Cloneable"), VM(t).U().Lookup("java/io/Serializable")};
+    else if (!c->isPrimitive)
+        list.assign(c->jc->interfaces.begin(), c->jc->interfaces.end());
+    return Ret(ClassArray(t, list));
+}
+
+const InnerClass* SelfInner(RClass* c) {
+    if (!c->jc->file)
+        return nullptr;
+    for (const InnerClass& ic : c->jc->file->innerClasses)
+        if (ic.inner == c->jc->name)
+            return &ic;
+    return nullptr;
+}
+
+u64 GetDeclaringClass0(VmThread& t, const u64* a) {
+    const InnerClass* ic = SelfInner(Of(t, ArgRef(a, 0)));
+    if (!ic || !ic->outer.id)
+        return 0;
+    return Ret(MirrorOf(t, VM(t).U().Lookup(ic->outer)));
+}
+
+u64 GetSimpleBinaryName0(VmThread& t, const u64* a) {
+    const InnerClass* ic = SelfInner(Of(t, ArgRef(a, 0)));
+    if (!ic || !ic->name.id)
+        return 0;
+    return Ret(Str(t, VM(t).Sym().Str(ic->name)));
+}
+
+u64 GetEnclosingMethod0(VmThread& t, const u64* a) {
+    RClass* c = Of(t, ArgRef(a, 0));
+    const ClassFile* f = c->jc->file;
+    if (!f || !f->enclosingClass.id)
+        return 0;
+    Vm& vm = VM(t);
+    RootScope roots(t);
+    auto* arr = static_cast<Array*>(roots(vm.NewArray(t, vm.wk.objectArray, 3)));
+    arr->Elements<Object*>()[0] = MirrorOf(t, vm.U().Lookup(f->enclosingClass));
+    if (f->enclosingMethodName.id) {
+        arr->Elements<Object*>()[1] = Str(t, vm.Sym().Str(f->enclosingMethodName));
+        arr->Elements<Object*>()[2] = Str(t, vm.Sym().Str(f->enclosingMethodDesc));
+    }
+    return Ret(arr);
+}
+
+u64 GetPrimitiveClass(VmThread& t, const u64* a) {
+    std::string n = Utf8(t, ArgRef(a, 0));
+    static const std::pair<const char*, BasicType> map[] = {
+        {"void", BasicType::Void}, {"boolean", BasicType::Boolean}, {"byte", BasicType::Byte},
+        {"char", BasicType::Char}, {"short", BasicType::Short},     {"int", BasicType::Int},
+        {"long", BasicType::Long}, {"float", BasicType::Float},     {"double", BasicType::Double}};
+    for (auto& [name, bt] : map)
+        if (n == name)
+            return Ret(VM(t).Mirror(t, VM(t).PrimitiveClass(bt)));
+    return Throw(t, "java/lang/ClassNotFoundException", n);
+}
+
+u64 GetGenericSignature0(VmThread& t, const u64* a) {
+    RClass* c = Of(t, ArgRef(a, 0));
+    return c->jc->file ? Ret(SignatureString(t, c->jc->file->signature)) : 0;
+}
+
+u64 GetRawAnnotations(VmThread& t, const u64* a) {
+    RClass* c = Of(t, ArgRef(a, 0));
+    return c->jc->file ? Ret(ByteArray(t, c->jc->file->annotations)) : 0;
+}
+
+u64 GetRawTypeAnnotations(VmThread& t, const u64* a) {
+    RClass* c = Of(t, ArgRef(a, 0));
+    return c->jc->file ? Ret(ByteArray(t, c->jc->file->typeAnnotations)) : 0;
+}
+
+u64 GetConstantPool(VmThread& t, const u64* a) {
+    Vm& vm = VM(t);
+    RClass* cp = vm.Class("jdk/internal/reflect/ConstantPool");
+    if (!vm.Initialize(t, cp))
+        return 0;
+    Object* o = vm.New(t, cp);
+    if (o)
+        o->At<Object*>(Off(t, "jdk/internal/reflect/ConstantPool", "constantPoolOop")) = ArgRef(a, 0);
+    return Ret(o);
+}
+
+i32 FieldModifiers(JField& f) { return f.access & 0x50df; }
+i32 MethodModifiers(JMethod& m) { return m.access & 0x1dff; }
+
+u64 GetDeclaredFields0(VmThread& t, const u64* a) {
+    Vm& vm = VM(t);
+    RClass* c = Of(t, ArgRef(a, 0));
+    bool publicOnly = a[1] & 1;
+    RClass* fieldClass = vm.Class("java/lang/reflect/Field");
+    JMethod* init = vm.Method("java/lang/reflect/Field", "<init>",
+                              "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;IZILjava/lang/String;[B)V");
+    std::vector<u32> slots;
+    if (!c->isArray && !c->isPrimitive)
+        for (u32 i = 0; i < c->jc->fields.size(); ++i)
+            if (!publicOnly || (c->jc->fields[i].access & AccPublic))
+                slots.push_back(i);
+    RootScope roots(t);
+    auto* arr = static_cast<Array*>(roots(vm.NewArray(t, vm.ArrayClass(fieldClass), i32(slots.size()))));
+    if (!arr)
+        return 0;
+    bool record = c->jc->file && c->jc->file->isRecord;
+    for (usize i = 0; i < slots.size(); ++i) {
+        JField& f = c->jc->fields[slots[i]];
+        RootScope inner(t);
+        Object* o = inner(vm.New(t, fieldClass));
+        Object* name = inner(vm.Intern(t, Str(t, vm.Sym().Str(f.name))));
+        Object* type = inner(MirrorOf(t, ClassFromDesc(t, vm.Sym().Str(f.desc))));
+        Object* sig = inner(f.info ? SignatureString(t, f.info->signature) : nullptr);
+        Object* ann = inner(f.info ? ByteArray(t, f.info->annotations) : nullptr);
+        bool trusted = f.IsFinal() && (f.IsStatic() || record);
+        u64 args[] = {Ret(o),        a[0],     Ret(name), Ret(type), u64(i64(FieldModifiers(f))), u64(trusted),
+                      u64(slots[i]), Ret(sig), Ret(ann)};
+        vm.Call(t, init, args, 9);
+        if (t.exception)
+            return 0;
+        arr->Elements<Object*>()[i] = o;
+    }
+    return Ret(arr);
+}
+
+u64 GetDeclaredMethods0(VmThread& t, const u64* a) {
+    Vm& vm = VM(t);
+    RClass* c = Of(t, ArgRef(a, 0));
+    bool publicOnly = a[1] & 1;
+    RClass* methodClass = vm.Class("java/lang/reflect/Method");
+    JMethod* init = vm.Method("java/lang/reflect/Method", "<init>",
+                              "(Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/Class;Ljava/lang/Class;"
+                              "[Ljava/lang/Class;IILjava/lang/String;[B[B[B)V");
+    std::vector<u32> slots;
+    if (!c->isArray && !c->isPrimitive)
+        for (u32 i = 0; i < c->jc->methods.size(); ++i) {
+            JMethod& m = c->jc->methods[i];
+            std::string_view n = vm.Sym().Str(m.name);
+            if (n == "<init>" || n == "<clinit>")
+                continue;
+            if (!publicOnly || (m.access & AccPublic))
+                slots.push_back(i);
+        }
+    RootScope roots(t);
+    auto* arr = static_cast<Array*>(roots(vm.NewArray(t, vm.ArrayClass(methodClass), i32(slots.size()))));
+    if (!arr)
+        return 0;
+    for (usize i = 0; i < slots.size(); ++i) {
+        JMethod& m = c->jc->methods[slots[i]];
+        RootScope inner(t);
+        JClass* rt = nullptr;
+        auto params = ParamClasses(t, vm.Sym().Str(m.desc), &rt);
+        Object* o = inner(vm.New(t, methodClass));
+        Object* name = inner(vm.Intern(t, Str(t, vm.Sym().Str(m.name))));
+        Object* ptypes = inner(ClassArray(t, params));
+        Object* rtype = inner(MirrorOf(t, rt));
+        Object* exc = inner(ClassArray(t, Exceptions(t, &m)));
+        Object* sig = inner(m.info ? SignatureString(t, m.info->signature) : nullptr);
+        Object* ann = inner(m.info ? ByteArray(t, m.info->annotations) : nullptr);
+        Object* pann = inner(m.info ? ByteArray(t, m.info->parameterAnnotations) : nullptr);
+        Object* adef = inner(m.info ? ByteArray(t, m.info->annotationDefault) : nullptr);
+        u64 args[] = {Ret(o),   a[0],          Ret(name), Ret(ptypes), Ret(rtype), Ret(exc),
+                      u64(i64(MethodModifiers(m))), u64(slots[i]), Ret(sig), Ret(ann), Ret(pann), Ret(adef)};
+        vm.Call(t, init, args, 12);
+        if (t.exception)
+            return 0;
+        arr->Elements<Object*>()[i] = o;
+    }
+    return Ret(arr);
+}
+
+u64 GetDeclaredConstructors0(VmThread& t, const u64* a) {
+    Vm& vm = VM(t);
+    RClass* c = Of(t, ArgRef(a, 0));
+    bool publicOnly = a[1] & 1;
+    RClass* ctorClass = vm.Class("java/lang/reflect/Constructor");
+    JMethod* init = vm.Method("java/lang/reflect/Constructor", "<init>",
+                              "(Ljava/lang/Class;[Ljava/lang/Class;[Ljava/lang/Class;IILjava/lang/String;[B[B)V");
+    std::vector<u32> slots;
+    if (!c->isArray && !c->isPrimitive && !c->jc->IsInterface())
+        for (u32 i = 0; i < c->jc->methods.size(); ++i) {
+            JMethod& m = c->jc->methods[i];
+            if (vm.Sym().Str(m.name) == "<init>" && (!publicOnly || (m.access & AccPublic)))
+                slots.push_back(i);
+        }
+    RootScope roots(t);
+    auto* arr = static_cast<Array*>(roots(vm.NewArray(t, vm.ArrayClass(ctorClass), i32(slots.size()))));
+    if (!arr)
+        return 0;
+    for (usize i = 0; i < slots.size(); ++i) {
+        JMethod& m = c->jc->methods[slots[i]];
+        RootScope inner(t);
+        Object* o = inner(vm.New(t, ctorClass));
+        Object* ptypes = inner(ClassArray(t, ParamClasses(t, vm.Sym().Str(m.desc))));
+        Object* exc = inner(ClassArray(t, Exceptions(t, &m)));
+        Object* sig = inner(m.info ? SignatureString(t, m.info->signature) : nullptr);
+        Object* ann = inner(m.info ? ByteArray(t, m.info->annotations) : nullptr);
+        Object* pann = inner(m.info ? ByteArray(t, m.info->parameterAnnotations) : nullptr);
+        u64 args[] = {Ret(o),   a[0],     Ret(ptypes), Ret(exc), u64(i64(MethodModifiers(m))), u64(slots[i]),
+                      Ret(sig), Ret(ann), Ret(pann)};
+        vm.Call(t, init, args, 9);
+        if (t.exception)
+            return 0;
+        arr->Elements<Object*>()[i] = o;
+    }
+    return Ret(arr);
+}
+
+u64 GetDeclaredClasses0(VmThread& t, const u64* a) {
+    RClass* c = Of(t, ArgRef(a, 0));
+    std::vector<JClass*> list;
+    if (c->jc->file)
+        for (const InnerClass& ic : c->jc->file->innerClasses)
+            if (ic.outer == c->jc->name && ic.inner.id)
+                if (JClass* k = VM(t).U().Lookup(ic.inner))
+                    list.push_back(k);
+    return Ret(ClassArray(t, list));
+}
+
+u64 IsRecord0(VmThread& t, const u64* a) {
+    RClass* c = Of(t, ArgRef(a, 0));
+    return c->jc->file && c->jc->file->isRecord;
+}
+
+u64 GetNestHost0(VmThread& t, const u64* a) {
+    RClass* c = Of(t, ArgRef(a, 0));
+    if (c->jc->file && c->jc->file->nestHost.id)
+        if (JClass* h = VM(t).U().Lookup(c->jc->file->nestHost))
+            return Ret(MirrorOf(t, h));
+    return a[0];
+}
+
+u64 GetPermittedSubclasses0(VmThread& t, const u64* a) {
+    RClass* c = Of(t, ArgRef(a, 0));
+    if (!c->jc->file || c->jc->file->permittedSubclasses.empty())
+        return 0;
+    std::vector<JClass*> list;
+    for (Symbol s : c->jc->file->permittedSubclasses)
+        if (JClass* k = VM(t).U().Lookup(s))
+            list.push_back(k);
+    return Ret(ClassArray(t, list));
+}
+
+u64 GetClassFileVersion0(VmThread& t, const u64* a) {
+    const ClassFile* f = Of(t, ArgRef(a, 0))->jc->file;
+    return f ? RetInt(i32(u32(f->minor) << 16 | f->major)) : RetInt(52);
+}
+
+u64 GetClassAccessFlagsRaw0(VmThread& t, const u64* a) { return RetInt(Of(t, ArgRef(a, 0))->jc->access); }
+
+u64 ForName0(VmThread& t, const u64* a) {
+    Vm& vm = VM(t);
+    Object* nameObj = ArgRef(a, 0);
+    if (!nameObj)
+        return Throw(t, "java/lang/NullPointerException");
+    std::string name = Utf8(t, nameObj);
+    std::string internal = name;
+    std::replace(internal.begin(), internal.end(), '.', '/');
+    JClass* c = nullptr;
+    if (name.find('/') == std::string::npos && !internal.empty())
+        c = internal[0] == '[' ? vm.U().FromDescriptor(internal) : vm.U().Lookup(internal);
+    if (!c || c->isPrimitive)
+        return Throw(t, "java/lang/ClassNotFoundException", name);
+    RClass* rc = vm.Class(c);
+    if ((a[1] & 1) && !vm.Initialize(t, rc))
+        return 0;
+    return Ret(vm.Mirror(t, rc));
+}
+
+// jdk.internal.reflect.ConstantPool
+
+const ConstantPool* PoolOf(VmThread& t, Object* oop) {
+    RClass* c = Of(t, oop);
+    return c && c->jc->file ? &c->jc->file->pool : nullptr;
+}
+
+u64 CpGetSize(VmThread& t, const u64* a) { return RetInt(PoolOf(t, ArgRef(a, 1))->Count()); }
+u64 CpGetUtf8At(VmThread& t, const u64* a) {
+    return Ret(Str(t, VM(t).Sym().Str(PoolOf(t, ArgRef(a, 1))->Utf8(u16(a[2])))));
+}
+u64 CpGetIntAt(VmThread& t, const u64* a) { return RetInt(PoolOf(t, ArgRef(a, 1))->Int(u16(a[2]))); }
+u64 CpGetLongAt(VmThread& t, const u64* a) { return RetLong(PoolOf(t, ArgRef(a, 1))->Long(u16(a[2]))); }
+u64 CpGetFloatAt(VmThread& t, const u64* a) {
+    return u64(std::bit_cast<u32>(PoolOf(t, ArgRef(a, 1))->Float(u16(a[2]))));
+}
+u64 CpGetDoubleAt(VmThread& t, const u64* a) { return std::bit_cast<u64>(PoolOf(t, ArgRef(a, 1))->Double(u16(a[2]))); }
+u64 CpGetStringAt(VmThread& t, const u64* a) {
+    return Ret(Str(t, VM(t).Sym().Str(PoolOf(t, ArgRef(a, 1))->String(u16(a[2])))));
+}
+u64 CpGetClassAt(VmThread& t, const u64* a) {
+    JClass* c = VM(t).U().Lookup(PoolOf(t, ArgRef(a, 1))->ClassName(u16(a[2])));
+    return c ? Ret(MirrorOf(t, c)) : Throw(t, "java/lang/NoClassDefFoundError");
+}
+u64 CpGetTagAt(VmThread& t, const u64* a) { return RetInt(i32(PoolOf(t, ArgRef(a, 1))->Tag(u16(a[2])))); }
+
+// Boxing
+
+struct BoxInfo {
+    const char* cls;
+    const char* desc;
+};
+
+BoxInfo BoxOf(BasicType bt) {
+    switch (bt) {
+    case BasicType::Boolean:
+        return {"java/lang/Boolean", "(Z)Ljava/lang/Boolean;"};
+    case BasicType::Byte:
+        return {"java/lang/Byte", "(B)Ljava/lang/Byte;"};
+    case BasicType::Char:
+        return {"java/lang/Character", "(C)Ljava/lang/Character;"};
+    case BasicType::Short:
+        return {"java/lang/Short", "(S)Ljava/lang/Short;"};
+    case BasicType::Int:
+        return {"java/lang/Integer", "(I)Ljava/lang/Integer;"};
+    case BasicType::Long:
+        return {"java/lang/Long", "(J)Ljava/lang/Long;"};
+    case BasicType::Float:
+        return {"java/lang/Float", "(F)Ljava/lang/Float;"};
+    default:
+        return {"java/lang/Double", "(D)Ljava/lang/Double;"};
+    }
+}
+
+u64 Canonical(BasicType bt, u64 raw) {
+    switch (bt) {
+    case BasicType::Boolean:
+        return raw & 1;
+    case BasicType::Byte:
+        return u64(i64(i8(raw)));
+    case BasicType::Char:
+        return u16(raw);
+    case BasicType::Short:
+        return u64(i64(i16(raw)));
+    case BasicType::Int:
+        return u64(i64(i32(raw)));
+    case BasicType::Float:
+        return u32(raw);
+    default:
+        return raw;
+    }
+}
+
+BasicType BoxedType(Object* o) {
+    std::string_view n = o->klass->Name();
+    if (n == "java/lang/Boolean")
+        return BasicType::Boolean;
+    if (n == "java/lang/Byte")
+        return BasicType::Byte;
+    if (n == "java/lang/Character")
+        return BasicType::Char;
+    if (n == "java/lang/Short")
+        return BasicType::Short;
+    if (n == "java/lang/Integer")
+        return BasicType::Int;
+    if (n == "java/lang/Long")
+        return BasicType::Long;
+    if (n == "java/lang/Float")
+        return BasicType::Float;
+    if (n == "java/lang/Double")
+        return BasicType::Double;
+    return BasicType::Void;
+}
+
+int WideningRank(BasicType b) {
+    switch (b) {
+    case BasicType::Byte:
+        return 1;
+    case BasicType::Short:
+    case BasicType::Char:
+        return 2;
+    case BasicType::Int:
+        return 3;
+    case BasicType::Long:
+        return 4;
+    case BasicType::Float:
+        return 5;
+    case BasicType::Double:
+        return 6;
+    default:
+        return 0;
+    }
+}
+
+} // namespace
+
+Object* BoxValue(VmThread& t, BasicType bt, u64 v) {
+    if (bt == BasicType::Void)
+        return nullptr;
+    if (IsReference(bt))
+        return reinterpret_cast<Object*>(v);
+    BoxInfo b = BoxOf(bt);
+    u64 arg = Canonical(bt, v);
+    return reinterpret_cast<Object*>(VM(t).Call(t, VM(t).Method(b.cls, "valueOf", b.desc), &arg, 1));
+}
+
+// Unboxes o and applies a widening primitive conversion to want.
+bool UnboxValue(VmThread& t, Object* o, BasicType want, u64& out) {
+    if (!o)
+        return false;
+    BasicType have = BoxedType(o);
+    if (have == BasicType::Void)
+        return false;
+    u64 raw = 0;
+    std::memcpy(&raw, reinterpret_cast<u8*>(o) + Off(t, o->klass->Name(), "value"), BasicTypeSize(have));
+    raw = Canonical(have, raw);
+    if (have == want) {
+        out = raw;
+        return true;
+    }
+    if (have == BasicType::Boolean || want == BasicType::Boolean || want == BasicType::Char ||
+        WideningRank(want) <= WideningRank(have) || (have == BasicType::Char && want == BasicType::Short))
+        return false;
+    bool isFloat = have == BasicType::Float || have == BasicType::Double;
+    f64 d = have == BasicType::Float ? f64(std::bit_cast<f32>(u32(raw))) : std::bit_cast<f64>(raw);
+    i64 l = isFloat ? 0 : i64(raw);
+    switch (want) {
+    case BasicType::Short:
+    case BasicType::Int:
+    case BasicType::Long:
+        out = u64(l);
+        return true;
+    case BasicType::Float:
+        out = std::bit_cast<u32>(isFloat ? f32(d) : f32(l));
+        return true;
+    case BasicType::Double:
+        out = std::bit_cast<u64>(isFloat ? d : f64(l));
+        return true;
+    default:
+        return false;
+    }
+}
+
+namespace {
+
+// java.lang.reflect.Array
+
+Array* CheckArray(VmThread& t, Object* o) {
+    if (!o) {
+        Throw(t, "java/lang/NullPointerException");
+        return nullptr;
+    }
+    if (!o->klass->isArray) {
+        Throw(t, "java/lang/IllegalArgumentException", "Argument is not an array");
+        return nullptr;
+    }
+    return static_cast<Array*>(o);
+}
+
+u64 ArrayGetLength(VmThread& t, const u64* a) {
+    Array* arr = CheckArray(t, ArgRef(a, 0));
+    return arr ? RetInt(arr->length) : 0;
+}
+
+u64 ArrayGet(VmThread& t, const u64* a) {
+    Array* arr = CheckArray(t, ArgRef(a, 0));
+    if (!arr)
+        return 0;
+    i32 i = ArgInt(a, 1);
+    if (u32(i) >= u32(arr->length))
+        return Throw(t, "java/lang/ArrayIndexOutOfBoundsException");
+    BasicType bt = arr->klass->elemType;
+    if (bt == BasicType::Object)
+        return Ret(arr->Elements<Object*>()[i]);
+    u64 raw = 0;
+    std::memcpy(&raw, arr->Data() + (usize(i) << arr->klass->elemShift), usize(1) << arr->klass->elemShift);
+    return Ret(BoxValue(t, bt, raw));
+}
+
+u64 ArraySet(VmThread& t, const u64* a) {
+    Array* arr = CheckArray(t, ArgRef(a, 0));
+    if (!arr)
+        return 0;
+    i32 i = ArgInt(a, 1);
+    if (u32(i) >= u32(arr->length))
+        return Throw(t, "java/lang/ArrayIndexOutOfBoundsException");
+    BasicType bt = arr->klass->elemType;
+    Object* v = ArgRef(a, 2);
+    if (bt == BasicType::Object) {
+        if (v && !VM(t).IsAssignable(v->klass, arr->klass->component))
+            return Throw(t, "java/lang/IllegalArgumentException", "array element type mismatch");
+        arr->Elements<Object*>()[i] = v;
+        return 0;
+    }
+    u64 raw;
+    if (!UnboxValue(t, v, bt, raw))
+        return Throw(t, "java/lang/IllegalArgumentException", "argument type mismatch");
+    std::memcpy(arr->Data() + (usize(i) << arr->klass->elemShift), &raw, usize(1) << arr->klass->elemShift);
+    return 0;
+}
+
+u64 NewArray(VmThread& t, const u64* a) {
+    RClass* c = Of(t, ArgRef(a, 0));
+    if (!c)
+        return Throw(t, "java/lang/NullPointerException");
+    if (c->isPrimitive && c->jc->elementType == BasicType::Void)
+        return Throw(t, "java/lang/IllegalArgumentException");
+    return Ret(VM(t).NewArray(t, VM(t).ArrayClass(c), ArgInt(a, 1)));
+}
+
+u64 MultiNewArray(VmThread& t, const u64* a) {
+    RClass* c = Of(t, ArgRef(a, 0));
+    auto* dims = static_cast<Array*>(ArgRef(a, 1));
+    std::vector<i32> d(dims->Elements<i32>(), dims->Elements<i32>() + dims->length);
+    RClass* ac = c;
+    for (usize i = 0; i < d.size(); ++i)
+        ac = VM(t).ArrayClass(ac);
+    return Ret(VM(t).Native().NewMultiArray(t, ac, d));
+}
+
+// Reflective member access: Rift substitutes these for the method-handle based accessors.
+
+JField* FieldOf(VmThread& t, Object* field) {
+    RClass* c = Of(t, field->At<Object*>(Off(t, "java/lang/reflect/Field", "clazz")));
+    i32 slot = field->At<i32>(Off(t, "java/lang/reflect/Field", "slot"));
+    return &c->jc->fields[slot];
+}
+
+u8* FieldAddress(VmThread& t, JField* f, Object* target) {
+    Vm& vm = VM(t);
+    if (f->IsStatic()) {
+        if (!vm.Initialize(t, vm.Class(f->owner)))
+            return nullptr;
+        return vm.StaticAddress(f);
+    }
+    if (!target) {
+        Throw(t, "java/lang/NullPointerException", "Cannot get field of null object");
+        return nullptr;
+    }
+    if (!vm.IsAssignable(target->klass, vm.Class(f->owner))) {
+        Throw(t, "java/lang/IllegalArgumentException",
+              std::format("Can not get field {} on {}", vm.Sym().Str(f->name), target->klass->Name()));
+        return nullptr;
+    }
+    return reinterpret_cast<u8*>(target) + vm.FieldOffset(f);
+}
+
+u64 ReadField(JField* f, u8* p) {
+    u64 raw = 0;
+    std::memcpy(&raw, p, IsReference(f->type) ? 8 : BasicTypeSize(f->type));
+    return Canonical(f->type, raw);
+}
+
+u64 FieldGet(VmThread& t, const u64* a) {
+    JField* f = FieldOf(t, ArgRef(a, 0));
+    u8* p = FieldAddress(t, f, ArgRef(a, 1));
+    return p ? Ret(BoxValue(t, f->type, ReadField(f, p))) : 0;
+}
+
+template <BasicType Want> u64 FieldGetPrimitive(VmThread& t, const u64* a) {
+    JField* f = FieldOf(t, ArgRef(a, 0));
+    u8* p = FieldAddress(t, f, ArgRef(a, 1));
+    if (!p)
+        return 0;
+    if (IsReference(f->type))
+        return Throw(t, "java/lang/IllegalArgumentException", "field is not primitive");
+    RootScope roots(t);
+    Object* boxed = roots(BoxValue(t, f->type, ReadField(f, p)));
+    u64 out;
+    if (!UnboxValue(t, boxed, Want, out))
+        return Throw(t, "java/lang/IllegalArgumentException", "field type mismatch");
+    return out;
+}
+
+u64 FieldSet(VmThread& t, const u64* a) {
+    JField* f = FieldOf(t, ArgRef(a, 0));
+    u8* p = FieldAddress(t, f, ArgRef(a, 1));
+    if (!p)
+        return 0;
+    Object* v = ArgRef(a, 2);
+    if (IsReference(f->type)) {
+        RClass* ft = VM(t).Class(ClassFromDesc(t, VM(t).Sym().Str(f->desc)));
+        if (v && ft && !VM(t).IsAssignable(v->klass, ft))
+            return Throw(t, "java/lang/IllegalArgumentException",
+                         "Can not set field to " + std::string(v->klass->Name()));
+        *reinterpret_cast<Object**>(p) = v;
+        return 0;
+    }
+    u64 raw;
+    if (!UnboxValue(t, v, f->type, raw))
+        return Throw(t, "java/lang/IllegalArgumentException", "Can not set primitive field");
+    std::memcpy(p, &raw, BasicTypeSize(f->type));
+    return 0;
+}
+
+template <BasicType Have> u64 FieldSetPrimitive(VmThread& t, const u64* a) {
+    RootScope roots(t);
+    Object* boxed = roots(BoxValue(t, Have, a[2]));
+    u64 args[] = {a[0], a[1], Ret(boxed)};
+    return FieldSet(t, args);
+}
+
+JMethod* MethodOf(VmThread& t, Object* m, std::string_view cls) {
+    RClass* c = Of(t, m->At<Object*>(Off(t, cls, "clazz")));
+    i32 slot = m->At<i32>(Off(t, cls, "slot"));
+    return &c->jc->methods[slot];
+}
+
+bool UnpackArgs(VmThread& t, JMethod* m, Array* args, std::vector<u64>& out) {
+    Vm& vm = VM(t);
+    MethodDescIterator it(vm.Sym().Str(m->desc));
+    TypeDesc td;
+    i32 i = 0;
+    i32 n = args ? args->length : 0;
+    while (it.Next(td)) {
+        if (i >= n) {
+            Throw(t, "java/lang/IllegalArgumentException", "wrong number of arguments");
+            return false;
+        }
+        Object* v = args->Elements<Object*>()[i++];
+        if (IsReference(td.type)) {
+            RClass* pc = vm.Class(ClassFromDesc(t, td.text));
+            if (v && pc && !vm.IsAssignable(v->klass, pc)) {
+                Throw(t, "java/lang/IllegalArgumentException", "argument type mismatch");
+                return false;
+            }
+            out.push_back(Ret(v));
+        } else {
+            u64 raw;
+            if (!UnboxValue(t, v, td.type, raw)) {
+                Throw(t, "java/lang/IllegalArgumentException", "argument type mismatch");
+                return false;
+            }
+            out.push_back(raw);
+        }
+    }
+    if (i != n) {
+        Throw(t, "java/lang/IllegalArgumentException", "wrong number of arguments");
+        return false;
+    }
+    return true;
+}
+
+void WrapInvocationException(VmThread& t) {
+    Object* cause = t.exception;
+    t.exception = nullptr;
+    Vm& vm = VM(t);
+    RootScope roots(t);
+    roots(cause);
+    RClass* ite = vm.Class("java/lang/reflect/InvocationTargetException");
+    if (!vm.Initialize(t, ite))
+        return;
+    Object* e = roots(vm.New(t, ite));
+    vm.Call(t, vm.Method("java/lang/reflect/InvocationTargetException", "<init>", "(Ljava/lang/Throwable;)V"),
+            {Ret(e), Ret(cause)});
+    if (!t.exception)
+        t.exception = e;
+}
+
+u64 MethodInvoke(VmThread& t, const u64* a) {
+    Vm& vm = VM(t);
+    JMethod* m = MethodOf(t, ArgRef(a, 0), "java/lang/reflect/Method");
+    Object* target = ArgRef(a, 1);
+    std::vector<u64> args;
+    RClass* owner = vm.Class(m->owner);
+    if (!m->IsStatic()) {
+        if (!target)
+            return Throw(t, "java/lang/NullPointerException");
+        if (!vm.IsAssignable(target->klass, owner))
+            return Throw(t, "java/lang/IllegalArgumentException", "object is not an instance of declaring class");
+        args.push_back(Ret(target));
+    } else if (!vm.Initialize(t, owner)) {
+        return 0;
+    }
+    if (!UnpackArgs(t, m, static_cast<Array*>(ArgRef(a, 2)), args))
+        return 0;
+    JMethod* callee = m;
+    if (!m->IsStatic() && !m->IsPrivate())
+        callee = vm.Dispatch(target->klass, m);
+    if (!callee)
+        return Throw(t, "java/lang/AbstractMethodError");
+    u64 r = vm.Call(t, callee, args.data(), u32(args.size()));
+    if (t.exception) {
+        WrapInvocationException(t);
+        return 0;
+    }
+    return Ret(BoxValue(t, m->returnType, r));
+}
+
+u64 ConstructorNewInstance(VmThread& t, const u64* a) {
+    Vm& vm = VM(t);
+    JMethod* m = MethodOf(t, ArgRef(a, 0), "java/lang/reflect/Constructor");
+    RClass* c = vm.Class(m->owner);
+    if (c->jc->IsAbstract())
+        return Throw(t, "java/lang/InstantiationException", c->Name());
+    if (!vm.Initialize(t, c))
+        return 0;
+    RootScope roots(t);
+    Object* o = roots(vm.New(t, c));
+    std::vector<u64> args{Ret(o)};
+    if (!UnpackArgs(t, m, static_cast<Array*>(ArgRef(a, 1)), args))
+        return 0;
+    vm.Call(t, m, args.data(), u32(args.size()));
+    if (t.exception) {
+        WrapInvocationException(t);
+        return 0;
+    }
+    return Ret(o);
+}
+
+} // namespace
+
+void RegisterReflectNatives(Natives& n) {
+    constexpr std::string_view C = "java/lang/Class";
+    n.Register(C, "registerNatives", "()V", Noop);
+    n.Register(C, "forName0", "",
+               ForName0);
+    n.Register(C, "isInstance", "(Ljava/lang/Object;)Z", IsInstance);
+    n.Register(C, "isAssignableFrom", "(Ljava/lang/Class;)Z", IsAssignableFrom);
+    n.Register(C, "initClassName", "()Ljava/lang/String;", InitClassName);
+    n.Register(C, "getSuperclass", "()Ljava/lang/Class;", GetSuperclass);
+    n.Register(C, "getInterfaces0", "()[Ljava/lang/Class;", GetInterfaces0);
+    n.Register(C, "getEnclosingMethod0", "()[Ljava/lang/Object;", GetEnclosingMethod0);
+    n.Register(C, "getDeclaringClass0", "()Ljava/lang/Class;", GetDeclaringClass0);
+    n.Register(C, "getSimpleBinaryName0", "()Ljava/lang/String;", GetSimpleBinaryName0);
+    n.Register(C, "getPrimitiveClass", "(Ljava/lang/String;)Ljava/lang/Class;", GetPrimitiveClass);
+    n.Register(C, "getGenericSignature0", "()Ljava/lang/String;", GetGenericSignature0);
+    n.Register(C, "getRawAnnotations", "()[B", GetRawAnnotations);
+    n.Register(C, "getRawTypeAnnotations", "()[B", GetRawTypeAnnotations);
+    n.Register(C, "getConstantPool", "()Ljdk/internal/reflect/ConstantPool;", GetConstantPool);
+    n.Register(C, "getDeclaredFields0", "(Z)[Ljava/lang/reflect/Field;", GetDeclaredFields0);
+    n.Register(C, "getDeclaredMethods0", "(Z)[Ljava/lang/reflect/Method;", GetDeclaredMethods0);
+    n.Register(C, "getDeclaredConstructors0", "(Z)[Ljava/lang/reflect/Constructor;", GetDeclaredConstructors0);
+    n.Register(C, "getDeclaredClasses0", "()[Ljava/lang/Class;", GetDeclaredClasses0);
+    n.Register(C, "getRecordComponents0", "()[Ljava/lang/reflect/RecordComponent;", Null);
+    n.Register(C, "isRecord0", "()Z", IsRecord0);
+    n.Register(C, "desiredAssertionStatus0", "(Ljava/lang/Class;)Z", False);
+    n.Register(C, "getNestHost0", "()Ljava/lang/Class;", GetNestHost0);
+    n.Register(C, "getNestMembers0", "()[Ljava/lang/Class;", Null);
+    n.Register(C, "isHidden", "()Z", False);
+    n.Register(C, "getPermittedSubclasses0", "()[Ljava/lang/Class;", GetPermittedSubclasses0);
+    n.Register(C, "getClassFileVersion0", "()I", GetClassFileVersion0);
+    n.Register(C, "getClassAccessFlagsRaw0", "()I", GetClassAccessFlagsRaw0);
+
+    constexpr std::string_view P = "jdk/internal/reflect/ConstantPool";
+    n.Register(P, "getSize0", "(Ljava/lang/Object;)I", CpGetSize);
+    n.Register(P, "getUTF8At0", "(Ljava/lang/Object;I)Ljava/lang/String;", CpGetUtf8At);
+    n.Register(P, "getIntAt0", "(Ljava/lang/Object;I)I", CpGetIntAt);
+    n.Register(P, "getLongAt0", "(Ljava/lang/Object;I)J", CpGetLongAt);
+    n.Register(P, "getFloatAt0", "(Ljava/lang/Object;I)F", CpGetFloatAt);
+    n.Register(P, "getDoubleAt0", "(Ljava/lang/Object;I)D", CpGetDoubleAt);
+    n.Register(P, "getStringAt0", "(Ljava/lang/Object;I)Ljava/lang/String;", CpGetStringAt);
+    n.Register(P, "getClassAt0", "(Ljava/lang/Object;I)Ljava/lang/Class;", CpGetClassAt);
+    n.Register(P, "getTagAt0", "(Ljava/lang/Object;I)B", CpGetTagAt);
+
+    constexpr std::string_view A = "java/lang/reflect/Array";
+    n.Register(A, "getLength", "(Ljava/lang/Object;)I", ArrayGetLength);
+    n.Register(A, "get", "(Ljava/lang/Object;I)Ljava/lang/Object;", ArrayGet);
+    n.Register(A, "set", "(Ljava/lang/Object;ILjava/lang/Object;)V", ArraySet);
+    n.Register(A, "newArray", "(Ljava/lang/Class;I)Ljava/lang/Object;", NewArray);
+    n.Register(A, "multiNewArray", "(Ljava/lang/Class;[I)Ljava/lang/Object;", MultiNewArray);
+
+    constexpr std::string_view F = "java/lang/reflect/Field";
+    n.Register(F, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", FieldGet);
+    n.Register(F, "getBoolean", "(Ljava/lang/Object;)Z", FieldGetPrimitive<BasicType::Boolean>);
+    n.Register(F, "getByte", "(Ljava/lang/Object;)B", FieldGetPrimitive<BasicType::Byte>);
+    n.Register(F, "getChar", "(Ljava/lang/Object;)C", FieldGetPrimitive<BasicType::Char>);
+    n.Register(F, "getShort", "(Ljava/lang/Object;)S", FieldGetPrimitive<BasicType::Short>);
+    n.Register(F, "getInt", "(Ljava/lang/Object;)I", FieldGetPrimitive<BasicType::Int>);
+    n.Register(F, "getLong", "(Ljava/lang/Object;)J", FieldGetPrimitive<BasicType::Long>);
+    n.Register(F, "getFloat", "(Ljava/lang/Object;)F", FieldGetPrimitive<BasicType::Float>);
+    n.Register(F, "getDouble", "(Ljava/lang/Object;)D", FieldGetPrimitive<BasicType::Double>);
+    n.Register(F, "set", "(Ljava/lang/Object;Ljava/lang/Object;)V", FieldSet);
+    n.Register(F, "setBoolean", "(Ljava/lang/Object;Z)V", FieldSetPrimitive<BasicType::Boolean>);
+    n.Register(F, "setByte", "(Ljava/lang/Object;B)V", FieldSetPrimitive<BasicType::Byte>);
+    n.Register(F, "setChar", "(Ljava/lang/Object;C)V", FieldSetPrimitive<BasicType::Char>);
+    n.Register(F, "setShort", "(Ljava/lang/Object;S)V", FieldSetPrimitive<BasicType::Short>);
+    n.Register(F, "setInt", "(Ljava/lang/Object;I)V", FieldSetPrimitive<BasicType::Int>);
+    n.Register(F, "setLong", "(Ljava/lang/Object;J)V", FieldSetPrimitive<BasicType::Long>);
+    n.Register(F, "setFloat", "(Ljava/lang/Object;F)V", FieldSetPrimitive<BasicType::Float>);
+    n.Register(F, "setDouble", "(Ljava/lang/Object;D)V", FieldSetPrimitive<BasicType::Double>);
+    n.Register("jdk/internal/reflect/DirectMethodHandleAccessor$NativeAccessor", "invoke0",
+               "(Ljava/lang/reflect/Method;Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;", MethodInvoke);
+    n.Register("jdk/internal/reflect/DirectConstructorHandleAccessor$NativeAccessor", "newInstance0",
+               "(Ljava/lang/reflect/Constructor;[Ljava/lang/Object;)Ljava/lang/Object;", ConstructorNewInstance);
+}
+
+} // namespace Rift::Runtime

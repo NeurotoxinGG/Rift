@@ -1,0 +1,151 @@
+#include "Rift/Runtime/Natives.h"
+
+#include "Rift/Runtime/Interpreter.h"
+
+#include <cstdio>
+#include <format>
+
+namespace Rift::Runtime {
+
+Natives::Natives(Vm& vm) : m_vm(vm) {
+    RegisterLangNatives(*this);
+    RegisterUnsafeNatives(*this);
+    RegisterIoNatives(*this);
+    RegisterMiscNatives(*this);
+    RegisterReflectNatives(*this);
+    RegisterZipNatives(*this);
+}
+
+Natives::~Natives() = default;
+
+void Natives::Register(std::string_view owner, std::string_view name, std::string_view desc, NativeFn fn) {
+    m_registry[std::format("{}.{}{}", owner, name, desc)] = fn;
+}
+
+NativeFn Natives::Find(JMethod* m) {
+    if (m_resolved.size() <= m->id) {
+        m_resolved.resize(usize(m->id) + 4096, 0);
+        m_byMethod.resize(usize(m->id) + 4096, nullptr);
+    }
+    if (m_resolved[m->id])
+        return m_byMethod[m->id];
+    m_resolved[m->id] = 1;
+    SymbolTable& sym = m_vm.Sym();
+    std::string key = std::format("{}.{}", sym.Str(m->owner->name), sym.Str(m->name));
+    auto it = m_registry.find(key + std::string(sym.Str(m->desc)));
+    if (it == m_registry.end())
+        it = m_registry.find(key);
+    NativeFn fn = it == m_registry.end() ? nullptr : it->second;
+    m_byMethod[m->id] = fn;
+    return fn;
+}
+
+u64 Natives::CallUnbound(VmThread& t, JMethod* m, const u64* args, u32 argc) {
+    SymbolTable& sym = m_vm.Sym();
+    std::string name = std::format("{}.{}{}", sym.Str(m->owner->name), sym.Str(m->name), sym.Str(m->desc));
+    if (u64 r; CallJni(t, m, args, argc, r))
+        return r;
+    if (t.exception)
+        return 0;
+    if (m_reportedMissing.insert(name).second && m_vm.Tracing())
+        std::fprintf(stderr, "rift: missing native %s\n", name.c_str());
+    m_vm.Throw(t, "java/lang/UnsatisfiedLinkError", name);
+    return 0;
+}
+
+u64 Natives::ResolveConstant(VmThread& t, JMethod*, HIR::Op, u64) {
+    m_vm.Throw(t, "java/lang/UnsupportedOperationException", "method handle constants");
+    return 0;
+}
+
+Object* Natives::NewMultiArray(VmThread& t, RClass* c, std::span<const i32> dims) {
+    for (i32 d : dims)
+        if (d < 0) {
+            m_vm.Throw(t, "java/lang/NegativeArraySizeException", std::to_string(d));
+            return nullptr;
+        }
+    RootScope roots(t);
+    Array* a = static_cast<Array*>(roots(m_vm.NewArray(t, c, dims[0])));
+    if (!a || dims.size() == 1)
+        return a;
+    for (i32 i = 0; i < dims[0]; ++i) {
+        Object* sub = NewMultiArray(t, c->component, dims.subspan(1));
+        if (!sub)
+            return nullptr;
+        a->Elements<Object*>()[i] = sub;
+    }
+    return a;
+}
+
+void Natives::ForEachRoot(const std::function<void(Object*&)>& f) {
+    for (Object*& o : m_globalRefs)
+        if (o)
+            f(o);
+}
+
+bool Natives::IsDaemon(Vm& vm, Object* javaThread) {
+    static JField* holder = nullptr;
+    static JField* daemon = nullptr;
+    if (!holder) {
+        holder = vm.FindField(vm.wk.thread->jc, "holder");
+        daemon = vm.FindField(vm.U().Lookup("java/lang/Thread$FieldHolder"), "daemon");
+    }
+    if (!holder || !daemon)
+        return false;
+    Object* h = javaThread->At<Object*>(vm.FieldOffset(holder));
+    return h && h->At<u8>(vm.FieldOffset(daemon));
+}
+
+void Natives::FillInStackTrace(VmThread& t, Object* throwable) {
+    static JField* backtrace = nullptr;
+    static JField* depth = nullptr;
+    if (!backtrace) {
+        backtrace = m_vm.FindField(m_vm.U().Lookup("java/lang/Throwable"), "backtrace");
+        depth = m_vm.FindField(m_vm.U().Lookup("java/lang/Throwable"), "depth");
+    }
+    std::vector<i64> frames;
+    bool skipping = true;
+    for (Frame* f = t.top; f; f = f->parent) {
+        JMethod* m = f->code->method;
+        if (skipping) {
+            std::string_view name = m_vm.Sym().Str(m->name);
+            if (name == "fillInStackTrace" || (name == "<init>" && m_vm.IsInstance(throwable, m_vm.Class(m->owner))))
+                continue;
+            skipping = false;
+        }
+        frames.push_back(i64(m->id) << 32 | f->code->insns[f->pc].bci);
+    }
+    RClass* longArray = m_vm.ArrayClass(m_vm.PrimitiveClass(BasicType::Long));
+    RootScope roots(t);
+    roots(throwable);
+    Array* a = m_vm.NewArray(t, longArray, i32(frames.size()));
+    if (!a)
+        return;
+    std::memcpy(a->Data(), frames.data(), frames.size() * 8);
+    throwable->At<Object*>(m_vm.FieldOffset(backtrace)) = a;
+    if (depth)
+        throwable->At<i32>(m_vm.FieldOffset(depth)) = i32(frames.size());
+}
+
+void Natives::PrintBacktrace(VmThread&, Object* throwable) {
+    JField* backtrace = m_vm.FindField(m_vm.U().Lookup("java/lang/Throwable"), "backtrace");
+    auto* a = throwable->At<Array*>(m_vm.FieldOffset(backtrace));
+    if (!a || !a->klass->isArray || a->klass->elemType != BasicType::Long)
+        return;
+    std::vector<JMethod*> methods(m_vm.U().MethodCount() + 1, nullptr);
+    for (JClass* c : m_vm.U().Classes())
+        for (JMethod& m : c->methods)
+            if (m.id < methods.size())
+                methods[m.id] = &m;
+    for (i32 i = 0; i < a->length; ++i) {
+        i64 e = a->Elements<i64>()[i];
+        u32 id = u32(e >> 32), bci = u32(e);
+        JMethod* m = id < methods.size() ? methods[id] : nullptr;
+        if (m)
+            std::fprintf(stderr, "    at %s.%s%s @%u\n", std::string(m_vm.Sym().Str(m->owner->name)).c_str(),
+                         std::string(m_vm.Sym().Str(m->name)).c_str(), std::string(m_vm.Sym().Str(m->desc)).c_str(),
+                         bci);
+    }
+}
+
+} // namespace Rift::Runtime
