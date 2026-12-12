@@ -1,0 +1,893 @@
+#include "Rift/Runtime/Vm.h"
+
+#include "Rift/ClassFile/ClassPath.h"
+#include "Rift/Runtime/Heap.h"
+#include "Rift/Runtime/Interpreter.h"
+#include "Rift/Runtime/Natives.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <format>
+#include <thread>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <process.h>
+#include <windows.h>
+#endif
+
+namespace Rift::Runtime {
+
+std::string_view RClass::Name() const { return CurrentThread ? CurrentThread->vm->Sym().Str(jc->name) : "?"; }
+
+namespace {
+
+u32 FieldSize(BasicType t) { return IsReference(t) ? 8 : BasicTypeSize(t); }
+
+std::u16string DecodeUtf8(std::string_view s) {
+    std::u16string out;
+    out.reserve(s.size());
+    for (usize i = 0; i < s.size();) {
+        u8 c = u8(s[i]);
+        if (c < 0x80) {
+            out.push_back(c);
+            ++i;
+        } else if ((c & 0xe0) == 0xc0 && i + 1 < s.size()) {
+            out.push_back(char16_t(((c & 0x1f) << 6) | (u8(s[i + 1]) & 0x3f)));
+            i += 2;
+        } else if ((c & 0xf0) == 0xe0 && i + 2 < s.size()) {
+            out.push_back(char16_t(((c & 0x0f) << 12) | ((u8(s[i + 1]) & 0x3f) << 6) | (u8(s[i + 2]) & 0x3f)));
+            i += 3;
+        } else if ((c & 0xf8) == 0xf0 && i + 3 < s.size()) {
+            u32 cp = ((c & 0x07) << 18) | ((u8(s[i + 1]) & 0x3f) << 12) | ((u8(s[i + 2]) & 0x3f) << 6) |
+                     (u8(s[i + 3]) & 0x3f);
+            cp -= 0x10000;
+            out.push_back(char16_t(0xd800 + (cp >> 10)));
+            out.push_back(char16_t(0xdc00 + (cp & 0x3ff)));
+            i += 4;
+        } else {
+            out.push_back(0xfffd);
+            ++i;
+        }
+    }
+    return out;
+}
+
+std::string EncodeUtf8(std::u16string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (usize i = 0; i < s.size(); ++i) {
+        u32 c = s[i];
+        if (c >= 0xd800 && c < 0xdc00 && i + 1 < s.size() && s[i + 1] >= 0xdc00 && s[i + 1] < 0xe000) {
+            c = 0x10000 + ((c - 0xd800) << 10) + (s[i + 1] - 0xdc00);
+            ++i;
+        }
+        if (c < 0x80) {
+            out.push_back(char(c));
+        } else if (c < 0x800) {
+            out.push_back(char(0xc0 | (c >> 6)));
+            out.push_back(char(0x80 | (c & 0x3f)));
+        } else if (c < 0x10000) {
+            out.push_back(char(0xe0 | (c >> 12)));
+            out.push_back(char(0x80 | ((c >> 6) & 0x3f)));
+            out.push_back(char(0x80 | (c & 0x3f)));
+        } else {
+            out.push_back(char(0xf0 | (c >> 18)));
+            out.push_back(char(0x80 | ((c >> 12) & 0x3f)));
+            out.push_back(char(0x80 | ((c >> 6) & 0x3f)));
+            out.push_back(char(0x80 | (c & 0x3f)));
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+std::u16string Utf8ToUtf16(std::string_view s) { return DecodeUtf8(s); }
+std::string Utf16ToUtf8(std::u16string_view s) { return EncodeUtf8(s); }
+
+Vm::Vm(Universe& u, ClassPath& cp, std::vector<std::string> classPath)
+    : m_u(u), m_cp(cp), m_classPath(std::move(classPath)) {
+    m_interp = std::make_unique<Interpreter>(*this);
+    m_natives = std::make_unique<Natives>(*this);
+    m_heap = std::make_unique<Heap>(*this);
+    m_trace = std::getenv("RIFT_TRACE") != nullptr;
+}
+
+Vm::~Vm() = default;
+
+void Vm::Trace(std::string_view what) {
+    if (m_trace)
+        std::fprintf(stderr, "[rift] %.*s\n", int(what.size()), what.data());
+}
+
+RClass* Vm::Class(std::string_view name) {
+    JClass* c = m_u.Lookup(name);
+    return c ? Class(c) : nullptr;
+}
+
+RClass* Vm::Class(JClass* c) {
+    if (!c)
+        return nullptr;
+    if (m_classes.size() <= c->id)
+        m_classes.resize(usize(c->id) + 1, nullptr);
+    if (RClass* rc = m_classes[c->id])
+        return rc;
+    auto* rc = new RClass();
+    rc->jc = c;
+    m_classes[c->id] = rc;
+    Link(rc);
+    return rc;
+}
+
+RClass* Vm::ArrayClass(RClass* component) { return Class(m_u.ArrayOf(component->jc)); }
+
+RClass* Vm::PrimitiveClass(BasicType t) { return Class(m_u.Primitive(t)); }
+
+bool Vm::Link(RClass* rc) {
+    JClass* c = rc->jc;
+    if (c->isPrimitive) {
+        rc->isPrimitive = true;
+        rc->elemType = c->elementType;
+        rc->init = InitState::Initialized;
+        return true;
+    }
+    if (c->IsArray()) {
+        rc->isArray = true;
+        rc->component = Class(c->component);
+        rc->elemType = c->component->isPrimitive ? c->component->elementType : BasicType::Object;
+        rc->elemShift = ElementShift(rc->elemType);
+        rc->super = Class(m_u.Object());
+        rc->init = InitState::Initialized;
+        return true;
+    }
+    rc->super = c->super ? Class(c->super) : nullptr;
+    u32 size = rc->super ? rc->super->instanceSize : ObjectHeaderSize;
+    if (rc->super)
+        rc->refOffsets = rc->super->refOffsets;
+    if (m_fieldOffsets.size() < m_u.FieldCount() + 1)
+        m_fieldOffsets.resize(usize(m_u.FieldCount()) + 1024, NoIndex);
+    u32 staticSize = 0;
+    for (u32 width : {8u, 4u, 2u, 1u}) {
+        for (JField& f : c->fields) {
+            if (FieldSize(f.type) != width)
+                continue;
+            if (m_fieldOffsets.size() <= f.id)
+                m_fieldOffsets.resize(usize(f.id) + 1024, NoIndex);
+            u32& cursor = f.IsStatic() ? staticSize : size;
+            cursor = (cursor + width - 1) & ~(width - 1);
+            m_fieldOffsets[f.id] = cursor;
+            if (IsReference(f.type))
+                (f.IsStatic() ? rc->staticRefOffsets : rc->refOffsets).push_back(cursor);
+            cursor += width;
+        }
+    }
+    size = (size + 7) & ~7u;
+    if (c->name == m_u.Names().javaLangClass) {
+        m_mirrorSlot = size;
+        size += 8;
+    }
+    rc->instanceSize = size;
+    rc->statics = static_cast<u8*>(std::calloc(1, std::max(staticSize, 8u)));
+    return true;
+}
+
+void Vm::InitStatics(RClass* rc) {
+    JClass* c = rc->jc;
+    if (!c->file)
+        return;
+    const ConstantPool& cp = c->file->pool;
+    VmThread& t = *CurrentThread;
+    for (JField& f : c->fields) {
+        if (!f.IsStatic() || !f.info || !f.info->constantValue)
+            continue;
+        u16 i = f.info->constantValue;
+        u8* p = rc->statics + m_fieldOffsets[f.id];
+        switch (f.type) {
+        case BasicType::Long:
+            *reinterpret_cast<i64*>(p) = cp.Long(i);
+            break;
+        case BasicType::Double:
+            *reinterpret_cast<f64*>(p) = cp.Double(i);
+            break;
+        case BasicType::Float:
+            *reinterpret_cast<f32*>(p) = cp.Float(i);
+            break;
+        case BasicType::Object:
+            *reinterpret_cast<Object**>(p) = ConstantString(t, cp.String(i));
+            break;
+        case BasicType::Boolean:
+        case BasicType::Byte:
+            *p = u8(cp.Int(i));
+            break;
+        case BasicType::Char:
+        case BasicType::Short:
+            *reinterpret_cast<u16*>(p) = u16(cp.Int(i));
+            break;
+        default:
+            *reinterpret_cast<i32*>(p) = cp.Int(i);
+            break;
+        }
+    }
+}
+
+bool Vm::Initialize(VmThread& t, RClass* c) {
+    while (true) {
+        if (c->init == InitState::Initialized)
+            return true;
+        if (c->init == InitState::Erroneous)
+            return Throw(t, "java/lang/NoClassDefFoundError", std::format("Could not initialize class {}", c->Name()));
+        if (c->init == InitState::Initializing) {
+            if (c->initThread == &t)
+                return true;
+            m_threadsCv.wait(m_lock);
+            continue;
+        }
+        break;
+    }
+    c->init = InitState::Initializing;
+    c->initThread = &t;
+    auto fail = [&] {
+        c->init = InitState::Erroneous;
+        c->initThread = nullptr;
+        m_threadsCv.notify_all();
+        return false;
+    };
+    if (c->super && !c->jc->IsInterface() && !Initialize(t, c->super))
+        return fail();
+    InitStatics(c);
+    if (t.exception)
+        return fail();
+    if (JMethod* clinit = c->jc->DeclaredMethod(m_u.Names().clinit, Sym().Intern("()V"))) {
+        if (m_trace)
+            Trace(std::format("init {}", c->Name()));
+        Call(t, clinit, nullptr, 0);
+        if (t.exception) {
+            Object* e = t.exception;
+            RClass* error = Class("java/lang/Error");
+            if (!IsAssignable(e->klass, error)) {
+                t.exception = nullptr;
+                RootScope roots(t);
+                roots(e);
+                RClass* eiie = Class("java/lang/ExceptionInInitializerError");
+                Object* wrapped = roots(New(t, eiie));
+                Call(t, Method("java/lang/ExceptionInInitializerError", "<init>", "(Ljava/lang/Throwable;)V"),
+                     {Ret(wrapped), Ret(e)});
+                if (!t.exception)
+                    t.exception = wrapped;
+            }
+            return fail();
+        }
+    }
+    c->init = InitState::Initialized;
+    c->initThread = nullptr;
+    m_natives->OnInitialized(t, c);
+    m_threadsCv.notify_all();
+    return true;
+}
+
+bool Vm::IsAssignable(RClass* from, RClass* to) {
+    if (from == to || to == wk.object)
+        return true;
+    auto it = from->assignable.find(to);
+    if (it != from->assignable.end())
+        return it->second;
+    bool r = m_u.IsAssignable(from->jc, to->jc);
+    from->assignable.emplace(to, r);
+    return r;
+}
+
+bool Vm::IsInstance(Object* o, RClass* c) { return o && IsAssignable(o->klass, c); }
+
+u32 Vm::FieldOffset(JField* f) {
+    Class(f->owner);
+    return m_fieldOffsets[f->id];
+}
+
+u8* Vm::StaticAddress(JField* f) {
+    RClass* c = Class(f->owner);
+    return c->statics + m_fieldOffsets[f->id];
+}
+
+JField* Vm::FindField(JClass* c, std::string_view name, std::string_view desc) {
+    for (JClass* k = c; k; k = k->super)
+        for (JField& f : k->fields)
+            if (Sym().Str(f.name) == name && (desc.empty() || Sym().Str(f.desc) == desc))
+                return &f;
+    return nullptr;
+}
+
+JMethod* Vm::FindMethod(JClass* c, std::string_view name, std::string_view desc) {
+    Symbol n = Sym().Intern(name), d = Sym().Intern(desc);
+    for (JClass* k = c; k; k = k->super)
+        if (JMethod* m = k->DeclaredMethod(n, d))
+            return m;
+    return c ? m_u.ResolveMethod(c, n, d) : nullptr;
+}
+
+JMethod* Vm::Method(std::string_view owner, std::string_view name, std::string_view desc) {
+    JClass* c = m_u.Lookup(owner);
+    return c ? FindMethod(c, name, desc) : nullptr;
+}
+
+JMethod* Vm::Dispatch(RClass* receiver, JMethod* resolved) {
+    auto it = receiver->dispatch.find(resolved);
+    if (it != receiver->dispatch.end())
+        return it->second;
+    JMethod* m = m_u.LookupVirtual(receiver->jc, resolved);
+    receiver->dispatch.emplace(resolved, m);
+    return m;
+}
+
+Object* Vm::New(VmThread& t, RClass* c) {
+    void* p = m_heap->Allocate(c->instanceSize);
+    if (!p) {
+        Throw(t, "java/lang/OutOfMemoryError", "Java heap space");
+        return nullptr;
+    }
+    auto* o = static_cast<Object*>(p);
+    o->klass = c;
+    return o;
+}
+
+Array* Vm::NewArray(VmThread& t, RClass* arrayClass, i32 length) {
+    if (length < 0) {
+        Throw(t, "java/lang/NegativeArraySizeException", std::to_string(length));
+        return nullptr;
+    }
+    usize bytes = ArrayHeaderSize + (usize(length) << arrayClass->elemShift);
+    void* p = m_heap->Allocate(bytes);
+    if (!p) {
+        Throw(t, "java/lang/OutOfMemoryError", "Java heap space");
+        return nullptr;
+    }
+    auto* a = static_cast<Array*>(p);
+    a->klass = arrayClass;
+    a->length = length;
+    return a;
+}
+
+u32 Vm::ObjectSize(Object* o) const {
+    RClass* c = o->klass;
+    if (c->isArray)
+        return u32((ArrayHeaderSize + (usize(static_cast<Array*>(o)->length) << c->elemShift) + 7) & ~usize(7));
+    return c->instanceSize;
+}
+
+Object* Vm::Clone(VmThread& t, Object* o) {
+    u32 size = ObjectSize(o);
+    void* p = m_heap->Allocate(size);
+    if (!p) {
+        Throw(t, "java/lang/OutOfMemoryError", "Java heap space");
+        return nullptr;
+    }
+    std::memcpy(p, o, size);
+    auto* c = static_cast<Object*>(p);
+    c->hash = 0;
+    c->flags = 0;
+    return c;
+}
+
+Object* Vm::NewString(VmThread& t, std::u16string_view chars) {
+    static u32 valueOffset = 0, coderOffset = 0;
+    if (!valueOffset) {
+        valueOffset = FieldOffset(FindField(wk.string->jc, "value"));
+        coderOffset = FieldOffset(FindField(wk.string->jc, "coder"));
+    }
+    bool latin1 = std::all_of(chars.begin(), chars.end(), [](char16_t c) { return c < 256; });
+    RootScope roots(t);
+    Array* value = static_cast<Array*>(roots(NewArray(t, wk.byteArray, i32(chars.size() * (latin1 ? 1 : 2)))));
+    if (!value)
+        return nullptr;
+    if (latin1) {
+        for (usize i = 0; i < chars.size(); ++i)
+            value->Data()[i] = u8(chars[i]);
+    } else {
+        std::memcpy(value->Data(), chars.data(), chars.size() * 2);
+    }
+    Object* s = New(t, wk.string);
+    if (!s)
+        return nullptr;
+    s->At<Object*>(valueOffset) = value;
+    s->At<u8>(coderOffset) = latin1 ? 0 : 1;
+    return s;
+}
+
+Object* Vm::NewStringUtf8(VmThread& t, std::string_view utf8) { return NewString(t, DecodeUtf8(utf8)); }
+
+std::u16string Vm::StringChars(Object* s) {
+    static u32 valueOffset = 0, coderOffset = 0;
+    if (!valueOffset) {
+        valueOffset = FieldOffset(FindField(wk.string->jc, "value"));
+        coderOffset = FieldOffset(FindField(wk.string->jc, "coder"));
+    }
+    if (!s)
+        return u"null";
+    auto* value = s->At<Array*>(valueOffset);
+    if (!value)
+        return {};
+    std::u16string out;
+    if (s->At<u8>(coderOffset) == 0) {
+        out.resize(value->length);
+        for (i32 i = 0; i < value->length; ++i)
+            out[i] = value->Data()[i];
+    } else {
+        out.resize(value->length / 2);
+        std::memcpy(out.data(), value->Data(), out.size() * 2);
+    }
+    return out;
+}
+
+std::string Vm::StringUtf8(Object* s) { return EncodeUtf8(StringChars(s)); }
+
+Object* Vm::Intern(VmThread&, Object* s) {
+    std::u16string key = StringChars(s);
+    auto it = m_interned.find(key);
+    if (it != m_interned.end())
+        return it->second;
+    m_interned.emplace(std::move(key), s);
+    return s;
+}
+
+Object* Vm::ConstantString(VmThread& t, Symbol sym) {
+    if (m_constantStrings.size() <= sym.id)
+        m_constantStrings.resize(usize(sym.id) + 1024, nullptr);
+    if (Object* s = m_constantStrings[sym.id])
+        return s;
+    std::u16string chars = DecodeUtf8(Sym().Str(sym));
+    auto it = m_interned.find(chars);
+    Object* s;
+    if (it != m_interned.end()) {
+        s = it->second;
+    } else {
+        s = NewString(t, chars);
+        if (!s)
+            return nullptr;
+        m_interned.emplace(std::move(chars), s);
+    }
+    m_constantStrings[sym.id] = s;
+    return s;
+}
+
+Object* Vm::Mirror(VmThread& t, RClass* c) {
+    if (c->mirror)
+        return c->mirror;
+    RootScope roots(t);
+    Object* m = roots(New(t, wk.klass));
+    if (!m)
+        return nullptr;
+    m->At<RClass*>(m_mirrorSlot) = c;
+    c->mirror = m;
+    static JField *componentType, *primitive, *modifiers, *accessFlags, *classLoader;
+    if (!componentType) {
+        componentType = FindField(wk.klass->jc, "componentType");
+        primitive = FindField(wk.klass->jc, "primitive");
+        modifiers = FindField(wk.klass->jc, "modifiers");
+        accessFlags = FindField(wk.klass->jc, "classFileAccessFlags");
+        classLoader = FindField(wk.klass->jc, "classLoader");
+    }
+    if (c->isArray)
+        m->At<Object*>(FieldOffset(componentType)) = Mirror(t, c->component);
+    if (primitive)
+        m->At<u8>(FieldOffset(primitive)) = c->isPrimitive;
+    u16 mods = c->jc->access;
+    if (c->jc->file)
+        for (const InnerClass& ic : c->jc->file->innerClasses)
+            if (ic.inner == c->jc->name)
+                mods = ic.access;
+    if (c->isArray)
+        mods = u16((c->component->mirror ? c->component->jc->access : AccPublic) & (AccPublic | AccPrivate | AccProtected)) |
+               AccFinal | AccAbstract;
+    if (c->isPrimitive)
+        mods = AccPublic | AccFinal | AccAbstract;
+    if (modifiers)
+        m->At<u16>(FieldOffset(modifiers)) = u16(mods & ~AccSuper);
+    if (accessFlags)
+        m->At<u16>(FieldOffset(accessFlags)) = c->jc->access;
+    if (classLoader && m_systemLoader && c->jc->file && !m_cp.IsLibraryClass(c->jc->name))
+        m->At<Object*>(FieldOffset(classLoader)) = m_systemLoader;
+    m_natives->OnMirrorCreated(t, c, m);
+    return m;
+}
+
+RClass* Vm::FromMirror(Object* mirror) { return mirror ? mirror->At<RClass*>(m_mirrorSlot) : nullptr; }
+
+bool Vm::Throw(VmThread& t, std::string_view className, std::string_view message) {
+    if (m_trace)
+        Trace(std::format("throw {} {}", className, message));
+    Object* pending = t.exception;
+    t.exception = nullptr;
+    RClass* c = Class(className);
+    if (!c || !Initialize(t, c)) {
+        std::fprintf(stderr, "rift: cannot create %.*s: %.*s\n", int(className.size()), className.data(),
+                     int(message.size()), message.data());
+        if (!t.exception)
+            t.exception = pending;
+        return false;
+    }
+    RootScope roots(t);
+    Object* e = roots(New(t, c));
+    Object* msg = message.empty() ? nullptr : roots(NewStringUtf8(t, message));
+    JMethod* init = msg ? FindMethod(c->jc, "<init>", "(Ljava/lang/String;)V") : FindMethod(c->jc, "<init>", "()V");
+    if (init && init->owner == c->jc) {
+        if (msg)
+            Call(t, init, {Ret(e), Ret(msg)});
+        else
+            Call(t, init, {Ret(e)});
+    } else {
+        Call(t, FindMethod(c->jc, "<init>", "()V"), {Ret(e)});
+    }
+    if (!t.exception)
+        t.exception = e;
+    return false;
+}
+
+bool Vm::ThrowObject(VmThread& t, Object* e) {
+    t.exception = e;
+    return false;
+}
+
+u64 Vm::Call(VmThread& t, JMethod* m, std::initializer_list<u64> args) {
+    return Call(t, m, args.begin(), u32(args.size()));
+}
+
+u64 Vm::Call(VmThread& t, JMethod* m, const u64* args, u32 count) {
+    if (!m) {
+        Throw(t, "java/lang/NoSuchMethodError", "runtime call target missing");
+        return 0;
+    }
+    return m_interp->Invoke(t, m, args, count);
+}
+
+u32 Vm::IdentityHash(Object* o) {
+    if (!o->hash) {
+        m_hashSeed ^= m_hashSeed << 13;
+        m_hashSeed ^= m_hashSeed >> 17;
+        m_hashSeed ^= m_hashSeed << 5;
+        o->hash = (m_hashSeed & 0x7fffffff) | 1;
+    }
+    return o->hash;
+}
+
+void Vm::MonitorEnter(VmThread& t, Object* o) {
+    auto& slot = m_monitors[o];
+    if (!slot)
+        slot = std::make_unique<Monitor>();
+    Monitor* m = slot.get();
+    while (m->owner && m->owner != &t)
+        m->entry.wait(m_lock);
+    m->owner = &t;
+    ++m->count;
+}
+
+bool Vm::MonitorExit(VmThread& t, Object* o) {
+    auto it = m_monitors.find(o);
+    if (it == m_monitors.end() || it->second->owner != &t)
+        return false;
+    Monitor* m = it->second.get();
+    if (--m->count == 0) {
+        m->owner = nullptr;
+        m->entry.notify_one();
+    }
+    return true;
+}
+
+bool Vm::Wait(VmThread& t, Object* o, i64 millis) {
+    auto it = m_monitors.find(o);
+    if (it == m_monitors.end() || it->second->owner != &t)
+        return Throw(t, "java/lang/IllegalMonitorStateException", "current thread is not owner");
+    Monitor* m = it->second.get();
+    if (t.interrupted) {
+        t.interrupted = false;
+        return Throw(t, "java/lang/InterruptedException");
+    }
+    u32 count = m->count;
+    m->owner = nullptr;
+    m->count = 0;
+    m->entry.notify_one();
+    if (millis > 0)
+        m->waiters.wait_for(m_lock, std::chrono::milliseconds(millis));
+    else
+        m->waiters.wait(m_lock);
+    while (m->owner)
+        m->entry.wait(m_lock);
+    m->owner = &t;
+    m->count = count;
+    if (t.interrupted) {
+        t.interrupted = false;
+        return Throw(t, "java/lang/InterruptedException");
+    }
+    return true;
+}
+
+bool Vm::Notify(VmThread& t, Object* o, bool all) {
+    auto it = m_monitors.find(o);
+    if (it == m_monitors.end() || it->second->owner != &t)
+        return Throw(t, "java/lang/IllegalMonitorStateException", "current thread is not owner");
+    if (all)
+        it->second->waiters.notify_all();
+    else
+        it->second->waiters.notify_one();
+    return true;
+}
+
+void Vm::YieldLock(VmThread&) {
+    m_lock.unlock();
+    std::this_thread::yield();
+    m_lock.lock();
+}
+
+VmThread* Vm::NewThread() {
+    auto t = std::make_unique<VmThread>();
+    t->vm = this;
+    t->stack.resize(usize(1) << 20);
+    VmThread* p = t.get();
+    m_threads.push_back(std::move(t));
+    return p;
+}
+
+void Vm::ForEachThread(const std::function<void(VmThread&)>& f) {
+    for (auto& t : m_threads)
+        f(*t);
+}
+
+void Vm::ThreadExited(VmThread* t) {
+    std::erase_if(m_threads, [&](const auto& p) { return p.get() == t; });
+    m_threadsCv.notify_all();
+}
+
+namespace {
+
+struct ThreadStart {
+    Vm* vm;
+    VmThread* thread;
+};
+
+unsigned __stdcall ThreadMain(void* arg) {
+    auto* start = static_cast<ThreadStart*>(arg);
+    Vm& vm = *start->vm;
+    VmThread* t = start->thread;
+    delete start;
+    vm.Lock().lock();
+    CurrentThread = t;
+    JMethod* run = vm.Method("java/lang/Thread", "run", "()V");
+    JMethod* target = vm.Dispatch(t->javaThread->klass, run);
+    vm.Call(*t, target, {Ret(t->javaThread)});
+    if (t->exception) {
+        Object* e = t->exception;
+        t->exception = nullptr;
+        vm.Call(*t, vm.Method("java/lang/Thread", "dispatchUncaughtException", "(Ljava/lang/Throwable;)V"),
+                {Ret(t->javaThread), Ret(e)});
+        t->exception = nullptr;
+    }
+    vm.Call(*t, vm.Method("java/lang/Thread", "exit", "()V"), {Ret(t->javaThread)});
+    t->exception = nullptr;
+    Object* jt = t->javaThread;
+    vm.MonitorEnter(*t, jt);
+    jt->At<i64>(vm.FieldOffset(vm.FindField(jt->klass->jc, "eetop"))) = 0;
+    vm.Notify(*t, jt, true);
+    vm.MonitorExit(*t, jt);
+    CurrentThread = nullptr;
+    vm.ThreadExited(t);
+    vm.Lock().unlock();
+    return 0;
+}
+
+} // namespace
+
+void Vm::StartThread(VmThread& parent, Object* javaThread) {
+    VmThread* t = NewThread();
+    t->javaThread = javaThread;
+    static JField* daemon = nullptr;
+    javaThread->At<i64>(FieldOffset(FindField(javaThread->klass->jc, "eetop"))) = i64(reinterpret_cast<intptr_t>(t));
+    (void)daemon;
+    (void)parent;
+    auto* start = new ThreadStart{this, t};
+#ifdef _WIN32
+    uintptr_t h = _beginthreadex(nullptr, 256u << 20, ThreadMain, start, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    if (h)
+        CloseHandle(reinterpret_cast<HANDLE>(h));
+#endif
+}
+
+void Vm::ForEachRoot(const std::function<void(Object*&)>& f) {
+    for (auto& t : m_threads) {
+        if (t->javaThread)
+            f(t->javaThread);
+        if (t->exception)
+            f(t->exception);
+        for (Object*& o : t->roots)
+            if (o)
+                f(o);
+        m_interp->ForEachFrameRoot(*t, f);
+    }
+    for (RClass* c : m_classes) {
+        if (!c)
+            continue;
+        if (c->mirror)
+            f(c->mirror);
+        for (u32 off : c->staticRefOffsets) {
+            Object*& o = *reinterpret_cast<Object**>(c->statics + off);
+            if (o)
+                f(o);
+        }
+    }
+    for (auto& [k, s] : m_interned)
+        f(s);
+    for (Object*& s : m_constantStrings)
+        if (s)
+            f(s);
+    if (m_systemLoader)
+        f(m_systemLoader);
+    m_natives->ForEachRoot(f);
+}
+
+void Vm::Exit(int code) {
+    std::fflush(stdout);
+    std::fflush(stderr);
+    std::_Exit(code);
+}
+
+bool Vm::Boot(VmThread& t) {
+    wk.object = Class(m_u.Object());
+    wk.string = Class("java/lang/String");
+    wk.klass = Class("java/lang/Class");
+    wk.thread = Class("java/lang/Thread");
+    wk.byteArray = ArrayClass(PrimitiveClass(BasicType::Byte));
+    wk.charArray = ArrayClass(PrimitiveClass(BasicType::Char));
+    wk.objectArray = ArrayClass(wk.object);
+    wk.stringArray = ArrayClass(wk.string);
+    if (!wk.object || !wk.string || !wk.klass || !wk.thread)
+        return false;
+    // Every class created so far gets its mirror now that java.lang.Class is laid out.
+    for (RClass* c : std::vector(m_classes))
+        if (c)
+            Mirror(t, c);
+    for (std::string_view name :
+         {"java/lang/Object", "java/lang/String", "java/lang/System", "java/lang/Class", "java/lang/ThreadGroup",
+          "java/lang/Thread", "java/lang/reflect/Method", "java/lang/OutOfMemoryError",
+          "java/lang/NullPointerException", "java/lang/ClassCastException", "java/lang/ArrayStoreException",
+          "java/lang/ArithmeticException", "java/lang/StackOverflowError", "java/lang/IllegalMonitorStateException",
+          "java/lang/IllegalArgumentException"})
+        if (!Initialize(t, Class(name)))
+            return false;
+    RootScope roots(t);
+    RClass* tg = Class("java/lang/ThreadGroup");
+    Object* system = roots(New(t, tg));
+    Call(t, Method("java/lang/ThreadGroup", "<init>", "()V"), {Ret(system)});
+    if (t.exception)
+        return false;
+    Object* mainGroup = roots(New(t, tg));
+    Call(t, Method("java/lang/ThreadGroup", "<init>", "(Ljava/lang/ThreadGroup;Ljava/lang/String;)V"),
+         {Ret(mainGroup), Ret(system), Ret(NewStringUtf8(t, "main"))});
+    if (t.exception)
+        return false;
+    Object* thread = New(t, wk.thread);
+    t.javaThread = thread;
+    thread->At<i64>(FieldOffset(FindField(wk.thread->jc, "eetop"))) = i64(reinterpret_cast<intptr_t>(&t));
+    if (JField* holder = FindField(wk.thread->jc, "priority"))
+        thread->At<i32>(FieldOffset(holder)) = 5;
+    Call(t, Method("java/lang/Thread", "<init>", "(Ljava/lang/ThreadGroup;Ljava/lang/String;)V"),
+         {Ret(thread), Ret(mainGroup), Ret(NewStringUtf8(t, "main"))});
+    if (t.exception)
+        return false;
+    Trace("initPhase1");
+    Call(t, Method("java/lang/System", "initPhase1", "()V"), nullptr, 0);
+    if (t.exception)
+        return false;
+    static const bool phase1Only = std::getenv("RIFT_BOOT_PHASE1") != nullptr;
+    if (phase1Only) {
+        m_booted = true;
+        return true;
+    }
+    Trace("initPhase2");
+    u64 rc = Call(t, Method("java/lang/System", "initPhase2", "(ZZ)I"), {1, 1});
+    if (t.exception || rc != 0)
+        return false;
+    Trace("initPhase3");
+    Call(t, Method("java/lang/System", "initPhase3", "()V"), nullptr, 0);
+    if (t.exception)
+        return false;
+    m_booted = true;
+    return true;
+}
+
+namespace {
+
+void PrintException(Vm& vm, VmThread& t) {
+    Object* e = t.exception;
+    t.exception = nullptr;
+    std::fprintf(stderr, "Exception in thread \"main\" %s\n", std::string(e->klass->Name()).c_str());
+    JMethod* print = vm.Method("java/lang/Throwable", "printStackTrace", "()V");
+    if (vm.Booted() && print) {
+        vm.Call(t, print, {Ret(e)});
+        if (!t.exception)
+            return;
+        t.exception = nullptr;
+    }
+    JMethod* msg = vm.Method("java/lang/Throwable", "getMessage", "()Ljava/lang/String;");
+    if (msg) {
+        auto* s = reinterpret_cast<Object*>(vm.Call(t, msg, {Ret(e)}));
+        if (!t.exception && s)
+            std::fprintf(stderr, "  message: %s\n", vm.StringUtf8(s).c_str());
+        t.exception = nullptr;
+    }
+    vm.Native().PrintBacktrace(t, e);
+}
+
+} // namespace
+
+int Vm::Run(JClass* mainClass, const std::vector<std::string>& args) {
+    m_args = args;
+    int exitCode = 0;
+    auto body = [&] {
+        m_lock.lock();
+        VmThread& t = *NewThread();
+        t.stack.resize(usize(4) << 20);
+        CurrentThread = &t;
+        if (!Boot(t)) {
+            std::fprintf(stderr, "rift: VM bootstrap failed\n");
+            if (t.exception)
+                PrintException(*this, t);
+            exitCode = 1;
+            m_lock.unlock();
+            return;
+        }
+        RClass* mc = Class(mainClass);
+        JMethod* main = mainClass->DeclaredMethod(Sym().Intern("main"), Sym().Intern("([Ljava/lang/String;)V"));
+        if (!main || !Initialize(t, mc)) {
+            if (t.exception)
+                PrintException(*this, t);
+            else
+                std::fprintf(stderr, "rift: no main method\n");
+            exitCode = 1;
+            m_lock.unlock();
+            return;
+        }
+        RootScope roots(t);
+        Array* argv = static_cast<Array*>(roots(NewArray(t, wk.stringArray, i32(args.size()))));
+        for (usize i = 0; i < args.size(); ++i)
+            argv->Elements<Object*>()[i] = NewStringUtf8(t, args[i]);
+        Call(t, main, {Ret(argv)});
+        if (t.exception) {
+            PrintException(*this, t);
+            exitCode = 1;
+        }
+        // DestroyJavaVM: wait for non-daemon threads, then run shutdown hooks.
+        while (true) {
+            bool waiting = false;
+            for (auto& other : m_threads)
+                if (other.get() != &t && other->javaThread && !m_natives->IsDaemon(*this, other->javaThread))
+                    waiting = true;
+            if (!waiting)
+                break;
+            m_threadsCv.wait(m_lock);
+        }
+        Call(t, Method("java/lang/Shutdown", "shutdown", "()V"), nullptr, 0);
+        t.exception = nullptr;
+        m_lock.unlock();
+    };
+#ifdef _WIN32
+    struct Ctx {
+        decltype(body)* f;
+    } ctx{&body};
+    HANDLE h = CreateThread(
+        nullptr, 512u << 20,
+        [](void* p) -> DWORD {
+            (*static_cast<Ctx*>(p)->f)();
+            return 0;
+        },
+        &ctx, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    WaitForSingleObject(h, INFINITE);
+    CloseHandle(h);
+#else
+    body();
+#endif
+    std::fflush(stdout);
+    return exitCode;
+}
+
+} // namespace Rift::Runtime

@@ -1,0 +1,257 @@
+#pragma once
+
+#include "Rift/Runtime/Object.h"
+#include "Rift/Universe/Universe.h"
+
+#include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace Rift {
+class ClassPath;
+}
+
+namespace Rift::Runtime {
+
+class Vm;
+class Interpreter;
+class Natives;
+class Heap;
+struct MethodCode;
+struct VmThread;
+
+enum class InitState : u8 { Linked, Initializing, Initialized, Erroneous };
+
+struct RClass {
+    JClass* jc = nullptr;
+    RClass* super = nullptr;
+    RClass* component = nullptr;
+    u32 instanceSize = 0;
+    u32 elemShift = 0;
+    BasicType elemType = BasicType::Object;
+    bool isArray = false;
+    bool isPrimitive = false;
+    InitState init = InitState::Linked;
+    VmThread* initThread = nullptr;
+    u8* statics = nullptr;
+    std::vector<u32> refOffsets;
+    std::vector<u32> staticRefOffsets;
+    Object* mirror = nullptr;
+    std::unordered_map<const JMethod*, JMethod*> dispatch;
+    std::unordered_map<const RClass*, bool> assignable;
+
+    std::string_view Name() const;
+};
+
+struct Frame {
+    Frame* parent;
+    MethodCode* code;
+    u64* slots;
+    u32 pc;
+};
+
+struct VmThread {
+    Vm* vm = nullptr;
+    Object* javaThread = nullptr;
+    Object* exception = nullptr;
+    Frame* top = nullptr;
+    std::vector<Object*> roots;
+    std::vector<u64> stack;
+    usize sp = 0;
+    bool daemon = false;
+    bool interrupted = false;
+    void* jniEnv = nullptr;
+    u32 nativeDepth = 0;
+    bool parkPermit = false;
+    std::condition_variable_any parkCv;
+};
+
+// Keeps objects referenced from C++ locals alive across allocations.
+class RootScope {
+public:
+    explicit RootScope(VmThread& t) : m_t(t), m_mark(t.roots.size()) {}
+    ~RootScope() { m_t.roots.resize(m_mark); }
+    template <typename T> T* operator()(T* o) {
+        m_t.roots.push_back(o);
+        return o;
+    }
+
+private:
+    VmThread& m_t;
+    usize m_mark;
+};
+
+// Global VM lock: a fair ticket lock so threads yielding at safepoints hand over in order.
+class GlobalLock {
+public:
+    void lock() {
+        m_queued.fetch_add(1, std::memory_order_relaxed);
+        std::unique_lock l(m_mutex);
+        u64 ticket = m_next++;
+        m_cv.wait(l, [&] { return m_serving == ticket; });
+        m_queued.fetch_sub(1, std::memory_order_relaxed);
+    }
+    void unlock() {
+        {
+            std::lock_guard l(m_mutex);
+            ++m_serving;
+        }
+        m_cv.notify_all();
+    }
+    bool Contended() const { return m_queued.load(std::memory_order_relaxed) != 0; }
+
+private:
+    std::mutex m_mutex;
+    std::condition_variable m_cv;
+    u64 m_next = 0;
+    u64 m_serving = 0;
+    std::atomic<u32> m_queued{0};
+};
+
+// Releases the VM lock while a native blocks.
+class Blocking {
+public:
+    explicit Blocking(GlobalLock& l) : m_l(l) { m_l.unlock(); }
+    ~Blocking() { m_l.lock(); }
+
+private:
+    GlobalLock& m_l;
+};
+
+struct Monitor {
+    VmThread* owner = nullptr;
+    u32 count = 0;
+    std::condition_variable_any entry;
+    std::condition_variable_any waiters;
+};
+
+class Vm {
+public:
+    Vm(Universe& u, ClassPath& cp, std::vector<std::string> classPath);
+    ~Vm();
+
+    int Run(JClass* mainClass, const std::vector<std::string>& args);
+
+    Universe& U() { return m_u; }
+    SymbolTable& Sym() { return m_u.Symbols(); }
+    Interpreter& Interp() { return *m_interp; }
+    Natives& Native() { return *m_natives; }
+    Heap& GetHeap() { return *m_heap; }
+
+    RClass* Class(JClass* c);
+    RClass* Class(std::string_view name);
+    RClass* ArrayClass(RClass* component);
+    RClass* PrimitiveClass(BasicType t);
+    bool Initialize(VmThread& t, RClass* c);
+    bool IsInstance(Object* o, RClass* c);
+    bool IsAssignable(RClass* from, RClass* to);
+    u32 FieldOffset(JField* f);
+    u8* StaticAddress(JField* f);
+    JField* FindField(JClass* c, std::string_view name, std::string_view desc = {});
+    JMethod* FindMethod(JClass* c, std::string_view name, std::string_view desc);
+    JMethod* Dispatch(RClass* receiver, JMethod* resolved);
+
+    Object* New(VmThread& t, RClass* c);
+    Array* NewArray(VmThread& t, RClass* arrayClass, i32 length);
+    u32 ObjectSize(Object* o) const;
+    Object* Clone(VmThread& t, Object* o);
+
+    Object* NewString(VmThread& t, std::u16string_view chars);
+    Object* NewStringUtf8(VmThread& t, std::string_view utf8);
+    Object* Intern(VmThread& t, Object* s);
+    Object* ConstantString(VmThread& t, Symbol s);
+    std::u16string StringChars(Object* s);
+    std::string StringUtf8(Object* s);
+
+    Object* Mirror(VmThread& t, RClass* c);
+    RClass* FromMirror(Object* mirror);
+
+    // Creates and records an exception of the named class; false is returned for convenience.
+    bool Throw(VmThread& t, std::string_view className, std::string_view message = {});
+    bool ThrowObject(VmThread& t, Object* e);
+
+    u64 Call(VmThread& t, JMethod* m, std::initializer_list<u64> args);
+    u64 Call(VmThread& t, JMethod* m, const u64* args, u32 count);
+    JMethod* Method(std::string_view owner, std::string_view name, std::string_view desc);
+
+    u32 IdentityHash(Object* o);
+
+    // Monitors and the global VM lock.
+    void MonitorEnter(VmThread& t, Object* o);
+    bool MonitorExit(VmThread& t, Object* o);
+    bool Wait(VmThread& t, Object* o, i64 millis);
+    bool Notify(VmThread& t, Object* o, bool all);
+    GlobalLock& Lock() { return m_lock; }
+    void YieldLock(VmThread& t);
+
+    VmThread* NewThread();
+    void StartThread(VmThread& parent, Object* javaThread);
+    void ForEachThread(const std::function<void(VmThread&)>& f);
+    void ThreadExited(VmThread* t);
+
+    template <typename F> void ForEachClass(F&& f) {
+        for (RClass* c : m_classes)
+            if (c)
+                f(*c);
+    }
+    void ForEachRoot(const std::function<void(Object*&)>& f);
+
+    const std::vector<std::string>& ClassPathEntries() const { return m_classPath; }
+    const std::vector<std::string>& Arguments() const { return m_args; }
+    ClassPath& GetClassPath() { return m_cp; }
+    Object* SystemLoader() const { return m_systemLoader; }
+    void SetSystemLoader(Object* l) { m_systemLoader = l; }
+    bool Booted() const { return m_booted; }
+    void Exit(int code);
+    void Trace(std::string_view what);
+    bool Tracing() const { return m_trace; }
+
+    struct WellKnownClasses {
+        RClass* object;
+        RClass* string;
+        RClass* klass;
+        RClass* thread;
+        RClass* byteArray;
+        RClass* charArray;
+        RClass* objectArray;
+        RClass* stringArray;
+    } wk{};
+
+private:
+    friend class Natives;
+    bool Boot(VmThread& t);
+    bool Link(RClass* rc);
+    void InitStatics(RClass* rc);
+
+    Universe& m_u;
+    ClassPath& m_cp;
+    std::vector<std::string> m_classPath;
+    std::vector<std::string> m_args;
+    std::unique_ptr<Interpreter> m_interp;
+    std::unique_ptr<Natives> m_natives;
+    std::unique_ptr<Heap> m_heap;
+    std::vector<RClass*> m_classes;
+    std::vector<u32> m_fieldOffsets;
+    RClass* m_primitives[u32(BasicType::Array) + 1] = {};
+    std::unordered_map<std::u16string, Object*> m_interned;
+    std::vector<Object*> m_constantStrings;
+    std::unordered_map<Object*, std::unique_ptr<Monitor>> m_monitors;
+    std::vector<std::unique_ptr<VmThread>> m_threads;
+    GlobalLock m_lock;
+    std::condition_variable_any m_threadsCv;
+    Object* m_systemLoader = nullptr;
+    u32 m_mirrorSlot = 0;
+    u32 m_hashSeed = 0x9e3779b9;
+    bool m_booted = false;
+    bool m_trace = false;
+};
+
+inline thread_local VmThread* CurrentThread = nullptr;
+
+} // namespace Rift::Runtime
