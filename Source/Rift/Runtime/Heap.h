@@ -63,6 +63,7 @@ public:
 
     // Keeps o at its address for good, for objects compiled code embeds.
     void PinForever(Object* o);
+    usize CommittedBytes() const { return m_committed; }
     // While a scope is open, allocations go to permanent regions, which are never compacted.
     struct PermanentScope {
         Heap& heap;
@@ -128,6 +129,10 @@ private:
 
     void ScanThreads(const std::function<void(const void*)>& f);
     template <typename F> void ForEachSlot(Object* o, const u8* lo, const u8* hi, F&& f);
+    // Like ForEachSlot, but the referent of a weak or phantom reference goes to discover instead of f.
+    template <typename F, typename D>
+    void ForEachStrongSlot(Object* o, const u8* lo, const u8* hi, F&& f, D&& discover);
+    void EnqueueReference(Object* ref);
     void CollectYoung();
     void CollectFull();
     void Scavenge(bool promoteAll);
@@ -170,6 +175,7 @@ private:
     u32 m_oldCursor = 0;
     usize m_oldUsed = 0;
     u32 m_permanentDepth = 0;
+    std::vector<Object*> m_discovered;
     Region* m_permRegion = nullptr;
     u8* m_permTop = nullptr;
     u8* m_permEnd = nullptr;

@@ -414,6 +414,20 @@ u64 Interpreter::Invoke(VmThread& t, JMethod* m, const u64* args, u32 argc) {
     return Execute(t, *code, args, argc);
 }
 
+usize Interpreter::CodeBytes() const {
+    usize n = 0;
+    for (const MethodCode* c : m_codes)
+        if (c)
+            n += sizeof(MethodCode) + c->insns.capacity() * sizeof(Insn) + c->operands.capacity() * 4 +
+                 c->edges.capacity() * sizeof(EdgeInfo) + c->moves.capacity() * 4 + c->params.capacity() * 4 +
+                 c->refSlots.capacity() + c->caches.capacity() * 16 + c->switchKeys.capacity() * 4;
+    return n;
+}
+
+usize Interpreter::CodeCount() const {
+    return usize(std::count_if(m_codes.begin(), m_codes.end(), [](const MethodCode* c) { return c != nullptr; }));
+}
+
 void Interpreter::ForEachFrameRoot(VmThread& t, const std::function<void(Object*&)>& f) {
     for (Frame* fr = t.top; fr; fr = fr->parent)
         for (u32 i = 0; i < fr->code->slotCount; ++i)

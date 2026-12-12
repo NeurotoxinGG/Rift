@@ -5,6 +5,7 @@
 #include "Rift/Runtime/Vm.h"
 
 #include <algorithm>
+#include <mutex>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -86,6 +87,9 @@ Heap::Heap(Vm& vm) : m_vm(vm) {
         std::fprintf(stderr, "rift: cannot reserve %zu MB for the heap\n", m_reserved >> 20);
         std::exit(1);
     }
+    if (m_trace)
+        std::fprintf(stderr, "[rift] heap reserved %zu MB at %p, start bits at %p\n", m_reserved >> 20,
+                     static_cast<void*>(m_base), static_cast<void*>(m_starts));
     m_regions.resize(m_reserved >> RegionShift);
     for (usize i = 0; i < m_regions.size(); ++i) {
         m_regions[i].base = m_base + (i << RegionShift);
@@ -291,6 +295,8 @@ void* Heap::Allocate(usize bytes) {
     bytes = (bytes + 7) & ~usize(7);
     if (m_permanentDepth && bytes < LargeObjectSize)
         return AllocatePermanent(bytes);
+    if (m_oldUsed + bytes >= m_oldTrigger && !m_collecting)
+        CollectFull();
     if (bytes >= LargeObjectSize)
         return AllocateLarge(bytes);
     if (m_used + bytes >= m_nextCollection && !m_collecting)
@@ -496,6 +502,34 @@ template <typename F> void Heap::ForEachSlot(Object* o, const u8* lo, const u8* 
     }
 }
 
+template <typename F, typename D>
+void Heap::ForEachStrongSlot(Object* o, const u8* lo, const u8* hi, F&& f, D&& discover) {
+    RClass* k = o->klass;
+    if (k->refKind != RefKind::Weak && k->refKind != RefKind::Phantom) {
+        ForEachSlot(o, lo, hi, f);
+        return;
+    }
+    u8* referent = reinterpret_cast<u8*>(o) + m_vm.ReferentOffset();
+    ForEachSlot(o, lo, hi, [&](Object*& s) {
+        if (reinterpret_cast<u8*>(&s) == referent) {
+            if (s)
+                discover(o);
+        } else {
+            f(s);
+        }
+    });
+}
+
+// Links a reference whose referent died onto the pending list.
+void Heap::EnqueueReference(Object* ref) {
+    Object*& discovered = ref->At<Object*>(m_vm.DiscoveredOffset());
+    Object*& head = m_vm.PendingReferences();
+    discovered = head;
+    if (head && m_regions[IndexOf(head)].kind == Kind::Survivor)
+        Remember(&discovered);
+    head = ref;
+}
+
 void Heap::PinYoung(Object* o) {
     if (o->flags & (PinnedBit | TenuredBit))
         return;
@@ -549,6 +583,7 @@ void Heap::ScanWrittenPage(u8* page) {
     const u8* lo = page;
     const u8* hi = page + VM::PageSize;
     auto visit = [this](Object*& s) { Evacuate(s); };
+    auto discover = [this](Object* ref) { m_discovered.push_back(ref); };
     if (m_regions[i].kind == Kind::LargeTail)
         while (m_regions[i].kind == Kind::LargeTail)
             --i;
@@ -556,7 +591,7 @@ void Heap::ScanWrittenPage(u8* page) {
     if (r.kind == Kind::Large) {
         auto* o = reinterpret_cast<Object*>(r.base);
         if (o->klass)
-            ForEachSlot(o, lo, hi, visit);
+            ForEachStrongSlot(o, lo, hi, visit, discover);
         return;
     }
     if (r.kind != Kind::Old)
@@ -565,13 +600,13 @@ void Heap::ScanWrittenPage(u8* page) {
         if (u8* s = StartBefore(r, lo - 8)) {
             auto* o = reinterpret_cast<Object*>(s);
             if (o->klass && s + SizeOf(o) > lo)
-                ForEachSlot(o, lo, hi, visit);
+                ForEachStrongSlot(o, lo, hi, visit, discover);
         }
     for (usize w = Bit(lo) >> 6, end = Bit(hi) >> 6; w < end; ++w)
         for (u64 bits = m_starts[w]; bits; bits &= bits - 1) {
             auto* o = reinterpret_cast<Object*>(m_base + ((w * 64 + usize(std::countr_zero(bits))) << 3));
             if (o->klass)
-                ForEachSlot(o, lo, hi, visit);
+                ForEachStrongSlot(o, lo, hi, visit, discover);
         }
 }
 
@@ -679,11 +714,31 @@ void Heap::Scavenge(bool promoteAll) {
     for (u8* page : m_pages)
         ScanWrittenPage(page);
     auto visit = [this](Object*& s) { Evacuate(s); };
+    auto discover = [this](Object* ref) { m_discovered.push_back(ref); };
     while (!m_queue.empty()) {
         Object* o = m_queue.back();
         m_queue.pop_back();
-        ForEachSlot(o, nullptr, HighestAddress, visit);
+        ForEachStrongSlot(o, nullptr, HighestAddress, visit, discover);
     }
+    bool enqueued = false;
+    for (Object* ref : m_discovered) {
+        Object*& s = ref->At<Object*>(m_vm.ReferentOffset());
+        Object* o = s;
+        if (!o || !IsYoung(o))
+            continue;
+        if (o->flags & ForwardedBit) {
+            s = reinterpret_cast<Object*>(o->klass);
+            if (m_regions[IndexOf(s)].kind == Kind::Survivor)
+                Remember(&s);
+        } else if (!(o->flags & (PinnedBit | TenuredBit))) {
+            s = nullptr;
+            EnqueueReference(ref);
+            enqueued = true;
+        }
+    }
+    m_discovered.clear();
+    if (enqueued)
+        m_vm.NotifyPendingReferences();
     m_vm.ProcessWeak([this](Object* o) -> Object* {
         if (!IsYoung(o))
             return o;
@@ -774,18 +829,30 @@ void Heap::MarkParallel(std::vector<Object*>& roots) {
     pool.workers = m_workers->Count();
     for (usize i = 0; i < roots.size(); i += PacketSize)
         pool.packets.emplace_back(roots.begin() + i, roots.begin() + std::min(roots.size(), i + PacketSize));
+    std::mutex discoveredMutex;
     m_workers->Run([&](u32) {
         std::vector<Object*> stack;
+        std::vector<Object*> discovered;
         auto visit = [&](Object*& s) {
             if (s && TryMark(s))
                 stack.push_back(s);
         };
+        auto discover = [&](Object* ref) { discovered.push_back(ref); };
+        struct Flush {
+            std::vector<Object*>& from;
+            std::vector<Object*>& to;
+            std::mutex& m;
+            ~Flush() {
+                std::lock_guard lock(m);
+                to.insert(to.end(), from.begin(), from.end());
+            }
+        } flush{discovered, m_discovered, discoveredMutex};
         while (true) {
             while (!stack.empty()) {
                 Object* o = stack.back();
                 stack.pop_back();
                 if (o->klass)
-                    ForEachSlot(o, nullptr, HighestAddress, visit);
+                    ForEachStrongSlot(o, nullptr, HighestAddress, visit, discover);
                 if (stack.size() >= 2 * PacketSize) {
                     std::lock_guard lock(pool.mutex);
                     if (pool.packets.empty() || pool.idle) {
@@ -918,6 +985,18 @@ void Heap::CollectFull() {
     m_vm.ForEachNativeHeld(pinRegion);
     m_vm.ForEachRoot([&](Object*& o) { root(o); });
     MarkParallel(roots);
+    bool enqueued = false;
+    for (Object* ref : m_discovered) {
+        Object*& s = ref->At<Object*>(m_vm.ReferentOffset());
+        if (s && !(s->flags & MarkBit)) {
+            s = nullptr;
+            EnqueueReference(ref);
+            enqueued = true;
+        }
+    }
+    m_discovered.clear();
+    if (enqueued)
+        m_vm.NotifyPendingReferences();
     m_vm.ProcessWeak([](Object* o) -> Object* { return (o->flags & MarkBit) ? o : nullptr; });
     Sweep();
     ResetOldAllocator();

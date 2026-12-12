@@ -92,6 +92,7 @@ public:
     Universe(ClassPath& classPath, SymbolTable& symbols);
 
     JClass* Lookup(Symbol name);
+    usize ArenaBytes() const { return m_arena.BytesAllocated(); }
     JClass* Lookup(std::string_view name);
     JClass* FindLoaded(Symbol name) const;
     JClass* FindLoadedDescriptor(std::string_view desc) const;

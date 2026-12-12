@@ -51,6 +51,8 @@ public:
     u64 Invoke(VmThread& t, JMethod* m, const u64* args, u32 argc);
     MethodCode* Code(VmThread& t, JMethod* m);
     Jit& GetJit() { return *m_jit; }
+    usize CodeBytes() const;
+    usize CodeCount() const;
     void ForEachFrameRoot(VmThread& t, const std::function<void(Object*&)>& f);
 
 private:

@@ -1,5 +1,8 @@
 #include "Rift/Runtime/Vm.h"
 
+#include "Rift/Runtime/MemoryReport.h"
+#include "Rift/Runtime/VirtualMemory.h"
+
 #include "Rift/ClassFile/ClassPath.h"
 #include "Rift/Runtime/Heap.h"
 #include "Rift/Runtime/Interpreter.h"
@@ -95,6 +98,11 @@ Vm::Vm(Universe& u, ClassPath& cp, std::vector<std::string> classPath)
     m_interp = std::make_unique<Interpreter>(*this);
     m_natives = std::make_unique<Natives>(*this);
     m_heap = std::make_unique<Heap>(*this);
+    AddMemorySource("java heap committed", [this] { return m_heap->CommittedBytes(); });
+    AddMemorySource("class files", [this] { return m_cp.ArenaBytes(); });
+    AddMemorySource("universe", [this] { return m_u.ArenaBytes(); });
+    AddMemorySource("interpreter code", [this] { return m_interp ? m_interp->CodeBytes() : 0; });
+    StartMemoryReport();
     m_trace = std::getenv("RIFT_TRACE") != nullptr;
 }
 
@@ -176,6 +184,26 @@ bool Vm::Link(RClass* rc) {
     }
     rc->instanceSize = size;
     rc->statics = static_cast<u8*>(std::calloc(1, std::max(staticSize, 8u)));
+    rc->refKind = rc->super ? rc->super->refKind : RefKind::None;
+    std::string_view name = Sym().Str(c->name);
+    if (name.starts_with("java/lang/ref/")) {
+        if (name == "java/lang/ref/SoftReference")
+            rc->refKind = RefKind::Soft;
+        else if (name == "java/lang/ref/WeakReference")
+            rc->refKind = RefKind::Weak;
+        else if (name == "java/lang/ref/PhantomReference")
+            rc->refKind = RefKind::Phantom;
+        else if (name == "java/lang/ref/FinalReference")
+            rc->refKind = RefKind::Final;
+        else if (name == "java/lang/ref/Reference") {
+            JField* referent = FindField(c, "referent");
+            JField* discovered = FindField(c, "discovered");
+            if (referent && discovered) {
+                m_referentOffset = m_fieldOffsets[referent->id];
+                m_discoveredOffset = m_fieldOffsets[discovered->id];
+            }
+        }
+    }
     return true;
 }
 
@@ -434,6 +462,28 @@ Object* Vm::Intern(VmThread&, Object* s) {
         return it->second;
     m_interned.emplace(std::move(key), s);
     return s;
+}
+
+SlotStack::~SlotStack() {
+    if (m_data)
+        VirtualMemory::Release(reinterpret_cast<u8*>(m_data));
+}
+
+void SlotStack::resize(usize slots) {
+    if (slots <= m_size)
+        return;
+    bool watched = false;
+    u8* p = VirtualMemory::Reserve(slots * sizeof(u64), false, watched);
+    if (!p || !VirtualMemory::Commit(p, slots * sizeof(u64))) {
+        std::fprintf(stderr, "rift: cannot reserve a thread stack\n");
+        std::abort();
+    }
+    if (m_data) {
+        std::memcpy(p, m_data, m_size * sizeof(u64));
+        VirtualMemory::Release(reinterpret_cast<u8*>(m_data));
+    }
+    m_data = reinterpret_cast<u64*>(p);
+    m_size = slots;
 }
 
 Object* Vm::ConstantString(VmThread& t, Symbol sym) {
@@ -732,6 +782,8 @@ void Vm::ForEachRoot(const std::function<void(Object*&)>& f) {
                 f(o);
         }
     }
+    if (m_pendingRefs)
+        f(m_pendingRefs);
     for (auto& [k, s] : m_interned)
         f(s);
     for (Object*& s : m_constantStrings)

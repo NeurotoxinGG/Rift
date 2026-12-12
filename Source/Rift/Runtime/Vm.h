@@ -28,6 +28,9 @@ struct MethodCode;
 struct VmThread;
 
 enum class InitState : u8 { Linked, Initializing, Initialized, Erroneous };
+// What kind of java.lang.ref.Reference a class is. The collector treats the referent of Weak and Phantom references
+// as weak; Soft and Final ones keep it alive.
+enum class RefKind : u8 { None, Soft, Weak, Phantom, Final };
 
 struct RClass {
     JClass* jc = nullptr;
@@ -38,6 +41,7 @@ struct RClass {
     BasicType elemType = BasicType::Object;
     bool isArray = false;
     bool isPrimitive = false;
+    RefKind refKind = RefKind::None;
     InitState init = InitState::Linked;
     VmThread* initThread = nullptr;
     u8* statics = nullptr;
@@ -57,6 +61,23 @@ struct Frame {
     u32 pc;
 };
 
+// The interpreter's slot stack. Its pages are committed up front but zero-filled by the OS on first touch, so a
+// thread only costs the memory its deepest call chain used.
+class SlotStack {
+public:
+    SlotStack() = default;
+    ~SlotStack();
+    SlotStack(const SlotStack&) = delete;
+    SlotStack& operator=(const SlotStack&) = delete;
+    void resize(usize slots);
+    u64* data() const { return m_data; }
+    usize size() const { return m_size; }
+
+private:
+    u64* m_data = nullptr;
+    usize m_size = 0;
+};
+
 struct VmThread {
     Vm* vm = nullptr;
     Object* javaThread = nullptr;
@@ -64,7 +85,7 @@ struct VmThread {
     Object* caught = nullptr; // taken by a handler, read by its ExceptionObject
     Frame* top = nullptr;
     std::vector<Object*> roots;
-    std::vector<u64> stack;
+    SlotStack stack;
     usize sp = 0;
     bool daemon = false;
     bool interrupted = false;
@@ -246,6 +267,16 @@ public:
     // After a collection: maps each weakly held object to its new address, or to null when it died.
     void ProcessWeak(const std::function<Object*(Object*)>& forward);
     // Objects native code holds raw pointers to (JNI local and global references); they must not move.
+    // Reference processing: the collector links cleared references through Reference.discovered onto the pending
+    // list, which the Reference Handler thread takes.
+    u32 ReferentOffset() const { return m_referentOffset; }
+    u32 DiscoveredOffset() const { return m_discoveredOffset; }
+    Object*& PendingReferences() { return m_pendingRefs; }
+    void NotifyPendingReferences() { m_pendingRefsCv.notify_all(); }
+    void WaitForPendingReferences() {
+        while (!m_pendingRefs)
+            m_pendingRefsCv.wait(m_lock);
+    }
     void ForEachNativeHeld(const std::function<void(Object*)>& f);
 
     const std::vector<std::string>& ClassPathEntries() const { return m_classPath; }
@@ -301,6 +332,10 @@ private:
     u32 m_hashSeed = 0x9e3779b9;
     bool m_booted = false;
     bool m_trace = false;
+    Object* m_pendingRefs = nullptr;
+    std::condition_variable_any m_pendingRefsCv;
+    u32 m_referentOffset = 0;
+    u32 m_discoveredOffset = 0;
 };
 
 inline thread_local VmThread* CurrentThread = nullptr;

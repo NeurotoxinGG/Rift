@@ -1,7 +1,15 @@
 #include "Rift/Runtime/NativeSupport.h"
 
+#include "Rift/Runtime/MemoryReport.h"
+
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
+#ifdef _WIN32
+#include <malloc.h>
+#else
+#include <malloc.h>
+#endif
 
 namespace Rift::Runtime {
 
@@ -138,11 +146,35 @@ u64 AllocateInstance(VmThread& t, const u64* a) {
 
 u64 ThrowException(VmThread& t, const u64* a) { return V(t).ThrowObject(t, ArgRef(a, 1)), 0; }
 
-u64 AllocateMemory0(VmThread&, const u64* a) { return Ret(std::malloc(std::max<usize>(a[1], 1))); }
-u64 ReallocateMemory0(VmThread&, const u64* a) {
-    return Ret(std::realloc(reinterpret_cast<void*>(a[1]), std::max<usize>(a[2], 1)));
+std::atomic<i64> g_unsafeBytes = 0;
+
+usize BlockSize(void* p) {
+#ifdef _WIN32
+    return p ? _msize(p) : 0;
+#else
+    return p ? malloc_usable_size(p) : 0;
+#endif
 }
-u64 FreeMemory0(VmThread&, const u64* a) { return std::free(reinterpret_cast<void*>(a[1])), 0; }
+
+u64 AllocateMemory0(VmThread&, const u64* a) {
+    void* p = std::malloc(std::max<usize>(a[1], 1));
+    g_unsafeBytes += i64(BlockSize(p));
+    return Ret(p);
+}
+u64 ReallocateMemory0(VmThread&, const u64* a) {
+    auto* old = reinterpret_cast<void*>(a[1]);
+    i64 before = i64(BlockSize(old));
+    void* p = std::realloc(old, std::max<usize>(a[2], 1));
+    if (p)
+        g_unsafeBytes += i64(BlockSize(p)) - before;
+    return Ret(p);
+}
+u64 FreeMemory0(VmThread&, const u64* a) {
+    auto* p = reinterpret_cast<void*>(a[1]);
+    g_unsafeBytes -= i64(BlockSize(p));
+    std::free(p);
+    return 0;
+}
 
 u64 SetMemory0(VmThread&, const u64* a) {
     std::memset(Addr(a, 1), int(u8(a[4])), usize(a[3]));
@@ -206,6 +238,8 @@ u64 GetLoadAverage0(VmThread&, const u64*) { return RetInt(-1); }
 } // namespace
 
 void RegisterUnsafeNatives(Natives& n) {
+    static bool reported = (AddMemorySource("unsafe memory", [] { return usize(std::max<i64>(0, g_unsafeBytes)); }), true);
+    (void)reported;
     constexpr std::string_view U = "jdk/internal/misc/Unsafe";
 #define ACCESS(Name, T, D)                                                                                             \
     n.Register(U, "get" Name, "(Ljava/lang/Object;J)" D, Get<T>);                                                     \

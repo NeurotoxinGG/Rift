@@ -269,10 +269,15 @@ u64 Clear0(VmThread& t, const u64* a) {
     return 0;
 }
 u64 WaitForPendingList(VmThread& t, const u64*) {
-    Blocking b(V(t).Lock());
-    while (true)
-        std::this_thread::sleep_for(std::chrono::hours(24));
+    V(t).WaitForPendingReferences();
+    return 0;
 }
+u64 GetAndClearPendingList(VmThread& t, const u64*) {
+    Object* head = V(t).PendingReferences();
+    V(t).PendingReferences() = nullptr;
+    return Ret(head);
+}
+u64 HasPendingList(VmThread& t, const u64*) { return V(t).PendingReferences() != nullptr; }
 
 // Properties
 
@@ -594,8 +599,8 @@ void RegisterLangNatives(Natives& n) {
     n.Register("java/lang/ref/PhantomReference", "refersTo0", "(Ljava/lang/Object;)Z", RefersTo0);
     n.Register("java/lang/ref/Reference", "clear0", "()V", Clear0);
     n.Register("java/lang/ref/PhantomReference", "clear0", "()V", Clear0);
-    n.Register("java/lang/ref/Reference", "getAndClearReferencePendingList", "()Ljava/lang/ref/Reference;", Null);
-    n.Register("java/lang/ref/Reference", "hasReferencePendingList", "()Z", False);
+    n.Register("java/lang/ref/Reference", "getAndClearReferencePendingList", "()Ljava/lang/ref/Reference;", GetAndClearPendingList);
+    n.Register("java/lang/ref/Reference", "hasReferencePendingList", "()Z", HasPendingList);
     n.Register("java/lang/ref/Reference", "waitForReferencePendingList", "()V", WaitForPendingList);
     n.Register("java/lang/ref/Finalizer", "isFinalizationEnabled", "()Z", False);
 
