@@ -1,0 +1,744 @@
+#include "Rift/Opt/Canonicalize.h"
+
+#include "Rift/HIR/Graph.h"
+#include "Rift/Universe/Universe.h"
+
+#include <bit>
+#include <cmath>
+#include <limits>
+#include <optional>
+
+namespace Rift::Opt {
+
+using namespace HIR;
+
+namespace {
+
+bool IsCommutative(Op op) { return op == Op::Add || op == Op::Mul || op == Op::And || op == Op::Or || op == Op::Xor; }
+
+template <typename To, typename From> To JavaFloatToInt(From f) {
+    if (std::isnan(f))
+        return 0;
+    if (f >= From(std::numeric_limits<To>::max()))
+        return std::numeric_limits<To>::max();
+    if (f <= From(std::numeric_limits<To>::min()))
+        return std::numeric_limits<To>::min();
+    return To(f);
+}
+
+i64 Wrap(Type t, i64 v) {
+    switch (t) {
+    case Type::Bool:
+        return v & 1;
+    case Type::I8:
+        return i8(v);
+    case Type::U16:
+        return u16(v);
+    case Type::I16:
+        return i16(v);
+    case Type::I32:
+        return i32(v);
+    default:
+        return v;
+    }
+}
+
+bool CompareInts(Cond c, i64 a, i64 b) {
+    switch (c) {
+    case Cond::Eq:
+        return a == b;
+    case Cond::Ne:
+        return a != b;
+    case Cond::Lt:
+        return a < b;
+    case Cond::Ge:
+        return a >= b;
+    case Cond::Gt:
+        return a > b;
+    case Cond::Le:
+        return a <= b;
+    case Cond::Below:
+        return u64(a) < u64(b);
+    case Cond::AboveEq:
+        return u64(a) >= u64(b);
+    case Cond::Above:
+        return u64(a) > u64(b);
+    case Cond::BelowEq:
+        return u64(a) <= u64(b);
+    }
+    return false;
+}
+
+bool CompareFloats(u64 aux, f64 a, f64 b) {
+    if (std::isnan(a) || std::isnan(b))
+        return (aux & CompareUnordered) || CompareCond(aux) == Cond::Ne;
+    switch (CompareCond(aux)) {
+    case Cond::Eq:
+        return a == b;
+    case Cond::Ne:
+        return a != b;
+    case Cond::Lt:
+        return a < b;
+    case Cond::Ge:
+        return a >= b;
+    case Cond::Gt:
+        return a > b;
+    case Cond::Le:
+        return a <= b;
+    default:
+        return false;
+    }
+}
+
+class Canonicalizer {
+public:
+    explicit Canonicalizer(Graph& g) : m_g(g), m_u(g.GetUniverse()) {}
+
+    CanonicalizeStats Run();
+
+private:
+    bool IsConst(ValueId v) const { return m_g.V(v).op == Op::Const; }
+    i64 IntOf(ValueId v) const { return Wrap(m_g.V(v).type, i64(m_g.V(v).aux)); }
+    f64 FloatOf(ValueId v) const {
+        const Value& x = m_g.V(v);
+        return x.type == Type::F32 ? f64(std::bit_cast<f32>(u32(x.aux))) : std::bit_cast<f64>(x.aux);
+    }
+    bool IsConstInt(ValueId v, i64 c) const { return IsConst(v) && IsInt(m_g.V(v).type) && IntOf(v) == c; }
+    bool IsNull(ValueId v) const { return m_g.V(v).op == Op::ConstNull || m_g.StampOf(v).IsAlwaysNull(); }
+    bool NonNull(ValueId v) const { return m_g.StampOf(v).IsNonNull(); }
+
+    ValueId MakeInt(ValueId at, Type t, i64 v);
+    ValueId MakeFloat(ValueId at, Type t, f64 v);
+    ValueId MakeBool(ValueId at, bool b) { return MakeInt(at, Type::Bool, b); }
+
+    void Track(ValueId v, u8 queued) {
+        if (m_queued.size() <= v)
+            m_queued.resize(usize(v) + 1, 0);
+        m_queued[v] = queued;
+    }
+    void Push(ValueId v) {
+        if (m_queued.size() <= v)
+            m_queued.resize(usize(v) + 1, 0);
+        if (!m_queued[v]) {
+            m_queued[v] = 1;
+            m_work.push_back(v);
+        }
+    }
+    void PushUsers(ValueId v) {
+        m_g.ForEachUse(v, [&](ValueId user, u32) { Push(user); });
+    }
+    void Replace(ValueId v, ValueId with);
+    void Visit(ValueId v);
+    ValueId Simplify(ValueId v);
+    ValueId FoldBinary(ValueId v);
+    ValueId SimplifyBinary(ValueId v);
+    ValueId SimplifyCompare(ValueId v);
+    ValueId SimplifyGuard(ValueId v);
+    ValueId FoldConvert(ValueId v);
+    bool SimplifyTerminator(ValueId v);
+    void CollapseTryJump(BlockId b);
+    bool SimplifyParams();
+    std::optional<bool> InstanceOfResult(ValueId obj, JClass* c) const;
+    bool MergeBlocks();
+
+    Graph& m_g;
+    Universe& m_u;
+    std::vector<ValueId> m_work;
+    std::vector<u8> m_queued;
+    CanonicalizeStats m_stats;
+    bool m_cfgChanged = false;
+};
+
+ValueId Canonicalizer::MakeInt(ValueId at, Type t, i64 v) {
+    ValueId c = m_g.InsertBefore(at, Op::Const, t, {}, u64(Wrap(t, v)));
+    Track(c, 1);
+    return c;
+}
+
+ValueId Canonicalizer::MakeFloat(ValueId at, Type t, f64 v) {
+    u64 bits = t == Type::F32 ? u64(std::bit_cast<u32>(f32(v))) : std::bit_cast<u64>(v);
+    ValueId c = m_g.InsertBefore(at, Op::Const, t, {}, bits);
+    Track(c, 1);
+    return c;
+}
+
+void Canonicalizer::Replace(ValueId v, ValueId with) {
+    PushUsers(v);
+    m_g.ReplaceAllUses(v, with);
+    BlockId b = m_g.V(v).block;
+    bool throwing = MayThrow(m_g.V(v).op);
+    for (u32 i = 0; i < m_g.OperandCount(v); ++i)
+        Push(m_g.Operand(v, i));
+    m_g.Remove(v);
+    if (throwing)
+        CollapseTryJump(b);
+}
+
+void Canonicalizer::CollapseTryJump(BlockId b) {
+    ValueId term = m_g.Terminator(b);
+    if (term == NoIndex || m_g.V(term).op != Op::TryJump)
+        return;
+    for (ValueId v = m_g.B(b).first; v != term; v = m_g.V(v).next)
+        if (MayThrow(m_g.V(v).op))
+            return;
+    m_g.FoldToJump(b, 0);
+    m_cfgChanged = true;
+}
+
+ValueId Canonicalizer::FoldBinary(ValueId v) {
+    const Value& x = m_g.V(v);
+    ValueId a = m_g.Operand(v, 0), b = m_g.Operand(v, 1);
+    if (!IsConst(a) || !IsConst(b))
+        return NoIndex;
+    Type t = x.type;
+    if (IsInt(t)) {
+        i64 l = IntOf(a), r = IntOf(b);
+        u32 mask = t == Type::I64 ? 63 : 31;
+        i64 out;
+        switch (x.op) {
+        case Op::Add:
+            out = i64(u64(l) + u64(r));
+            break;
+        case Op::Sub:
+            out = i64(u64(l) - u64(r));
+            break;
+        case Op::Mul:
+            out = i64(u64(l) * u64(r));
+            break;
+        case Op::Div:
+        case Op::Rem: {
+            if (r == 0)
+                return NoIndex;
+            i64 min = t == Type::I64 ? std::numeric_limits<i64>::min() : std::numeric_limits<i32>::min();
+            if (l == min && r == -1)
+                out = x.op == Op::Div ? min : 0;
+            else
+                out = x.op == Op::Div ? l / r : l % r;
+            break;
+        }
+        case Op::And:
+            out = l & r;
+            break;
+        case Op::Or:
+            out = l | r;
+            break;
+        case Op::Xor:
+            out = l ^ r;
+            break;
+        case Op::Shl:
+            out = i64(u64(l) << (r & mask));
+            break;
+        case Op::Shr:
+            out = l >> (r & mask);
+            break;
+        case Op::UShr:
+            out = t == Type::I64 ? i64(u64(l) >> (r & mask)) : i64(u32(l) >> (r & mask));
+            break;
+        default:
+            return NoIndex;
+        }
+        ++m_stats.folded;
+        return MakeInt(v, t, out);
+    }
+    if (IsFloat(t)) {
+        f64 l = FloatOf(a), r = FloatOf(b), out;
+        if (t == Type::F32) {
+            f32 fl = f32(l), fr = f32(r);
+            switch (x.op) {
+            case Op::Add: out = fl + fr; break;
+            case Op::Sub: out = fl - fr; break;
+            case Op::Mul: out = fl * fr; break;
+            case Op::Div: out = fl / fr; break;
+            case Op::Rem: out = std::fmod(fl, fr); break;
+            default: return NoIndex;
+            }
+        } else {
+            switch (x.op) {
+            case Op::Add: out = l + r; break;
+            case Op::Sub: out = l - r; break;
+            case Op::Mul: out = l * r; break;
+            case Op::Div: out = l / r; break;
+            case Op::Rem: out = std::fmod(l, r); break;
+            default: return NoIndex;
+            }
+        }
+        ++m_stats.folded;
+        return MakeFloat(v, t, out);
+    }
+    return NoIndex;
+}
+
+// Note: creating values may reallocate the value array; never hold a Value& across MakeInt/MakeFloat.
+ValueId Canonicalizer::SimplifyBinary(ValueId v) {
+    Value& x = m_g.V(v);
+    if (IsCommutative(x.op) && IsConst(m_g.Operand(v, 0)) && !IsConst(m_g.Operand(v, 1))) {
+        ValueId a = m_g.Operand(v, 0), b = m_g.Operand(v, 1);
+        m_g.SetOperand(v, 0, b);
+        m_g.SetOperand(v, 1, a);
+    }
+    if (ValueId f = FoldBinary(v); f != NoIndex)
+        return f;
+    ValueId a = m_g.Operand(v, 0), b = m_g.Operand(v, 1);
+    Type t = x.type;
+    if (!IsInt(t))
+        return NoIndex;
+    auto simplified = [&](ValueId r) {
+        ++m_stats.simplified;
+        return r;
+    };
+    switch (x.op) {
+    case Op::Add:
+    case Op::Or:
+    case Op::Xor:
+        if (IsConstInt(b, 0))
+            return simplified(a);
+        if (x.op == Op::Or && a == b)
+            return simplified(a);
+        if (x.op == Op::Xor && a == b)
+            return simplified(MakeInt(v, t, 0));
+        if (x.op == Op::Or && IsConstInt(b, -1))
+            return simplified(b);
+        break;
+    case Op::Sub:
+        if (IsConstInt(b, 0))
+            return simplified(a);
+        if (a == b)
+            return simplified(MakeInt(v, t, 0));
+        if (IsConst(b)) {
+            ValueId neg = MakeInt(v, t, i64(0 - u64(IntOf(b))));
+            m_g.V(v).op = Op::Add;
+            m_g.SetOperand(v, 1, neg);
+            Push(v);
+            return NoIndex;
+        }
+        break;
+    case Op::Mul:
+        if (IsConstInt(b, 1))
+            return simplified(a);
+        if (IsConstInt(b, 0))
+            return simplified(b);
+        if (IsConstInt(b, -1)) {
+            ValueId n = m_g.InsertBefore(v, Op::Neg, t, std::span<const ValueId>(&a, 1));
+            Push(n);
+            return simplified(n);
+        }
+        if (IsConst(b) && IntOf(b) > 0 && std::has_single_bit(u64(IntOf(b)))) {
+            ValueId sh = MakeInt(v, Type::I32, std::countr_zero(u64(IntOf(b))));
+            m_g.V(v).op = Op::Shl;
+            m_g.SetOperand(v, 1, sh);
+            ++m_stats.simplified;
+            Push(v);
+            return NoIndex;
+        }
+        break;
+    case Op::Div:
+        if (IsConstInt(b, 1))
+            return simplified(a);
+        break;
+    case Op::Rem:
+        if (IsConstInt(b, 1) || IsConstInt(b, -1))
+            return simplified(MakeInt(v, t, 0));
+        break;
+    case Op::And:
+        if (IsConstInt(b, -1) || a == b)
+            return simplified(a);
+        if (IsConstInt(b, 0))
+            return simplified(b);
+        break;
+    case Op::Shl:
+    case Op::Shr:
+    case Op::UShr: {
+        if (!IsConst(b))
+            break;
+        i64 mask = t == Type::I64 ? 63 : 31;
+        i64 amount = IntOf(b) & mask;
+        if (amount == 0)
+            return simplified(a);
+        if (amount != IntOf(b)) {
+            m_g.SetOperand(v, 1, MakeInt(v, Type::I32, amount));
+            Push(v);
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    return NoIndex;
+}
+
+ValueId Canonicalizer::SimplifyCompare(ValueId v) {
+    Value& x = m_g.V(v);
+    ValueId a = m_g.Operand(v, 0), b = m_g.Operand(v, 1);
+    Type t = m_g.V(a).type;
+    Cond c = CompareCond(x.aux);
+    if (IsConst(a) && !IsConst(b) && t != Type::Ref) {
+        m_g.SetOperand(v, 0, b);
+        m_g.SetOperand(v, 1, a);
+        x.aux = u64(Swap(c)) | (x.aux & CompareUnordered);
+        std::swap(a, b);
+        c = CompareCond(x.aux);
+    }
+    if (t == Type::Ref) {
+        if (a == b)
+            return ++m_stats.folded, MakeBool(v, c == Cond::Eq);
+        if ((IsNull(a) && NonNull(b)) || (IsNull(b) && NonNull(a)))
+            return ++m_stats.folded, MakeBool(v, c == Cond::Ne);
+        if (IsNull(a) && IsNull(b))
+            return ++m_stats.folded, MakeBool(v, c == Cond::Eq);
+        return NoIndex;
+    }
+    if (IsConst(a) && IsConst(b)) {
+        ++m_stats.folded;
+        return MakeBool(v, IsFloat(t) ? CompareFloats(x.aux, FloatOf(a), FloatOf(b)) : CompareInts(c, IntOf(a), IntOf(b)));
+    }
+    if (IsInt(t) && a == b)
+        return ++m_stats.folded, MakeBool(v, c == Cond::Eq || c == Cond::Ge || c == Cond::Le || c == Cond::AboveEq ||
+                                                 c == Cond::BelowEq);
+    Op inner = m_g.V(a).op;
+    if (t == Type::I32 && IsConstInt(b, 0) && (inner == Op::LCmp || inner == Op::FCmpL || inner == Op::FCmpG)) {
+        ValueId l = m_g.Operand(a, 0), r = m_g.Operand(a, 1);
+        u64 aux = u64(c);
+        if (inner != Op::LCmp) {
+            i64 nanResult = inner == Op::FCmpL ? -1 : 1;
+            if (CompareInts(c, nanResult, 0) && c != Cond::Ne)
+                aux |= CompareUnordered;
+        }
+        m_g.SetOperand(v, 0, l);
+        m_g.SetOperand(v, 1, r);
+        x.aux = aux;
+        Push(a);
+        Push(v);
+        ++m_stats.simplified;
+        return NoIndex;
+    }
+    if (t == Type::I32 && inner == Op::Extend && m_g.V(m_g.Operand(a, 0)).type == Type::Bool && IsConst(b) &&
+        (c == Cond::Eq || c == Cond::Ne)) {
+        i64 k = IntOf(b);
+        ValueId flag = m_g.Operand(a, 0);
+        if (k != 0 && k != 1)
+            return ++m_stats.folded, MakeBool(v, c == Cond::Ne);
+        if ((k == 1) == (c == Cond::Eq))
+            return ++m_stats.simplified, flag;
+    }
+    return NoIndex;
+}
+
+std::optional<bool> Canonicalizer::InstanceOfResult(ValueId obj, JClass* c) const {
+    if (IsNull(obj))
+        return false;
+    const Stamp& st = m_g.StampOf(obj);
+    if (!st.klass)
+        return std::nullopt;
+    if (st.IsNonNull() && m_u.IsAssignable(st.klass, c))
+        return true;
+    if (st.IsExact())
+        return st.IsNonNull() && m_u.IsAssignable(st.klass, c) ? std::optional<bool>(true) : std::optional<bool>(false);
+    if (!c->IsInterface() && !st.klass->IsInterface() && !st.klass->IsArray() && !c->IsArray() &&
+        !m_u.IsSubclassOf(st.klass, c) && !m_u.IsSubclassOf(c, st.klass))
+        return false;
+    return std::nullopt;
+}
+
+ValueId Canonicalizer::SimplifyGuard(ValueId v) {
+    const Value& x = m_g.V(v);
+    ValueId a = x.operandCount ? m_g.Operand(v, 0) : NoIndex;
+    auto removed = [&](ValueId r) {
+        ++m_stats.guardsRemoved;
+        return r;
+    };
+    switch (x.op) {
+    case Op::NullCheck:
+        if (NonNull(a))
+            return removed(a);
+        for (ValueId p = x.prev; p != NoIndex; p = m_g.V(p).prev)
+            if (m_g.V(p).op == Op::NullCheck && m_g.Operand(p, 0) == a)
+                return removed(p);
+        break;
+    case Op::DivZeroCheck:
+        if (IsConst(a) && IntOf(a) != 0)
+            return removed(a);
+        break;
+    case Op::NegativeSizeCheck:
+        if (IsConst(a) && IntOf(a) >= 0)
+            return removed(a);
+        break;
+    case Op::CheckCast: {
+        if (IsNull(a))
+            return removed(a);
+        const Stamp& st = m_g.StampOf(a);
+        if (st.klass && m_u.IsAssignable(st.klass, x.Ptr<JClass>()))
+            return removed(a);
+        break;
+    }
+    case Op::BoundsCheck: {
+        ValueId idx = m_g.Operand(v, 1);
+        const Value& arr = m_g.V(a);
+        if (IsConst(idx) && arr.op == Op::NewArray && IsConst(m_g.Operand(a, 0))) {
+            i64 i = IntOf(idx), n = IntOf(m_g.Operand(a, 0));
+            if (i >= 0 && i < n)
+                return removed(idx);
+        }
+        break;
+    }
+    case Op::ClassInit:
+        for (ValueId p = x.prev; p != NoIndex; p = m_g.V(p).prev)
+            if (m_g.V(p).op == Op::ClassInit && m_g.V(p).aux == x.aux) {
+                ++m_stats.guardsRemoved;
+                BlockId b = x.block;
+                m_g.Remove(v);
+                CollapseTryJump(b);
+                return NoIndex;
+            }
+        break;
+    default:
+        break;
+    }
+    return NoIndex;
+}
+
+ValueId Canonicalizer::FoldConvert(ValueId v) {
+    const Value& x = m_g.V(v);
+    ValueId a = m_g.Operand(v, 0);
+    Type from = m_g.V(a).type, to = x.type;
+    if (x.op == Op::Narrow) {
+        const Value& in = m_g.V(a);
+        if (in.op == Op::Extend && m_g.V(m_g.Operand(a, 0)).type == to)
+            return ++m_stats.simplified, m_g.Operand(a, 0);
+        if (in.op == Op::Narrow && BitWidth(m_g.V(m_g.Operand(a, 0)).type) >= BitWidth(in.type) &&
+            BitWidth(in.type) >= BitWidth(to)) {
+            m_g.SetOperand(v, 0, m_g.Operand(a, 0));
+            Push(a);
+            Push(v);
+            return NoIndex;
+        }
+        if (IsConst(a))
+            return ++m_stats.folded, MakeInt(v, to, IntOf(a));
+        return NoIndex;
+    }
+    if (x.op == Op::Extend) {
+        if (IsConst(a))
+            return ++m_stats.folded, MakeInt(v, to, IntOf(a));
+        return NoIndex;
+    }
+    if (!IsConst(a))
+        return NoIndex;
+    ++m_stats.folded;
+    if (IsInt(from) && IsInt(to))
+        return MakeInt(v, to, IntOf(a));
+    if (IsInt(from))
+        return MakeFloat(v, to, to == Type::F32 ? f64(f32(IntOf(a))) : f64(IntOf(a)));
+    f64 f = FloatOf(a);
+    if (to == Type::I32)
+        return MakeInt(v, to, JavaFloatToInt<i32>(f));
+    if (to == Type::I64)
+        return MakeInt(v, to, JavaFloatToInt<i64>(f));
+    return MakeFloat(v, to, to == Type::F32 ? f64(f32(f)) : f);
+}
+
+ValueId Canonicalizer::Simplify(ValueId v) {
+    const Value& x = m_g.V(v);
+    switch (x.op) {
+    case Op::Add:
+    case Op::Sub:
+    case Op::Mul:
+    case Op::Div:
+    case Op::Rem:
+    case Op::And:
+    case Op::Or:
+    case Op::Xor:
+    case Op::Shl:
+    case Op::Shr:
+    case Op::UShr:
+        return SimplifyBinary(v);
+    case Op::Neg: {
+        ValueId a = m_g.Operand(v, 0);
+        if (m_g.V(a).op == Op::Neg && IsInt(x.type))
+            return ++m_stats.simplified, m_g.Operand(a, 0);
+        if (IsConst(a)) {
+            ++m_stats.folded;
+            return IsInt(x.type) ? MakeInt(v, x.type, i64(0 - u64(IntOf(a)))) : MakeFloat(v, x.type, -FloatOf(a));
+        }
+        return NoIndex;
+    }
+    case Op::LCmp:
+    case Op::FCmpL:
+    case Op::FCmpG: {
+        ValueId a = m_g.Operand(v, 0), b = m_g.Operand(v, 1);
+        if (!IsConst(a) || !IsConst(b))
+            return NoIndex;
+        ++m_stats.folded;
+        if (x.op == Op::LCmp)
+            return MakeInt(v, Type::I32, IntOf(a) < IntOf(b) ? -1 : IntOf(a) > IntOf(b));
+        f64 l = FloatOf(a), r = FloatOf(b);
+        if (std::isnan(l) || std::isnan(r))
+            return MakeInt(v, Type::I32, x.op == Op::FCmpL ? -1 : 1);
+        return MakeInt(v, Type::I32, l < r ? -1 : l > r);
+    }
+    case Op::Compare:
+        return SimplifyCompare(v);
+    case Op::Convert:
+    case Op::Extend:
+    case Op::Narrow:
+        return FoldConvert(v);
+    case Op::InstanceOf: {
+        auto r = InstanceOfResult(m_g.Operand(v, 0), x.Ptr<JClass>());
+        if (!r)
+            return NoIndex;
+        ++m_stats.folded;
+        return MakeBool(v, *r);
+    }
+    case Op::ArrayLength: {
+        ValueId arr = m_g.Operand(v, 0);
+        if (m_g.V(arr).op == Op::NewArray)
+            return ++m_stats.simplified, m_g.Operand(arr, 0);
+        return NoIndex;
+    }
+    default:
+        if (IsGuard(x.op) || x.op == Op::ClassInit)
+            return SimplifyGuard(v);
+        return NoIndex;
+    }
+}
+
+bool Canonicalizer::SimplifyTerminator(ValueId v) {
+    const Value& x = m_g.V(v);
+    BlockId b = x.block;
+    if (x.op == Op::Branch) {
+        ValueId c = m_g.Operand(v, 0);
+        if (IsConst(c)) {
+            m_g.FoldToJump(b, IntOf(c) ? 0 : 1);
+            ++m_stats.branchesFolded;
+            return true;
+        }
+        const auto& succs = m_g.B(b).succs;
+        if (succs[0].target == succs[1].target && succs[0].argCount == 0 && succs[1].argCount == 0) {
+            m_g.FoldToJump(b, 0);
+            ++m_stats.branchesFolded;
+            return true;
+        }
+    } else if (x.op == Op::Switch) {
+        ValueId key = m_g.Operand(v, 0);
+        if (IsConst(key)) {
+            const SwitchTable* table = x.Ptr<SwitchTable>();
+            i64 k = IntOf(key);
+            u32 succ = 0;
+            for (u32 i = 0; i < table->count; ++i)
+                if (table->keys[i] == k)
+                    succ = i + 1;
+            m_g.FoldToJump(b, succ);
+            ++m_stats.branchesFolded;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Canonicalizer::SimplifyParams() {
+    bool changed = false;
+    std::vector<ValueId> scratch;
+    for (BlockId b = 1; b < m_g.BlockCount(); ++b) {
+        Block& blk = m_g.B(b);
+        if (blk.dead || blk.preds.empty())
+            continue;
+        for (u32 i = 0; i < blk.params.size();) {
+            ValueId param = blk.params[i];
+            ValueId same = NoIndex;
+            bool unique = true;
+            for (const PredEdge& p : blk.preds) {
+                const Edge& e = m_g.B(p.block).succs[p.succIndex];
+                ValueId arg = m_g.Operand(m_g.Terminator(p.block), e.argBegin + i);
+                if (arg == param || arg == same)
+                    continue;
+                if (same != NoIndex) {
+                    unique = false;
+                    break;
+                }
+                same = arg;
+            }
+            if (!unique || same == NoIndex) {
+                ++i;
+                continue;
+            }
+            PushUsers(param);
+            m_g.ReplaceAllUses(param, same);
+            m_g.RemoveParam(b, i);
+            ++m_stats.paramsRemoved;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+bool Canonicalizer::MergeBlocks() {
+    bool changed = false;
+    for (BlockId b : m_g.ReversePostOrder()) {
+        if (m_g.B(b).dead)
+            continue;
+        while (true) {
+            ValueId t = m_g.Terminator(b);
+            if (t == NoIndex || m_g.V(t).op != Op::Jump)
+                break;
+            BlockId to = m_g.B(b).succs[0].target;
+            for (ValueId p : m_g.B(to).params)
+                PushUsers(p);
+            if (!m_g.MergeIntoPredecessor(b, to))
+                break;
+            ++m_stats.blocksMerged;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+void Canonicalizer::Visit(ValueId v) {
+    const Value& x = m_g.V(v);
+    if (x.op == Op::Nop || x.block == NoIndex || x.op == Op::Param)
+        return;
+    if (IsTerminator(x.op)) {
+        if (SimplifyTerminator(v))
+            m_cfgChanged = true;
+        return;
+    }
+    bool removable = (IsPure(x.op) && !MayThrow(x.op)) || x.op == Op::GetField || x.op == Op::GetStatic ||
+                     x.op == Op::ArrayLoad || x.op == Op::ArrayLength;
+    if (removable && !m_g.HasUses(v)) {
+        for (u32 i = 0; i < x.operandCount; ++i)
+            Push(m_g.Operand(v, i));
+        m_g.Remove(v);
+        ++m_stats.deadRemoved;
+        return;
+    }
+    ValueId r = Simplify(v);
+    if (r != NoIndex && r != v) {
+        Push(r);
+        Replace(v, r);
+    }
+}
+
+CanonicalizeStats Canonicalizer::Run() {
+    for (int round = 0; round < 8; ++round) {
+        m_queued.assign(m_g.ValueCount(), 0);
+        for (BlockId b : m_g.ReversePostOrder())
+            m_g.ForEachValue(b, [&](ValueId v) { Push(v); });
+        m_cfgChanged = false;
+        while (!m_work.empty()) {
+            ValueId v = m_work.back();
+            m_work.pop_back();
+            Track(v, 0);
+            Visit(v);
+        }
+        if (m_cfgChanged)
+            m_g.RemoveUnreachableBlocks();
+        bool params = SimplifyParams();
+        bool merged = MergeBlocks();
+        if (!m_cfgChanged && !params && !merged)
+            break;
+    }
+    return m_stats;
+}
+
+} // namespace
+
+CanonicalizeStats Canonicalize(Graph& g) { return Canonicalizer(g).Run(); }
+
+} // namespace Rift::Opt

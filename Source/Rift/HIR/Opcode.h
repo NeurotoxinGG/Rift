@@ -56,4 +56,8 @@ constexpr Cond Swap(Cond c) {
 
 const char* CondName(Cond c);
 
+// Compare aux layout: low bits hold the Cond; for float operands this bit makes the result true when unordered.
+inline constexpr u64 CompareUnordered = 0x80;
+constexpr Cond CompareCond(u64 aux) { return Cond(aux & 0x7f); }
+
 } // namespace Rift::HIR

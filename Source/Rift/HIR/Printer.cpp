@@ -53,7 +53,7 @@ void Printer::Aux(const Value& v) {
         Str(Symbol{u32(v.aux)});
         break;
     case Op::Compare:
-        Append(" %s", CondName(Cond(v.aux)));
+        Append(" %s%s", CondName(CompareCond(v.aux)), v.aux & CompareUnordered ? ".u" : "");
         break;
     case Op::ConstClass:
     case Op::ClassInit:
