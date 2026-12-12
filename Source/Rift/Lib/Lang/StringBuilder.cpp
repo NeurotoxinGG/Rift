@@ -1,6 +1,7 @@
 #include "Rift/Lib/Core/Abi.h"
 #include "Rift/Lib/Core/Tables.h"
 #include "Rift/Lib/Kernels/Digits.h"
+#include "Rift/Lib/Kernels/FloatFormat.h"
 #include "Rift/Lib/Kernels/Search.h"
 #include "Rift/Lib/Lang/StringData.h"
 #include "Rift/Lib/Util/ArrayOps.h"
@@ -176,6 +177,30 @@ template <typename T> Object* AppendInteger(VmThread* t, Object* sb, T v) {
     return AppendAscii(t, sb, buf, i32(n));
 }
 
+// append(double) and append(float) reserve the longest rendering before writing.
+template <typename T> Object* AppendFloating(VmThread* t, Object* sb, T v) {
+    char buf[32];
+    u32 n;
+    i32 reserve;
+    if constexpr (sizeof(T) == 8) {
+        n = K::FormatDouble(v, buf);
+        reserve = i32(K::MaxDoubleChars);
+    } else {
+        n = K::FormatFloat(v, buf);
+        reserve = i32(K::MaxFloatChars);
+    }
+    i32 count = SbCount(sb);
+    Array* value = EnsureSame(t, sb, count + reserve);
+    if (!value)
+        return nullptr;
+    if (SbCoder(sb) == Latin1)
+        PutAscii<u8>(value, count, buf, i32(n));
+    else
+        PutAscii<u16>(value, count, buf, i32(n));
+    SbCount(sb) = count + i32(n);
+    return sb;
+}
+
 Object* AppendBool(VmThread* t, Object* sb, bool b) {
     return b ? AppendAscii(t, sb, "true", 4) : AppendAscii(t, sb, "false", 5);
 }
@@ -254,6 +279,8 @@ std::span<const LibIntrinsic> StringBuilderIntrinsics() {
         Entry<AppendChar>(B, "append", "(C)Ljava/lang/StringBuilder;", F | TableOnly, Oom),
         Entry<AppendInteger<i32>>(B, "append", "(I)Ljava/lang/StringBuilder;", F, Oom),
         Entry<AppendInteger<i64>>(B, "append", "(J)Ljava/lang/StringBuilder;", F, Oom),
+        Entry<AppendFloating<f64>>(B, "append", "(D)Ljava/lang/StringBuilder;", F, Oom),
+        Entry<AppendFloating<f32>>(B, "append", "(F)Ljava/lang/StringBuilder;", F, Oom),
         Entry<AppendBool>(B, "append", "(Z)Ljava/lang/StringBuilder;", F | TableOnly, Oom),
         Entry<AppendChars>(B, "append", "([C)Ljava/lang/StringBuilder;", F | MayThrowNpe,
                            "java/lang/NullPointerException,java/lang/OutOfMemoryError"),

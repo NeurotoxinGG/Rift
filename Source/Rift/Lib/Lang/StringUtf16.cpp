@@ -90,7 +90,7 @@ namespace {
 
 // StringUTF16.toBytes0 allocates its result.
 Array* ToBytes(VmThread* t, Array* chars, i32 off, i32 n) {
-    if (n > (0x7fffffff >> 1))
+    if (n >= (0x7fffffff >> 1))
         return Throw(*t, "java/lang/OutOfMemoryError", "UTF16 String size is " + std::to_string(n) +
                                                            ", should be less than " + std::to_string(0x7fffffff >> 1)),
                nullptr;

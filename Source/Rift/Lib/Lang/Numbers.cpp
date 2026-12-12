@@ -1,6 +1,7 @@
 #include "Rift/Lib/Core/Abi.h"
 #include "Rift/Lib/Core/Tables.h"
 #include "Rift/Lib/Kernels/Digits.h"
+#include "Rift/Lib/Kernels/FloatFormat.h"
 #include "Rift/Lib/Lang/CharProps.h"
 #include "Rift/Lib/Lang/StringData.h"
 
@@ -64,6 +65,16 @@ Object* UnsignedRadixToString(VmThread* t, u64 v, i32 radix) {
         v /= u32(radix);
     } while (v);
     return Ascii(t, p, u32(end - p));
+}
+
+Object* DoubleToString(VmThread* t, f64 v) {
+    char buf[32];
+    return Ascii(t, buf, K::FormatDouble(v, buf));
+}
+
+Object* FloatToString(VmThread* t, f32 v) {
+    char buf[32];
+    return Ascii(t, buf, K::FormatFloat(v, buf));
 }
 
 Object* IntToStringRadix(VmThread* t, i32 v, i32 radix) { return RadixToString(t, v, radix); }
@@ -178,6 +189,10 @@ std::span<const LibIntrinsic> NumberIntrinsics() {
         Entry<LongUnsignedRadix>(L, "toUnsignedString", "(JI)Ljava/lang/String;", Alloc, Oom),
         Entry<ParseLong>(L, "parseLong", "(Ljava/lang/String;)J", NoAlloc | ReadsHeap | MayThrowOther, Nfe),
         Entry<ParseLongRadix>(L, "parseLong", "(Ljava/lang/String;I)J", NoAlloc | ReadsHeap | MayThrowOther, Nfe),
+        Entry<DoubleToString>("java/lang/Double", "toString", "(D)Ljava/lang/String;", Alloc, Oom),
+        Entry<FloatToString>("java/lang/Float", "toString", "(F)Ljava/lang/String;", Alloc, Oom),
+        Entry<DoubleToString>("java/lang/String", "valueOf", "(D)Ljava/lang/String;", Alloc, Oom),
+        Entry<FloatToString>("java/lang/String", "valueOf", "(F)Ljava/lang/String;", Alloc, Oom),
         Entry<IntToString>("java/lang/String", "valueOf", "(I)Ljava/lang/String;", Alloc, Oom),
         Entry<LongToString>("java/lang/String", "valueOf", "(J)Ljava/lang/String;", Alloc, Oom),
     };
