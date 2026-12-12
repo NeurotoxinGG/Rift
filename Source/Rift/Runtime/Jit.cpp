@@ -1235,6 +1235,11 @@ bool Lowering::LowerValue(H::ValueId v) {
         } else if (m->IsNative() || m->IsAbstract() || m->id >= Jit::TableSize) {
             MV area = StoreArgs(v, 0);
             res = Call(Fn(&HInvoke), Ty::I64, {m_thread, KMethod(m), area, n});
+        } else if (m == G.Method()) {
+            // Recursion enters this code directly.
+            std::vector<MV> args = EntryArgs(M::None, v);
+            args.erase(args.begin());
+            res = F.EmitN(m_cur, M::Op::Call, Ty::I64, args, M::SelfCall);
         } else {
             MV e = Ld(M::Mem::U64, Ty::I64, KS(m_table + m->id, "slot:" + MethodKey(m)), 0);
             MB join = NewBlock(), fast = NewBlock(), slow = NewBlock(true);

@@ -176,6 +176,7 @@ private:
     // register keeps its upper half across a call.
     std::vector<std::pair<ValueId, i32>> m_vecSaves;
     bool m_hasVec = false;
+    Label m_entry;
     u32 m_usedGpr = 0, m_usedXmm = 0;
     u32 m_maxStackArgs = 0;
     u32 m_areaBytes = 0;
@@ -1353,6 +1354,8 @@ void Gen::EmitInst(ValueId v) {
         ParallelMove(moves);
         if (first) {
             A.CallR(target);
+        } else if (in.sym == None && in.imm == SelfCall) {
+            A.CallL(m_entry);
         } else if (in.sym != None) {
             m_relocs.push_back({A.MovRI64(Scratch1, in.imm), in.sym});
             A.CallR(Scratch1);
@@ -1649,6 +1652,8 @@ void Gen::EmitBlock(BlockId b, BlockId next) {
 }
 
 void Gen::Emit() {
+    m_entry = A.NewLabel();
+    A.Bind(m_entry);
     for (Gpr g : m_pushed)
         A.Push(g);
     if (m_frame)

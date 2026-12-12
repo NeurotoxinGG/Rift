@@ -349,6 +349,12 @@ void Assembler::Jmp(Label l) {
     Bytes32(0);
 }
 
+void Assembler::CallL(Label l) {
+    Byte(0xe8);
+    m_fixups.push_back({Offset(), l.id});
+    Bytes32(0);
+}
+
 void Assembler::Jcc(Cc c, Label l) {
     Byte(0x0f);
     Byte(u8(0x80 | u8(c)));

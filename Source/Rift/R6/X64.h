@@ -90,6 +90,7 @@ public:
     void Xchg(bool w64, Gpr a, Gpr b);
 
     void Jmp(Label l);
+    void CallL(Label l);
     void Jcc(Cc c, Label l);
     void JmpR(Gpr r);
     void CallR(Gpr r);

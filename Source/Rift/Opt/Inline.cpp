@@ -87,7 +87,7 @@ JMethod* Inliner::Target(ValueId invoke) {
 std::unique_ptr<Graph> Inliner::Callee(JMethod* m) {
     if (m->IsNative() || m->IsAbstract() || !m->info || !m->info->code)
         return nullptr;
-    if ((m == G.Method() && m_round > 0) || (O.allow && !O.allow(m)))
+    if ((m == G.Method() && m_round > 1) || (O.allow && !O.allow(m)))
         return nullptr;
     if (auto it = m_rejected.find(m); it != m_rejected.end() && it->second)
         return nullptr;

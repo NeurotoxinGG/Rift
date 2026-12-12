@@ -82,6 +82,9 @@ enum class Op : u8 {
 
 inline bool IsTerminator(Op op) { return op >= Op::Jump; }
 
+// The imm of a Call to the function being compiled, entered directly.
+constexpr i64 SelfCall = -1;
+
 struct Inst {
     Op op;
     Ty ty;
