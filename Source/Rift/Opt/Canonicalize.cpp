@@ -175,14 +175,8 @@ void Canonicalizer::Replace(ValueId v, ValueId with) {
 }
 
 void Canonicalizer::CollapseTryJump(BlockId b) {
-    ValueId term = m_g.Terminator(b);
-    if (term == NoIndex || m_g.V(term).op != Op::TryJump)
-        return;
-    for (ValueId v = m_g.B(b).first; v != term; v = m_g.V(v).next)
-        if (MayThrow(m_g.V(v).op))
-            return;
-    m_g.FoldToJump(b, 0);
-    m_cfgChanged = true;
+    if (m_g.CollapseTryJump(b))
+        m_cfgChanged = true;
 }
 
 ValueId Canonicalizer::FoldBinary(ValueId v) {

@@ -10,7 +10,7 @@
 #include "Rift/HIR/GraphBuilder.h"
 #include "Rift/HIR/Printer.h"
 #include "Rift/HIR/Verifier.h"
-#include "Rift/Opt/Canonicalize.h"
+#include "Rift/Opt/Pipeline.h"
 #include "Rift/Universe/Universe.h"
 
 #include <algorithm>
@@ -217,8 +217,10 @@ int Hir(const Args& args) {
             Diagnostics::Get().Error(err);
             continue;
         }
-        if (args.Has("opt"))
-            Opt::Canonicalize(*g);
+        if (args.Has("opt")) {
+            Opt::PipelineStats st;
+            Opt::Optimize(*g, st);
+        }
         std::vector<std::string> errors;
         if (!HIR::Verify(*g, errors))
             for (const std::string& e : errors)
@@ -267,8 +269,8 @@ int HirCheck(const Args& args) {
     bool verbose = args.Has("verbose");
     bool optimize = args.Has("opt");
     bool trace = args.Has("trace");
-    u64 folded = 0, simplified = 0, guards = 0, branches = 0, params = 0, dead = 0, merged = 0, optValues = 0,
-        optBlocks = 0;
+    Opt::PipelineStats st;
+    u64 optValues = 0, optBlocks = 0;
     for (const std::string& name : names) {
         task->SetMessage(name);
         task->Advance();
@@ -297,14 +299,7 @@ int HirCheck(const Args& args) {
             values += LiveValues(*g);
             blocks += LiveBlocks(*g);
             if (optimize) {
-                auto st = Opt::Canonicalize(*g);
-                folded += st.folded;
-                simplified += st.simplified;
-                guards += st.guardsRemoved;
-                branches += st.branchesFolded;
-                params += st.paramsRemoved;
-                dead += st.deadRemoved;
-                merged += st.blocksMerged;
+                Opt::Optimize(*g, st);
                 optValues += LiveValues(*g);
                 optBlocks += LiveBlocks(*g);
             }
@@ -333,13 +328,16 @@ int HirCheck(const Args& args) {
         if (optimize) {
             t.Row({"values", delta(values, optValues)});
             t.Row({"blocks", delta(blocks, optBlocks)});
-            t.Row({"constants folded", FormatCount(folded)});
-            t.Row({"simplified", FormatCount(simplified)});
-            t.Row({"guards removed", FormatCount(guards)});
-            t.Row({"branches folded", FormatCount(branches)});
-            t.Row({"params removed", FormatCount(params)});
-            t.Row({"dead removed", FormatCount(dead)});
-            t.Row({"blocks merged", FormatCount(merged)});
+            t.Row({"constants folded", FormatCount(st.canon.folded)});
+            t.Row({"simplified", FormatCount(st.canon.simplified)});
+            t.Row({"guards removed", FormatCount(u64(st.canon.guardsRemoved) + st.gvn.guardsEliminated)});
+            t.Row({"class inits removed", FormatCount(st.gvn.classInitsEliminated)});
+            t.Row({"values numbered", FormatCount(st.gvn.valuesNumbered)});
+            t.Row({"conditions folded", FormatCount(st.gvn.conditionsFolded)});
+            t.Row({"branches folded", FormatCount(st.canon.branchesFolded)});
+            t.Row({"params removed", FormatCount(st.canon.paramsRemoved)});
+            t.Row({"dead removed", FormatCount(st.canon.deadRemoved)});
+            t.Row({"blocks merged", FormatCount(st.canon.blocksMerged)});
         } else {
             t.Row({"values", FormatCount(values)});
             t.Row({"blocks", FormatCount(blocks)});

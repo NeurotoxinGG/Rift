@@ -152,6 +152,17 @@ void Graph::FoldToJump(BlockId b, u32 keep) {
     m_values[j].bci = bci;
 }
 
+bool Graph::CollapseTryJump(BlockId b) {
+    ValueId term = Terminator(b);
+    if (term == NoIndex || m_values[term].op != Op::TryJump)
+        return false;
+    for (ValueId v = m_blocks[b].first; v != term; v = m_values[v].next)
+        if (MayThrow(m_values[v].op))
+            return false;
+    FoldToJump(b, 0);
+    return true;
+}
+
 void Graph::RemoveParam(BlockId b, u32 index) {
     Block& blk = m_blocks[b];
     ValueId param = blk.params[index];
