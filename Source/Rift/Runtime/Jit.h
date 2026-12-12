@@ -30,6 +30,10 @@ struct JitOptions {
     bool escapeAnalysis = true;
     bool unroll = true;
     bool vectorize = true;
+    // Two tiers: hot methods compile first with shallow inlining, and those that keep running (tierUp entries and
+    // loop iterations) compile again with full inlining. Off, everything compiles once with full inlining.
+    bool tiered = true;
+    u32 tierUp = 10000;
 };
 
 // Compiles hot methods from their optimized HIR through MIR and R6 into executable memory.
@@ -41,6 +45,8 @@ public:
     const JitOptions& Options() const { return m_options; }
     // Returns the compiled entry of m, or nullptr when it cannot be compiled.
     JitEntry Compile(VmThread& t, JMethod* m);
+    // Compiles a first-tier method again with full inlining and installs it.
+    void TierUp(VmThread& t, JMethod* m);
 
     // Compiled entries by method id. The table never moves, so compiled code reads it directly.
     static constexpr u32 TableSize = 1u << 20;
@@ -66,7 +72,10 @@ private:
     };
     std::map<std::pair<JClass*, JMethod*>, ReceiverSet> m_receivers;
     std::vector<std::pair<JClass*, JMethod*>> Receivers(JClass* bound, JMethod* resolved, u32 limit);
-    std::unique_ptr<HIR::Graph> Optimized(JMethod* m, std::string& err, bool aot = false);
+    std::unique_ptr<HIR::Graph> Optimized(JMethod* m, std::string& err, bool aot = false, bool quick = false);
+    JitEntry CompileTier(VmThread& t, JMethod* m, bool quick);
+    u32* m_counters = nullptr; // first-tier entry and loop counts, by method id
+    std::vector<u8> m_tier;    // 1 or 2 once compiled, by method id
     JMethod* FindMethod(std::string_view key);
     JField* FindField(std::string_view key);
     bool Resolve(VmThread& t, std::string_view sym, MethodCode* frame, u64& out, std::string& err);

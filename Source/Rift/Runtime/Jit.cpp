@@ -197,6 +197,11 @@ u64 HMonitorExit(VmThread* t, Object* o) {
     return 0;
 }
 
+u64 HTierUp(VmThread* t, JMethod* m) {
+    t->vm->Interp().GetJit().TierUp(*t, m);
+    return 0;
+}
+
 u64 HYield(VmThread* t) {
     t->vm->YieldLock(*t);
     return 0;
@@ -235,6 +240,7 @@ template <typename F> i64 Fn(F* f) { return i64(reinterpret_cast<uintptr_t>(f));
 #define RIFT_JIT_HELPERS(X)                                                                                            \
     X(HThrow) X(HLinkError) X(HInitClass) X(HNew) X(HNewArray) X(HNewMulti) X(HAssignable) X(HArrayStoreCheck)         \
     X(HInvoke) X(HInvokeVirtual) X(HInvokeHandle) X(HResolveConstant) X(HMonitorEnter) X(HMonitorExit) X(HYield)       \
+    X(HTierUp)                                                                                                         \
     X(HFRem32) X(HFRem64) X(HRound64) X(HRound32) X(HFma64) X(HFma32) X(HMemMove)
 
 // Method handle forms are spun at run time and named by a counter, so an image cannot name them. Call site classes
@@ -373,8 +379,9 @@ M::Cond MirCond(H::Cond c) { return M::Cond(u8(c)); }
 class Lowering {
 public:
     Lowering(Vm& vm, VmThread& t, H::Graph& g, M::Function& f, MethodCode& frameCode, std::deque<InlineCache>& caches,
-             JitEntry* table, bool aot = false)
-        : m_vm(vm), m_t(t), G(g), F(f), m_frameCode(frameCode), m_caches(caches), m_table(table), m_aot(aot) {}
+             JitEntry* table, bool aot = false, u32* counter = nullptr, u32 tierUp = 0)
+        : m_vm(vm), m_t(t), G(g), F(f), m_frameCode(frameCode), m_caches(caches), m_table(table), m_aot(aot),
+          m_counter(counter), m_tierUp(tierUp) {}
 
     u32 CacheCount() const { return m_cacheCount; }
     const std::vector<std::pair<std::string, u64>>& Checks() const { return m_checks; }
@@ -515,6 +522,12 @@ private:
     MethodCode& m_frameCode;
     std::deque<InlineCache>& m_caches;
     JitEntry* m_table;
+    u32* m_counter; // first-tier code counts entries and loop iterations here
+    u32 m_tierUp;
+    void Count() {
+        MV addr = K(Ptr(m_counter));
+        St(M::Mem::U32, addr, 0, E(M::Op::Add, Ty::I32, {Ld(M::Mem::U32, Ty::I32, addr, 0), K(1, Ty::I32)}));
+    }
     bool m_aot = false;
     std::string m_aotError;
     std::vector<std::pair<std::string, u64>> m_checks;
@@ -770,6 +783,8 @@ M::ValueId Lowering::Allocate(MV bytes, RClass* klass, MV length, const std::fun
 }
 
 void Lowering::Poll() {
+    if (m_counter && !m_leaf)
+        Count();
     MV waiters = Ld(M::Mem::U32, Ty::I32, m_pollAddr, 0);
     MV c = Cmp(M::Cond::Ne, waiters, K(0, Ty::I32));
     MB slow = NewBlock(true), cont = NewBlock();
@@ -1855,6 +1870,18 @@ bool Lowering::Run(std::string& error) {
     F.Ret(m_cur, K(0));
     m_cur = body;
     PushFrame();
+    if (m_counter) {
+        MV addr = K(Ptr(m_counter));
+        MV n = E(M::Op::Add, Ty::I32, {Ld(M::Mem::U32, Ty::I32, addr, 0), K(1, Ty::I32)});
+        St(M::Mem::U32, addr, 0, n);
+        MB up = NewBlock(true), go = NewBlock();
+        Branch(Cmp(M::Cond::AboveEq, n, K(i64(m_tierUp), Ty::I32)), up, go);
+        m_cur = up;
+        SetSite(0);
+        Call(Fn(&HTierUp), Ty::I64, {m_thread, K(Ptr(G.Method()))});
+        F.Jump(m_cur, go);
+        m_cur = go;
+    }
     }
     std::vector<MV> params;
     const auto& hparams = G.B(G.Entry()).params;
@@ -1925,6 +1952,11 @@ Jit::Jit(Vm& vm) : m_vm(vm) {
         m_options.enabled = std::string_view(e) != "0";
     if (const char* e = std::getenv("RIFT_RECORD"))
         m_record = std::fopen(e, "a");
+    m_counters = static_cast<u32*>(VirtualAlloc(nullptr, TableSize * sizeof(u32), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (const char* e = std::getenv("RIFT_TIERED"))
+        m_options.tiered = std::string_view(e) != "0";
+    if (const char* e = std::getenv("RIFT_TIER_UP"))
+        m_options.tierUp = u32(std::strtoul(e, nullptr, 10));
     if (const char* e = std::getenv("RIFT_JIT_THRESHOLD"))
         m_options.threshold = u32(std::strtoul(e, nullptr, 10));
     if (const char* e = std::getenv("RIFT_JIT_LIMIT"))
@@ -1975,7 +2007,7 @@ Jit::~Jit() {
         std::fprintf(stderr, "[jit] %u methods, %zu bytes of code\n", m_compiled, m_codeBytes);
 }
 
-std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot) {
+std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot, bool quick) {
     auto g = H::BuildGraph(m_vm.U(), m, {}, err);
     if (!g)
         return nullptr;
@@ -2000,12 +2032,12 @@ std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot)
                 const char* e = std::getenv("RIFT_INLINE_GROWTH");
                 return e ? u32(std::atoi(e)) : 3000u;
             }();
-            io.maxGrowth = growth;
+            io.maxGrowth = quick ? std::min(growth, 1000u) : growth;
             static const u32 depth = [] {
                 const char* e = std::getenv("RIFT_INLINE_DEPTH");
                 return e ? u32(std::atoi(e)) : 8u;
             }();
-            io.rounds = depth;
+            io.rounds = quick ? std::min(depth, 3u) : depth;
             io.profile = [&](JMethod* method, u32 bci) {
                 std::vector<JClass*> out;
                 for (RClass* k : m_vm.Interp().Profile(method, bci).classes)
@@ -2048,16 +2080,39 @@ std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot)
     return g;
 }
 
-JitEntry Jit::Compile(VmThread& t, JMethod* m) {
+JitEntry Jit::Compile(VmThread& t, JMethod* m) { return CompileTier(t, m, m_options.tiered); }
+
+void Jit::TierUp(VmThread& t, JMethod* m) {
+    m_counters[m->id] = 0;
+    if (m->id < m_tier.size() && m_tier[m->id] == 2)
+        return;
+    if (m_tier.size() <= m->id)
+        m_tier.resize(usize(m->id) + 4096, 0);
+    m_tier[m->id] = 2; // also when the compile fails: the first tier stays
+    Object* pending = t.exception;
+    t.exception = nullptr;
+    if (JitEntry e = CompileTier(t, m, false))
+        m_table[m->id] = e;
+    t.exception = pending;
+}
+
+JitEntry Jit::CompileTier(VmThread& t, JMethod* m, bool quick) {
     if (m_compiled >= m_options.limit)
         return nullptr;
     std::string name = MethodName(m_vm, m);
     if (!m_options.only.empty() && name.find(m_options.only) == std::string::npos)
         return nullptr;
     std::string err;
-    auto g = Optimized(m, err);
+    auto g = Optimized(m, err, false, quick);
     if (!g)
         return nullptr;
+    if (m_tier.size() <= m->id)
+        m_tier.resize(usize(m->id) + 4096, 0);
+    if (!quick)
+        m_tier[m->id] = 2;
+    else if (m_tier[m->id] == 0)
+        m_tier[m->id] = 1;
+    m_counters[m->id] = 0;
 
     auto& caches = Caches();
     if (const char* d = std::getenv("RIFT_HIR_DUMP"); d && name.find(d) != std::string::npos)
@@ -2066,7 +2121,8 @@ JitEntry Jit::Compile(VmThread& t, JMethod* m) {
     frameCode->method = m;
     M::Function f;
     f.name = name;
-    Lowering lower(m_vm, t, *g, f, *frameCode, caches, m_table);
+    Lowering lower(m_vm, t, *g, f, *frameCode, caches, m_table, false, quick ? &m_counters[m->id] : nullptr,
+                   m_options.tierUp);
     if (!lower.Run(err)) {
         if (m_options.trace)
             std::fprintf(stderr, "[jit] skip %s: %s\n", name.c_str(), err.c_str());
