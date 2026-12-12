@@ -59,6 +59,13 @@ private:
 
     bool NonNull(ValueId v) const { return G.V(v).op == Op::NullCheck || G.StampOf(v).IsNonNull(); }
 
+    // Whether every object v can hold has field f. Inside an inlined virtual call v may be typed by an interface
+    // while f belongs to the one class a guard let through; loading f ahead of that guard reads some other object.
+    bool HasField(ValueId v, const JField* f) const {
+        const Stamp& s = G.StampOf(v);
+        return s.klass && G.GetUniverse().IsAssignable(s.klass, f->owner);
+    }
+
     // A block outside the loop that is the only way in and falls straight into the header.
     BlockId Preheader(const Analysis::Loop& loop, const std::unordered_set<BlockId>& in) {
         BlockId outside = NoIndex;
@@ -146,10 +153,15 @@ private:
         case Op::GetField: {
             // Final fields are trusted: no call changes one once its object is constructed.
             const JField* f = x.Ptr<JField>();
-            return (!s.calls || f->IsFinal()) && !f->IsVolatile() && !s.storedFields.count(f) && NonNull(G.Operand(v, 0));
+            return (!s.calls || f->IsFinal()) && !f->IsVolatile() && !s.storedFields.count(f) &&
+                   NonNull(G.Operand(v, 0)) && HasField(G.Operand(v, 0), f);
         }
-        case Op::GetStatic:
-            return !s.calls && !x.Ptr<JField>()->IsVolatile() && !s.storedFields.count(x.Ptr<JField>());
+        case Op::GetStatic: {
+            const JField* f = x.Ptr<JField>();
+            Universe& u = G.GetUniverse();
+            bool stable = u.stableStatic && u.stableStatic(f);
+            return (!s.calls || stable) && !f->IsVolatile() && !s.storedFields.count(f);
+        }
         default:
             return false;
         }
@@ -331,6 +343,8 @@ private:
                 ValueId base = Strip(G.Operand(v, 0));
                 auto [it, fresh] = baseOf.emplace(f, base);
                 if (!fresh && it->second != base)
+                    bad.insert(f);
+                if (!HasField(base, f))
                     bad.insert(f);
                 if (in.count(G.V(base).block) || f->IsVolatile())
                     bad.insert(f);

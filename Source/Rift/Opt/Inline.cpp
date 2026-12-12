@@ -265,13 +265,16 @@ bool Inliner::GuardedDispatch(ValueId invoke, std::vector<ValueId>& sites) {
         return false;
     auto* m = inv.Ptr<JMethod>();
     ValueId recv = G.Operand(invoke, 0);
+    // The call may name a subclass of what the receiver's stamp says, once a guard has narrowed it.
     JClass* bound = G.StampOf(recv).klass ? G.StampOf(recv).klass : m->owner;
+    if (!m->owner->IsInterface() && U.IsAssignable(m->owner, bound))
+        bound = m->owner;
     auto cands = O.receivers(bound, m, O.maxReceivers);
     if (cands.empty() && O.profile && O.dispatch) {
         auto it = m_origin.find(invoke);
         auto [method, bci] = it != m_origin.end() ? it->second : std::pair{G.Method(), inv.bci};
         for (JClass* k : O.profile(method, bci)) {
-            if (!U.IsAssignable(k, bound))
+            if (!U.IsAssignable(k, bound) || (!m->owner->IsInterface() && !U.IsAssignable(k, m->owner)))
                 return false;
             cands.push_back({k, O.dispatch(k, m)});
         }

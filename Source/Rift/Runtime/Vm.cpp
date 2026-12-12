@@ -449,9 +449,10 @@ JMethod* Vm::Method(std::string_view owner, std::string_view name, std::string_v
 }
 
 JMethod* Vm::Dispatch(RClass* receiver, JMethod* resolved) {
+    // A slot holds the same method only in subclasses of the resolved method's class.
     if (u32 s = VSlot(resolved); s < receiver->vtable.size()) {
         JMethod* m = receiver->vtable[s];
-        if (!m->IsAbstract())
+        if (!m->IsAbstract() && m->name == resolved->name && m->desc == resolved->desc)
             return m;
     }
     auto it = receiver->dispatch.find(resolved);
