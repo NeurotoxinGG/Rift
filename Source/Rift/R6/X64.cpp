@@ -469,6 +469,66 @@ void Assembler::Fmadd231M(bool dbl, Xmm dst, Xmm a, Mem b) {
     ModRmMem(d, b);
 }
 void Assembler::MovupsLoad(Xmm dst, Mem m) { SseRM(0, 0x10, R(dst), m); }
+
+void Assembler::VexRR(u8 pp, u8 map, bool w, bool l, u8 op, u8 reg, u8 vvvv, u8 rm) {
+    if (map == 1 && !w && !(rm & 8)) {
+        Byte(0xc5);
+        Byte(u8((reg & 8 ? 0 : 0x80) | (~vvvv & 15) << 3 | (l ? 4 : 0) | pp));
+    } else {
+        Byte(0xc4);
+        Byte(u8((reg & 8 ? 0 : 0x80) | 0x40 | (rm & 8 ? 0 : 0x20) | map));
+        Byte(u8((w ? 0x80 : 0) | (~vvvv & 15) << 3 | (l ? 4 : 0) | pp));
+    }
+    Byte(op);
+    ModRmReg(reg, rm);
+}
+
+void Assembler::VexRM(u8 pp, u8 map, bool w, bool l, u8 op, u8 reg, u8 vvvv, const Mem& m) {
+    u8 base = m.base == Gpr::None ? 0 : R(m.base), index = m.index == Gpr::None ? 0 : R(m.index);
+    if (map == 1 && !w && !(base & 8) && !(index & 8)) {
+        Byte(0xc5);
+        Byte(u8((reg & 8 ? 0 : 0x80) | (~vvvv & 15) << 3 | (l ? 4 : 0) | pp));
+    } else {
+        Byte(0xc4);
+        Byte(u8((reg & 8 ? 0 : 0x80) | (index & 8 ? 0 : 0x40) | (base & 8 ? 0 : 0x20) | map));
+        Byte(u8((w ? 0x80 : 0) | (~vvvv & 15) << 3 | (l ? 4 : 0) | pp));
+    }
+    Byte(op);
+    ModRmMem(reg, m);
+}
+
+void Assembler::VOp(u8 pp, u8 map, bool l, u8 op, Xmm dst, Xmm a, Xmm b) { VexRR(pp, map, false, l, op, R(dst), R(a), R(b)); }
+void Assembler::VLoadU(Xmm dst, Mem m) { VexRM(2, 1, false, true, 0x6f, R(dst), 0, m); }
+void Assembler::VStoreU(Mem m, Xmm src) { VexRM(2, 1, false, true, 0x7f, R(src), 0, m); }
+void Assembler::VMov(Xmm dst, Xmm src) {
+    if (dst != src)
+        VexRR(1, 1, false, true, 0x6f, R(dst), 0, R(src));
+}
+void Assembler::VShiftI(u8 op, u8 ext, Xmm dst, Xmm src, u8 imm) {
+    VexRR(1, 1, false, true, op, ext, R(dst), R(src));
+    Byte(imm);
+}
+void Assembler::VBroadcast(bool q, bool l, Xmm dst, Xmm src) { VexRR(1, 2, false, l, q ? 0x59 : 0x58, R(dst), 0, R(src)); }
+void Assembler::VMovToX(bool w64, Xmm dst, Gpr src) { VexRR(1, 1, w64, false, 0x6e, R(dst), 0, R(src)); }
+void Assembler::VMovFromX(bool w64, Gpr dst, Xmm src) { VexRR(1, 1, w64, false, 0x7e, R(src), 0, R(dst)); }
+void Assembler::VPmovsxdq(Xmm dst, Xmm src) { VexRR(1, 2, false, true, 0x25, R(dst), 0, R(src)); }
+void Assembler::VExtractHi(Xmm dst, Xmm src) {
+    VexRR(1, 3, false, true, 0x39, R(src), 0, R(dst));
+    Byte(1);
+}
+void Assembler::VInsertHi(Xmm dst, Xmm lo, Xmm hi) {
+    VexRR(1, 3, false, true, 0x38, R(dst), R(lo), R(hi));
+    Byte(1);
+}
+void Assembler::VShufd(Xmm dst, Xmm src, u8 imm) {
+    VexRR(1, 1, false, false, 0x70, R(dst), 0, R(src));
+    Byte(imm);
+}
+void Assembler::Vzeroupper() {
+    Byte(0xc5);
+    Byte(0xf8);
+    Byte(0x77);
+}
 void Assembler::MovupsStore(Mem m, Xmm src) { SseRM(0, 0x11, R(src), m); }
 
 } // namespace Rift::R6

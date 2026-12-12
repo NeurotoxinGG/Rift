@@ -28,6 +28,7 @@ struct JitOptions {
     bool inlining = true;
     bool escapeAnalysis = true;
     bool unroll = true;
+    bool vectorize = true;
 };
 
 // Compiles hot methods from their optimized HIR through MIR and R6 into executable memory.

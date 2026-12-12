@@ -12,7 +12,7 @@ using ValueId = u32;
 using BlockId = u32;
 constexpr u32 None = ~0u;
 
-enum class Ty : u8 { Void, I32, I64, F32, F64 };
+enum class Ty : u8 { Void, I32, I64, F32, F64, V256 };
 
 inline bool IsFloat(Ty t) { return t == Ty::F32 || t == Ty::F64; }
 inline bool IsWide(Ty t) { return t == Ty::I64 || t == Ty::F64; }
@@ -20,7 +20,7 @@ inline bool IsWide(Ty t) { return t == Ty::I64 || t == Ty::F64; }
 enum class Cond : u8 { Eq, Ne, Lt, Ge, Gt, Le, Below, AboveEq, Above, BelowEq, Unordered, Ordered };
 
 // Memory access kinds for Load (size in bytes and whether the value is sign-extended into its type).
-enum class Mem : u8 { U8, I8, U16, I16, U32, I32, U64, F32, F64 };
+enum class Mem : u8 { U8, I8, U16, I16, U32, I32, U64, F32, F64, V256 };
 
 inline u8 MemSize(Mem m) {
     switch (m) {
@@ -34,6 +34,8 @@ inline u8 MemSize(Mem m) {
     case Mem::I32:
     case Mem::F32:
         return 4;
+    case Mem::V256:
+        return 32;
     default:
         return 8;
     }
@@ -73,6 +75,7 @@ enum class Op : u8 {
     Store, // [a + b * scale + imm] = c
     Call,  // native call of the function at imm (the symbol sym when set) with operands as arguments; I64 or Void result
     CallInd, // native call of the function operand 0 points to, with the remaining operands as arguments
+    Vec,     // AVX2 operation imm, an encoded VecOp, on V256 values; reductions give I32/I64
     // Terminators.
     Jump, Branch, Switch, Ret, Trap,
 };

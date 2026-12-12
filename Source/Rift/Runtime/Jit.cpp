@@ -13,6 +13,7 @@
 #include "Rift/Opt/RangeChecks.h"
 #include "Rift/Opt/Reassociate.h"
 #include "Rift/Opt/ScalarReplace.h"
+#include "Rift/Opt/Vectorize.h"
 #include "Rift/Opt/Widen.h"
 #include "Rift/R6/CodeGen.h"
 #include "Rift/R6/Cpu.h"
@@ -289,6 +290,8 @@ Ty MirTy(H::Type t) {
         return Ty::F32;
     case H::Type::F64:
         return Ty::F64;
+    case H::Type::V256:
+        return Ty::V256;
     default:
         return Ty::I32;
     }
@@ -1105,6 +1108,27 @@ bool Lowering::LowerValue(H::ValueId v) {
             r = E(M::Op::Bool, Ty::I32, {r});
         break;
     }
+    case H::Op::Vector: {
+        std::vector<MV> ops;
+        for (u32 i = 0; i < G.OperandCount(v); ++i)
+            ops.push_back(op(i));
+        r = F.EmitN(m_cur, M::Op::Vec, ty, ops, i64(x.aux));
+        break;
+    }
+    case H::Op::VecLoad:
+    case H::Op::VecStore: {
+        // aux: the element type, and in bits 8 and up the lane the vector starts at past the index.
+        H::Type et = H::Type(x.aux & 0xff);
+        u32 shift = TypeShift(et);
+        i64 disp = ArrayHeaderSize + (i64(x.aux >> 8) << shift);
+        if (x.op == H::Op::VecLoad)
+            r = Ld(M::Mem::V256, Ty::V256, op(0), disp, op(1), u8(1u << shift));
+        else
+            St(M::Mem::V256, op(0), disp, op(2), op(1), u8(1u << shift));
+        if (x.op == H::Op::VecStore)
+            return true;
+        break;
+    }
     case H::Op::ArrayStore: {
         H::Type et = H::Type(x.aux);
         H::ValueId hi = G.Operand(v, 1);
@@ -1710,6 +1734,8 @@ Jit::Jit(Vm& vm) : m_vm(vm) {
         m_options.escapeAnalysis = std::string_view(e) != "0";
     if (const char* e = std::getenv("RIFT_UNROLL"))
         m_options.unroll = std::string_view(e) != "0";
+    if (const char* e = std::getenv("RIFT_VECTORIZE"))
+        m_options.vectorize = std::string_view(e) != "0";
     if (const char* e = std::getenv("RIFT_INLINE"))
         m_options.inlining = std::string_view(e) != "0";
 }
@@ -1775,6 +1801,8 @@ std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot)
     if (Opt::IfConvert(*g).converted)
         Opt::Optimize(*g, st);
     if (Opt::LicmStats ls = Opt::OptimizeLoops(*g); ls.hoisted || ls.promoted)
+        Opt::Optimize(*g, st);
+    if (m_options.vectorize && R6::Target().avx2 && Opt::Vectorize(*g).loops)
         Opt::Optimize(*g, st);
     if (m_options.unroll && Opt::UnrollLoops(*g).loops)
         Opt::Optimize(*g, st);

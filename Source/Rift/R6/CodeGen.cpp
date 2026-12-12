@@ -3,6 +3,7 @@
 #include "Rift/R6/Cpu.h"
 #include "Rift/Support/Assert.h"
 #include "Rift/R6/X64.h"
+#include "Rift/Support/Vector.h"
 
 #include <algorithm>
 #include <bit>
@@ -20,6 +21,7 @@ struct Loc {
     u8 reg = 0;
     i32 off = 0;
     i64 imm = 0;
+    u8 vec = 0; // a 256-bit value: a ymm register or 32 bytes of stack
 
     bool operator==(const Loc& o) const {
         if (kind != o.kind)
@@ -130,6 +132,21 @@ private:
         if (L(v).kind != Loc::Fp || Xmm(L(v).reg) != r)
             FromXmm(L(v), r, F.I(v).ty == Ty::F64);
     }
+    Xmm VecOf(ValueId v, Xmm scratch) {
+        const Loc& l = L(v);
+        if (l.kind == Loc::Fp)
+            return Xmm(l.reg);
+        A.VLoadU(scratch, StackMem(l.off));
+        return scratch;
+    }
+    void FinishVec(ValueId v, Xmm r) {
+        const Loc& l = L(v);
+        if (l.kind == Loc::Fp)
+            A.VMov(Xmm(l.reg), r);
+        else if (l.kind == Loc::Stack)
+            A.VStoreU(StackMem(l.off), r);
+    }
+    void EmitVector(ValueId v);
     Mem Address(ValueId v);
     Cc Compare(ValueId c, bool& floatEq, bool& floatNe);
     void ParallelMove(std::vector<std::pair<Loc, Loc>> moves);
@@ -155,6 +172,10 @@ private:
     std::vector<Label> m_labels;
     std::vector<i32> m_areaOffset;
     u32 m_spillSlots = 0;
+    // Vector values in registers that live across calls, with the slot each is saved to around them: no ymm
+    // register keeps its upper half across a call.
+    std::vector<std::pair<ValueId, i32>> m_vecSaves;
+    bool m_hasVec = false;
     u32 m_usedGpr = 0, m_usedXmm = 0;
     u32 m_maxStackArgs = 0;
     u32 m_areaBytes = 0;
@@ -433,9 +454,14 @@ void Gen::Allocate() {
         }
     }
     std::vector<ValueId> active;
-    auto spill = [&](ValueId v) { m_loc[v] = Loc{Loc::Stack, 0, i32(m_spillSlots++ * 8)}; };
+    auto spill = [&](ValueId v) {
+        bool vec = F.I(v).ty == Ty::V256;
+        m_loc[v] = Loc{Loc::Stack, 0, i32(m_spillSlots * 8), 0, u8(vec)};
+        m_spillSlots += vec ? 4 : 1;
+    };
     for (ValueId v : order) {
-        bool fp = IsFloat(F.I(v).ty);
+        bool vec = F.I(v).ty == Ty::V256;
+        bool fp = IsFloat(F.I(v).ty) || vec;
         std::erase_if(active, [&](ValueId a) { return m_end[a] < m_start[v]; });
         // Registers held by values live at the same time as v, and how many such values hold each.
         u32 busy = 0;
@@ -448,7 +474,7 @@ void Gen::Allocate() {
             ++holders[l.reg];
         }
         u64 bad = forbidden(v);
-        u32 badMask = fp ? u32(bad >> 32) : u32(bad);
+        u32 badMask = vec ? 0 : fp ? u32(bad >> 32) : u32(bad);
         i32 pick = -1;
         for (ValueId h : hints[v]) {
             const Loc& l = m_loc[h];
@@ -496,12 +522,32 @@ void Gen::Allocate() {
                 continue;
             }
         }
-        m_loc[v] = Loc{fp ? Loc::Fp : Loc::Gp, u8(pick)};
+        m_loc[v] = Loc{fp ? Loc::Fp : Loc::Gp, u8(pick), 0, 0, u8(vec)};
         active.push_back(v);
         if (fp)
             m_usedXmm |= 1u << pick;
         else
             m_usedGpr |= 1u << pick;
+    }
+    std::vector<u32> calls;
+    for (BlockId b : m_order)
+        for (ValueId v : F.B(b).insts)
+            if (F.I(v).op == Op::Call || F.I(v).op == Op::CallInd)
+                calls.push_back(m_pos[v]);
+    for (ValueId v = 0; v < n; ++v) {
+        if (F.I(v).ty != Ty::V256)
+            continue;
+        m_hasVec = true;
+        if (m_loc[v].kind != Loc::Fp)
+            continue;
+        bool across = false;
+        for (auto [lo, hi] : m_ranges[v])
+            for (u32 c : calls)
+                across |= lo < c && c < hi;
+        if (across) {
+            m_vecSaves.push_back({v, i32(m_spillSlots * 8)});
+            m_spillSlots += 4;
+        }
     }
 }
 
@@ -625,6 +671,16 @@ Xmm Gen::XmmOf(ValueId v, Xmm scratch) {
 void Gen::MoveOne(const Loc& dst, const Loc& src) {
     if (dst == src)
         return;
+    if (dst.vec || src.vec) {
+        Xmm s = src.kind == Loc::Fp ? Xmm(src.reg) : FScratch0;
+        if (src.kind == Loc::Stack)
+            A.VLoadU(s, StackMem(src.off));
+        if (dst.kind == Loc::Fp)
+            A.VMov(Xmm(dst.reg), s);
+        else if (dst.kind == Loc::Stack)
+            A.VStoreU(StackMem(dst.off), s);
+        return;
+    }
     if (dst.kind == Loc::Gp) {
         ToGpr(Gpr(dst.reg), src);
     } else if (dst.kind == Loc::Fp) {
@@ -663,7 +719,7 @@ void Gen::ParallelMove(std::vector<std::pair<Loc, Loc>> moves) {
         if (progress)
             continue;
         Loc d = moves[0].first;
-        Loc tmp = d.kind == Loc::Fp ? Loc{Loc::Fp, u8(FScratch0)} : Loc{Loc::Gp, u8(Scratch0)};
+        Loc tmp = d.kind == Loc::Fp || d.vec ? Loc{Loc::Fp, u8(FScratch0), 0, 0, d.vec} : Loc{Loc::Gp, u8(Scratch0)};
         MoveOne(tmp, d);
         for (auto& m : moves)
             if (m.second == d)
@@ -702,6 +758,8 @@ void Gen::EmitReturn() {
             A.MovupsLoad(Xmm(r), StackMem(i32(slot)));
             slot += 16;
         }
+    if (m_hasVec)
+        A.Vzeroupper();
     if (m_frame)
         A.AluRI(Alu::Add, true, Gpr::Rsp, i32(m_frame));
     for (usize i = m_pushed.size(); i-- > 0;)
@@ -1172,8 +1230,17 @@ void Gen::EmitInst(ValueId v) {
             A.MovRR(false, Scratch0, Scratch0);
         FromGpr(L(v), Scratch0);
         break;
+    case Op::Vec:
+        EmitVector(v);
+        break;
     case Op::Load: {
         Mem m = Address(v);
+        if (in.mem == MIR::Mem::V256) {
+            Xmm d = DestXmm(v);
+            A.VLoadU(d, m);
+            FinishVec(v, d);
+            break;
+        }
         if (in.mem == MIR::Mem::F32 || in.mem == MIR::Mem::F64) {
             Xmm d = DestXmm(v);
             A.LoadX(in.mem == MIR::Mem::F64, d, m);
@@ -1212,6 +1279,10 @@ void Gen::EmitInst(ValueId v) {
         ValueId val = F.Operand(v, in.operandCount - 1);
         const Loc& lv = L(val);
         u8 size = MemSize(in.mem);
+        if (in.mem == MIR::Mem::V256) {
+            A.VStoreU(m, VecOf(val, FScratch0));
+            break;
+        }
         if (in.mem == MIR::Mem::F32 || in.mem == MIR::Mem::F64) {
             if (lv.kind == Loc::Fp) {
                 A.StoreX(in.mem == MIR::Mem::F64, m, Xmm(lv.reg));
@@ -1248,6 +1319,15 @@ void Gen::EmitInst(ValueId v) {
     case Op::Call:
     case Op::CallInd: {
         std::vector<std::pair<Loc, Loc>> moves;
+        std::vector<std::pair<Xmm, i32>> saved;
+        for (auto [sv, off] : m_vecSaves)
+            for (auto [lo, hi] : m_ranges[sv])
+                if (lo < m_pos[v] && m_pos[v] < hi) {
+                    saved.push_back({Xmm(L(sv).reg), i32(m_spillBase) + off});
+                    A.VStoreU(StackMem(saved.back().second), saved.back().first);
+                }
+        if (m_hasVec)
+            A.Vzeroupper();
         static constexpr Gpr ArgRegs[] = {Gpr::Rcx, Gpr::Rdx, Gpr::R8, Gpr::R9};
         u32 first = in.op == Op::CallInd;
         u32 count = in.operandCount - first;
@@ -1281,11 +1361,113 @@ void Gen::EmitInst(ValueId v) {
         }
         if (in.ty != Ty::Void)
             FromGpr(L(v), Gpr::Rax);
+        for (auto [r, off] : saved)
+            A.VLoadU(r, StackMem(off));
         break;
     }
     default:
         m_error = std::format("unsupported MIR op {}", u32(in.op));
         break;
+    }
+}
+
+void Gen::EmitVector(ValueId v) {
+    const Inst& in = F.I(v);
+    VecOp op = DecodeVec(u64(in.imm));
+    u8 count = VecCount(u64(in.imm));
+    auto binary = [&](u8 map, u8 opc) {
+        Xmm a = VecOf(F.Operand(v, 0), FScratch1), b = VecOf(F.Operand(v, 1), FScratch0);
+        Xmm d = DestXmm(v);
+        A.VOp(1, map, true, opc, d, a, b);
+        FinishVec(v, d);
+    };
+    auto shift = [&](u8 opc, u8 ext) {
+        Xmm a = VecOf(F.Operand(v, 0), FScratch1);
+        Xmm d = DestXmm(v);
+        A.VShiftI(opc, ext, d, a, count);
+        FinishVec(v, d);
+    };
+    switch (op) {
+    case VecOp::Add32: return binary(1, 0xfe);
+    case VecOp::Add64: return binary(1, 0xd4);
+    case VecOp::Sub32: return binary(1, 0xfa);
+    case VecOp::Sub64: return binary(1, 0xfb);
+    case VecOp::Mul32: return binary(2, 0x40);
+    case VecOp::And: return binary(1, 0xdb);
+    case VecOp::Or: return binary(1, 0xeb);
+    case VecOp::Xor: return binary(1, 0xef);
+    case VecOp::Shl32: return shift(0x72, 6);
+    case VecOp::Sar32: return shift(0x72, 4);
+    case VecOp::Shr32: return shift(0x72, 2);
+    case VecOp::Shl64: return shift(0x73, 6);
+    case VecOp::Shr64: return shift(0x73, 2);
+    case VecOp::Splat32:
+    case VecOp::Splat64: {
+        bool q = op == VecOp::Splat64;
+        Xmm d = DestXmm(v);
+        A.VMovToX(q, d, GprOf(F.Operand(v, 0), Scratch0));
+        A.VBroadcast(q, true, d, d);
+        FinishVec(v, d);
+        return;
+    }
+    case VecOp::SExtLo:
+    case VecOp::SExtHi: {
+        Xmm a = VecOf(F.Operand(v, 0), FScratch1);
+        if (op == VecOp::SExtHi) {
+            A.VExtractHi(FScratch0, a);
+            a = FScratch0;
+        }
+        Xmm d = DestXmm(v);
+        A.VPmovsxdq(d, a);
+        FinishVec(v, d);
+        return;
+    }
+    case VecOp::Iota32: {
+        Xmm d = DestXmm(v);
+        A.MovRI(Scratch0, i64(0x0000000100000000));
+        A.VMovToX(true, FScratch0, Scratch0);
+        A.MovRI(Scratch0, i64(0x0000000300000002));
+        A.VMovToX(true, FScratch1, Scratch0);
+        A.VOp(1, 1, false, 0x6c, FScratch0, FScratch0, FScratch1); // vpunpcklqdq: 0 1 2 3
+        A.MovRI(Scratch0, 4);
+        A.VMovToX(false, FScratch1, Scratch0);
+        A.VBroadcast(false, false, FScratch1, FScratch1);
+        A.VOp(1, 1, false, 0xfe, FScratch1, FScratch0, FScratch1); // 4 5 6 7
+        A.VInsertHi(d, FScratch0, FScratch1);
+        FinishVec(v, d);
+        return;
+    }
+    default: {
+        // Reductions: fold the halves together, then the lanes within the low half.
+        u8 opc;
+        bool q;
+        switch (op) {
+        case VecOp::RedAdd32: opc = 0xfe, q = false; break;
+        case VecOp::RedAdd64: opc = 0xd4, q = true; break;
+        case VecOp::RedAnd: opc = 0xdb, q = false; break;
+        case VecOp::RedOr: opc = 0xeb, q = false; break;
+        case VecOp::RedXor32: opc = 0xef, q = false; break;
+        case VecOp::RedXor64: opc = 0xef, q = true; break;
+        case VecOp::RedAnd64: opc = 0xdb, q = true; break;
+        case VecOp::RedOr64: opc = 0xeb, q = true; break;
+        default:
+            m_error = std::format("unsupported vector op {}", u32(op));
+            return;
+        }
+        Xmm a = VecOf(F.Operand(v, 0), FScratch1);
+        A.VExtractHi(FScratch0, a);
+        A.VOp(1, 1, false, opc, FScratch0, FScratch0, a);
+        A.VShufd(FScratch1, FScratch0, 0x4e);
+        A.VOp(1, 1, false, opc, FScratch0, FScratch0, FScratch1);
+        if (!q) {
+            A.VShufd(FScratch1, FScratch0, 0xb1);
+            A.VOp(1, 1, false, opc, FScratch0, FScratch0, FScratch1);
+        }
+        Gpr d = DestGpr(v);
+        A.VMovFromX(q, d, FScratch0);
+        FinishGpr(v, d);
+        return;
+    }
     }
 }
 

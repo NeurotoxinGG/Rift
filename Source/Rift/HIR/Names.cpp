@@ -4,7 +4,7 @@
 namespace Rift::HIR {
 
 const char* TypeName(Type t) {
-    static constexpr const char* names[] = {"void", "bool", "i8", "u16", "i16", "i32", "i64", "f32", "f64", "ref"};
+    static constexpr const char* names[] = {"void", "bool", "i8", "u16", "i16", "i32", "i64", "f32", "f64", "ref", "v256"};
     return names[u8(t)];
 }
 

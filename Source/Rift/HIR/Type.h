@@ -4,7 +4,7 @@
 
 namespace Rift::HIR {
 
-enum class Type : u8 { Void, Bool, I8, U16, I16, I32, I64, F32, F64, Ref };
+enum class Type : u8 { Void, Bool, I8, U16, I16, I32, I64, F32, F64, Ref, V256 };
 
 constexpr bool IsInt(Type t) { return t >= Type::Bool && t <= Type::I64; }
 constexpr bool IsSubInt(Type t) { return t >= Type::Bool && t <= Type::I16; }

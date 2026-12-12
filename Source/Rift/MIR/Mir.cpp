@@ -72,12 +72,12 @@ const char* OpName(Op op) {
                                   "fround", "ffma", "fmin", "fmax", "cmp",
                                   "fcmp",  "select", "sext8", "sext16", "zext8",    "zext16", "bool",   "sext32", "zext32",
                                   "trunc", "itof",   "ftoi",  "ftof",  "bitstof",   "ftobits", "load",  "store",
-                                  "call",  "callind", "jump",   "branch", "switch", "ret",     "trap"};
+                                  "call",  "callind", "vec", "jump",   "branch", "switch", "ret",     "trap"};
     return names[u32(op)];
 }
 
 const char* TyName(Ty t) {
-    static const char* names[] = {"void", "i32", "i64", "f32", "f64"};
+    static const char* names[] = {"void", "i32", "i64", "f32", "f64", "v256"};
     return names[u32(t)];
 }
 
@@ -98,7 +98,7 @@ std::string Function::Print() const {
             for (u32 i = 0; i < in.operandCount; ++i)
                 out += std::format("{} v{}", i ? "," : "", Operand(v, i));
             if (in.op == Op::Const || in.op == Op::Load || in.op == Op::Store || in.op == Op::StackAddr ||
-                in.op == Op::Call)
+                in.op == Op::Call || in.op == Op::Vec)
                 out += std::format(" #{:#x}", in.imm);
             if (in.sym != None)
                 out += std::format(" @{}", symbols[in.sym]);

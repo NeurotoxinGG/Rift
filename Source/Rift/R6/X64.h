@@ -122,6 +122,23 @@ public:
     void MovupsLoad(Xmm dst, Mem m);
     void MovupsStore(Mem m, Xmm src);
 
+    // AVX/AVX2 through VEX: pp 0 none, 1 66, 2 F3, 3 F2; map 1 0F, 2 0F38, 3 0F3A; l selects 256 bits.
+    void VexRR(u8 pp, u8 map, bool w, bool l, u8 op, u8 reg, u8 vvvv, u8 rm);
+    void VexRM(u8 pp, u8 map, bool w, bool l, u8 op, u8 reg, u8 vvvv, const Mem& m);
+    void VOp(u8 pp, u8 map, bool l, u8 op, Xmm dst, Xmm a, Xmm b); // dst = a op b
+    void VLoadU(Xmm dst, Mem m);
+    void VStoreU(Mem m, Xmm src);
+    void VMov(Xmm dst, Xmm src);
+    void VShiftI(u8 op, u8 ext, Xmm dst, Xmm src, u8 imm); // vpsXXd/q ymm by imm8: op 0x72 dword, 0x73 qword
+    void VBroadcast(bool q, bool l, Xmm dst, Xmm src);
+    void VMovToX(bool w64, Xmm dst, Gpr src);
+    void VMovFromX(bool w64, Gpr dst, Xmm src);
+    void VPmovsxdq(Xmm dst, Xmm src);
+    void VExtractHi(Xmm dst, Xmm src);
+    void VInsertHi(Xmm dst, Xmm lo, Xmm hi);
+    void VShufd(Xmm dst, Xmm src, u8 imm);
+    void Vzeroupper();
+
 private:
     void Byte(u8 b) { m_code.push_back(b); }
     void Bytes32(u32 v);
