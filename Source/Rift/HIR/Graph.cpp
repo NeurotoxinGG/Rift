@@ -152,6 +152,62 @@ void Graph::FoldToJump(BlockId b, u32 keep) {
     m_values[j].bci = bci;
 }
 
+void Graph::AppendEdgeArgs(BlockId b, u32 succ, std::span<const ValueId> extra) {
+    ValueId term = Terminator(b);
+    Value t = m_values[term];
+    std::vector<Edge> succs = m_blocks[b].succs;
+    u32 edgeArgs = 0;
+    for (const Edge& e : succs)
+        edgeArgs += e.argCount;
+    std::vector<ValueId> fixed;
+    for (u32 i = 0; i + edgeArgs < t.operandCount; ++i)
+        fixed.push_back(Operand(term, i));
+    std::vector<std::vector<ValueId>> args(succs.size());
+    std::vector<ValueId> scratch;
+    for (u32 s = 0; s < succs.size(); ++s) {
+        auto a = EdgeArgs(b, s, scratch);
+        args[s].assign(a.begin(), a.end());
+        if (s == succ)
+            args[s].insert(args[s].end(), extra.begin(), extra.end());
+    }
+    Remove(term);
+    std::vector<EdgeSpec> edges;
+    for (u32 s = 0; s < succs.size(); ++s)
+        edges.push_back({succs[s].target, args[s]});
+    ValueId nt = Terminate(b, t.op, fixed, edges, t.aux);
+    m_values[nt].bci = t.bci;
+}
+
+BlockId Graph::SplitEdge(BlockId b, u32 succ) {
+    ValueId term = Terminator(b);
+    Value t = m_values[term];
+    std::vector<Edge> succs = m_blocks[b].succs;
+    u32 edgeArgs = 0;
+    for (const Edge& e : succs)
+        edgeArgs += e.argCount;
+    std::vector<ValueId> fixed;
+    for (u32 i = 0; i + edgeArgs < t.operandCount; ++i)
+        fixed.push_back(Operand(term, i));
+    std::vector<std::vector<ValueId>> args(succs.size());
+    std::vector<ValueId> scratch;
+    for (u32 s = 0; s < succs.size(); ++s) {
+        auto a = EdgeArgs(b, s, scratch);
+        args[s].assign(a.begin(), a.end());
+    }
+    BlockId n = NewBlock();
+    m_blocks[n].bci = m_blocks[succs[succ].target].bci;
+    ValueId j = Terminate(n, Op::Jump, {}, {{succs[succ].target, args[succ]}});
+    m_values[j].bci = t.bci;
+    args[succ].clear();
+    Remove(term);
+    std::vector<EdgeSpec> edges;
+    for (u32 s = 0; s < succs.size(); ++s)
+        edges.push_back({s == succ ? n : succs[s].target, args[s]});
+    ValueId nt = Terminate(b, t.op, fixed, edges, t.aux);
+    m_values[nt].bci = t.bci;
+    return n;
+}
+
 void Graph::SwapBranchTargets(BlockId b) {
     ValueId term = Terminator(b);
     std::vector<ValueId> a0, a1;

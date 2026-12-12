@@ -131,6 +131,10 @@ public:
     void ReplaceAllUses(ValueId from, ValueId to);
     // Replaces b's terminator with a Jump along successor 'keep', preserving its arguments.
     void FoldToJump(BlockId b, u32 keep);
+    // Rebuilds b's terminator with extra arguments appended to the edge to successor succ.
+    void AppendEdgeArgs(BlockId b, u32 succ, std::span<const ValueId> extra);
+    // Inserts an empty block on the edge from b to its successor succ and returns it.
+    BlockId SplitEdge(BlockId b, u32 succ);
     void RemoveParam(BlockId b, u32 index);
     // A TryJump whose block no longer holds a throwing op becomes a Jump; returns true if it changed.
     bool CollapseTryJump(BlockId b);
