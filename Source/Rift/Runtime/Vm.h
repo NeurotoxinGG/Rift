@@ -243,7 +243,10 @@ public:
     }
     void ForEachRoot(const std::function<void(Object*&)>& f);
     // Drops side-table entries of objects the collector found dead.
-    void AfterMark(const std::function<bool(Object*)>& isLive);
+    // After a collection: maps each weakly held object to its new address, or to null when it died.
+    void ProcessWeak(const std::function<Object*(Object*)>& forward);
+    // Objects native code holds raw pointers to (JNI local and global references); they must not move.
+    void ForEachNativeHeld(const std::function<void(Object*)>& f);
 
     const std::vector<std::string>& ClassPathEntries() const { return m_classPath; }
     const std::vector<std::string>& Arguments() const { return m_args; }

@@ -157,9 +157,25 @@ u64 Expand(VmThread&, const u64*) { return 0; }
 
 } // namespace
 
-void PurgeMembers(const std::function<bool(Object*)>& isLive) {
-    std::erase_if(FieldMembers(), [&](const auto& e) { return !isLive(e.first); });
-    std::erase_if(MethodMembers(), [&](const auto& e) { return !isLive(e.first); });
+template <typename Map> void ForwardKeys(Map& map, const std::function<Object*(Object*)>& forward) {
+    std::vector<std::pair<Object*, typename Map::mapped_type>> moved;
+    for (auto it = map.begin(); it != map.end();) {
+        Object* n = forward(it->first);
+        if (n == it->first) {
+            ++it;
+            continue;
+        }
+        if (n)
+            moved.emplace_back(n, it->second);
+        it = map.erase(it);
+    }
+    for (auto& [o, v] : moved)
+        map.emplace(o, v);
+}
+
+void ForwardMembers(const std::function<Object*(Object*)>& forward) {
+    ForwardKeys(FieldMembers(), forward);
+    ForwardKeys(MethodMembers(), forward);
 }
 
 JMethod* ResolvedMember(Object* memberName) {

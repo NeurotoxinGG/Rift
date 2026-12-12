@@ -35,7 +35,7 @@ public:
     // Records the interpreter stack into a throwable's backtrace.
     void FillInStackTrace(VmThread& t, Object* throwable);
     void ForEachRoot(const std::function<void(Object*&)>& f);
-    void AfterMark(const std::function<bool(Object*)>& isLive);
+    void ProcessWeak(const std::function<Object*(Object*)>& forward);
     std::vector<Object*>& GlobalRefs() { return m_globalRefs; }
 
     // Module membership of classes, as the class library defines modules.

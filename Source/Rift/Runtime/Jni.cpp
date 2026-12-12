@@ -49,7 +49,8 @@ struct Scope {
     }
 };
 
-// Weak globals are tagged slot pointers; every other reference is the object pointer itself (the heap never moves).
+// Weak globals are tagged slot pointers; every other reference is the object pointer itself. The collector never
+// moves an object a local or global reference holds, so native code may keep these pointers.
 Object* D(jobject j) {
     auto v = reinterpret_cast<uintptr_t>(j);
     return v & 1 ? *reinterpret_cast<Object**>(v - 1) : reinterpret_cast<Object*>(j);
@@ -414,17 +415,33 @@ bool CheckRange(VmThread& t, Array* a, jsize start, jsize len) {
     return true;
 }
 
+// Native code may keep an element pointer past the call that handed it out, so the array stays put until released.
+void* PinElements(JNIEnv* e, jobject a) {
+    Scope s(e);
+    auto* arr = static_cast<Array*>(D(a));
+    s.vm.GetHeap().Pin(arr);
+    return arr->Data();
+}
+
+void UnpinElements(JNIEnv* e, jobject a) {
+    Scope s(e);
+    s.vm.GetHeap().Unpin(D(a));
+}
+
 #define JNI_ARRAYS(Name, R, B)                                                                                      \
     R##Array JNICALL New##Name##Array(JNIEnv* e, jsize n) {                                                         \
         Scope s(e);                                                                                                 \
         return L<R##Array>(s.t, s.vm.NewArray(s.t, PrimArray<B>(s.vm), n));                                         \
     }                                                                                                               \
-    R* JNICALL Get##Name##ArrayElements(JNIEnv*, R##Array a, jboolean* isCopy) {                                    \
+    R* JNICALL Get##Name##ArrayElements(JNIEnv* e, R##Array a, jboolean* isCopy) {                                  \
         if (isCopy)                                                                                                 \
             *isCopy = JNI_FALSE;                                                                                    \
-        return static_cast<Array*>(D(a))->Elements<R>();                                                            \
+        return static_cast<R*>(PinElements(e, a));                                                                  \
     }                                                                                                               \
-    void JNICALL Release##Name##ArrayElements(JNIEnv*, R##Array, R*, jint) {}                                       \
+    void JNICALL Release##Name##ArrayElements(JNIEnv* e, R##Array a, R*, jint mode) {                               \
+        if (mode != JNI_COMMIT)                                                                                     \
+            UnpinElements(e, a);                                                                                    \
+    }                                                                                                               \
     void JNICALL Get##Name##ArrayRegion(JNIEnv* e, R##Array a, jsize start, jsize len, R* buf) {                    \
         auto* arr = static_cast<Array*>(D(a));                                                                      \
         if (start < 0 || len < 0 || i64(start) + len > arr->length) {                                              \
@@ -833,13 +850,16 @@ void JNICALL SetObjectArrayElement(JNIEnv* e, jobjectArray a, jsize i, jobject v
         arr->Elements<Object*>()[i] = D(v);
 }
 
-void* JNICALL GetPrimitiveArrayCritical(JNIEnv*, jarray a, jboolean* isCopy) {
+void* JNICALL GetPrimitiveArrayCritical(JNIEnv* e, jarray a, jboolean* isCopy) {
     if (isCopy)
         *isCopy = JNI_FALSE;
-    return static_cast<Array*>(D(a))->Elements<u8>();
+    return PinElements(e, a);
 }
 
-void JNICALL ReleasePrimitiveArrayCritical(JNIEnv*, jarray, void*, jint) {}
+void JNICALL ReleasePrimitiveArrayCritical(JNIEnv* e, jarray a, void*, jint mode) {
+    if (mode != JNI_COMMIT)
+        UnpinElements(e, a);
+}
 
 // Natives registration, monitors, VM
 
@@ -1156,10 +1176,10 @@ u64 CallNative(void* fn, std::vector<u64>& a, bool fp) {
 
 } // namespace
 
-void JniPurgeWeak(const std::function<bool(Object*)>& isLive) {
+void JniForwardWeak(const std::function<Object*(Object*)>& forward) {
     for (Object** slot : g_weak)
-        if (*slot && !isLive(*slot))
-            *slot = nullptr;
+        if (*slot)
+            *slot = forward(*slot);
 }
 
 void* Natives::FindJniEntry(JMethod* m) {
@@ -1197,9 +1217,13 @@ bool Natives::CallJni(VmThread& t, JMethod* m, const u64* args, u32 argc, u64& r
         a.push_back(reinterpret_cast<u64>(mirror));
     }
     a.insert(a.end(), args, args + argc);
+    usize localMark = t.jniLocals.size(), frameMark = t.jniFrames.size();
+    Heap& heap = m_vm.GetHeap();
+    for (u32 i = 0; i < argc; ++i)
+        if (heap.IsObject(reinterpret_cast<void*>(args[i])))
+            t.jniLocals.push_back(reinterpret_cast<Object*>(args[i]));
     BasicType rt = m->returnType;
     bool fp = rt == BasicType::Float || rt == BasicType::Double;
-    usize localMark = t.jniLocals.size(), frameMark = t.jniFrames.size();
     u64 r;
     {
         t.inNative = true;

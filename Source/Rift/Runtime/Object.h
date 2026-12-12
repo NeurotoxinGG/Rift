@@ -30,8 +30,10 @@ static_assert(sizeof(Object) == 16 && sizeof(Array) == 24);
 inline constexpr u32 ObjectHeaderSize = sizeof(Object);
 inline constexpr u32 ArrayHeaderSize = sizeof(Array);
 
-// Object flag bits.
+// Object flag bits, owned by the collector.
 inline constexpr u32 MarkBit = 1;
+inline constexpr u32 ForwardedBit = 2; // evacuated: the klass word holds the new address
+inline constexpr u32 PinnedBit = 4;
 
 inline u32 ElementShift(BasicType t) {
     switch (t) {

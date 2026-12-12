@@ -3,6 +3,7 @@
 #include "Rift/Runtime/Object.h"
 
 #include <functional>
+#include <unordered_map>
 #include <vector>
 
 namespace Rift::Runtime {
@@ -15,20 +16,29 @@ struct VmThread;
 void CaptureThreadState(VmThread& t);
 void InitThreadStack(VmThread& t);
 
-// Non-moving mark-sweep heap. Small objects are bump-allocated from free ranges inside chunks;
-// an object-start bitmap per chunk lets the collector walk chunks and validate conservative roots.
+// Generational region heap.
+//
+// New objects are bump-allocated in nursery regions. A scavenge copies the reachable ones into old regions, except
+// those a native stack or register may point to (interior pointers included), which are pinned: their region is
+// promoted in place. Old space is mark-swept without moving; empty regions go back to the OS.
+//
+// There is no write barrier. The heap is reserved with OS write watching, and the scavenger visits the reference
+// slots of old objects on pages written since the last collection, so compiled code, the interpreter and native
+// code store references with plain moves.
 class Heap {
 public:
     static constexpr usize LargeObjectSize = usize(256) << 10;
+    static constexpr u32 RegionShift = 20;
+    static constexpr usize RegionSize = usize(1) << RegionShift;
 
-    // Addresses of the bump-allocation state, for compiled code that allocates inline. Memory between top and end
-    // is zeroed; an allocation must stay below the next collection, set its start bit and add to used.
+    // Addresses of the nursery bump-allocation state, for compiled code that allocates inline. Memory between top
+    // and end is zeroed; an allocation must stay below the next collection, set its start bit and add to used.
     struct InlineState {
         u8** top;
         u8** end;
         usize* used;
         const usize* nextCollection;
-        void** current; // Chunk*: base pointer at ChunkBaseOffset, start bitmap pointer at ChunkStartsOffset
+        void** current; // Region*: base pointer at ChunkBaseOffset, start bitmap pointer at ChunkStartsOffset
     };
     static constexpr usize ChunkBaseOffset = 0;
     static constexpr usize ChunkStartsOffset = 8;
@@ -40,56 +50,122 @@ public:
     ~Heap();
 
     void* Allocate(usize bytes);
-    usize Used() const { return m_used; }
+    void* AllocateTenured(usize bytes);
+    usize Used() const { return m_used + m_oldUsed; }
     usize Committed() const { return m_committed; }
     usize Limit() const { return m_limit; }
-    bool ShouldCollect() const { return m_used >= m_nextCollection; }
     void Collect();
     u32 Collections() const { return m_collections; }
     bool IsObject(const void* p) const;
 
+    // Keeps o at its address for good, for objects compiled code embeds.
+    void PinForever(Object* o);
+    // Keeps o at its address while native code holds a pointer into it.
+    void Pin(Object* o);
+    void Unpin(Object* o);
+
 private:
+    enum class Kind : u8 { Free, Young, Old, Large, LargeTail };
     struct Range {
         u8* begin;
         u8* end;
     };
-    struct Chunk {
+    struct Region {
         u8* base;
         u64* starts;
-        std::vector<Range> free;
-        u32 nextFree;
-    };
-    struct Large {
-        u8* base;
-        usize size;
+        std::vector<Range> free; // old: holes found by the last sweep
+        u32 nextFree = 0;
+        u32 span = 0; // large: regions the object covers
+        Kind kind = Kind::Free;
+        bool committed = false;
+        bool zeroed = true;
+        bool pinned = false;
     };
 
-    void* AllocateSmall(usize bytes);
-    bool Refill(usize bytes);
-    Chunk* NewChunk();
-    Chunk* ChunkOf(const void* p) const;
-    void SetStart(Chunk& c, const u8* p) const;
-    bool IsStart(const Chunk& c, const u8* p) const;
+    u32 IndexOf(const void* p) const {
+        usize off = usize(static_cast<const u8*>(p) - m_base);
+        return static_cast<const u8*>(p) >= m_base && off < m_reserved ? u32(off >> RegionShift) : ~0u;
+    }
+    bool IsYoung(const Object* o) const {
+        u32 i = IndexOf(o);
+        return i != ~0u && m_regions[i].kind == Kind::Young;
+    }
+    usize Bit(const u8* p) const { return usize(p - m_base) >> 3; }
+    void SetStart(const u8* p) { m_starts[Bit(p) >> 6] |= u64(1) << (Bit(p) & 63); }
+    void ClearStart(const u8* p) { m_starts[Bit(p) >> 6] &= ~(u64(1) << (Bit(p) & 63)); }
+    bool IsStart(const u8* p) const { return m_starts[Bit(p) >> 6] >> (Bit(p) & 63) & 1; }
+    u8* StartBefore(const Region& r, const u8* p) const;
+    Object* ObjectContaining(const void* p, bool youngOnly) const;
+    usize SizeOf(Object* o) const;
+
+    Region* TakeRegion(Kind kind);
+    void FreeRegion(Region& r);
+    bool CommitRegion(Region& r);
+    void DecommitRegion(Region& r);
+    bool NewYoungRegion();
+    void ExtendYoung(usize bytes);
+    void* AllocateOld(usize bytes, bool zero);
+    bool RefillOld(usize bytes);
+    void* AllocateLarge(usize bytes);
+    void ResetOldAllocator();
+
+    void ScanThreads(const std::function<void(const void*)>& f);
+    template <typename F> void ForEachSlot(Object* o, const u8* lo, const u8* hi, F&& f);
+    void CollectYoung();
+    void CollectFull();
+    void Scavenge();
+    void PinYoung(Object* o);
+    void Evacuate(Object*& slot);
+    void ScanWrittenPage(u8* page);
+    void PromoteInPlace(Region& r);
     void Mark(Object* o);
     void Drain();
-    void ScanConservative(const u8* begin, const u8* end);
     void Sweep();
+    void TrimFreeRegions(usize keep);
+    void Verify(const char* when);
 
     Vm& m_vm;
-    std::vector<Chunk*> m_chunks;
-    std::vector<Large> m_large;
-    Chunk* m_current = nullptr;
+    u8* m_base = nullptr;
+    usize m_reserved = 0;
+    bool m_watched = false;
+    u64* m_starts = nullptr;
+    std::vector<Region> m_regions;
+    u32 m_highWater = 0;
+    std::vector<u32> m_freeCommitted;
+    std::vector<u32> m_young;
+    std::vector<u32> m_old;
+
+    Region* m_current = nullptr;
     u8* m_top = nullptr;
     u8* m_end = nullptr;
-    u32 m_sweepCursor = 0;
-    std::vector<Object*> m_markStack;
+    u8* m_youngLimit = nullptr;
     usize m_used = 0;
+    usize m_nextCollection = 0;
+    usize m_nursery = 0;
+
+    Region* m_oldRegion = nullptr;
+    u8* m_oldTop = nullptr;
+    u8* m_oldEnd = nullptr;
+    u32 m_oldCursor = 0;
+    usize m_oldUsed = 0;
+    usize m_oldTrigger = 0;
+
+    std::vector<Object*> m_queue;
+    std::vector<Object*> m_pinnedNow;
+    std::vector<Object*> m_foreverYoung;
+    std::unordered_map<Object*, u32> m_pins;
+    std::vector<u8*> m_pages;
+    usize m_promoted = 0;
+
     usize m_committed = 0;
-    usize m_live = 0;
-    usize m_nextCollection;
     usize m_limit;
+    u32 m_growth = 150;
     u32 m_collections = 0;
+    u32 m_youngCollections = 0;
     bool m_collecting = false;
+    bool m_stress = false;
+    bool m_trace = false;
+    bool m_verify = false;
 };
 
 } // namespace Rift::Runtime

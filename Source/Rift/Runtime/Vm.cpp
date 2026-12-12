@@ -452,6 +452,7 @@ Object* Vm::ConstantString(VmThread& t, Symbol sym) {
             return nullptr;
         m_interned.emplace(std::move(chars), s);
     }
+    m_heap->PinForever(s);
     m_constantStrings[sym.id] = s;
     return s;
 }
@@ -463,6 +464,7 @@ Object* Vm::Mirror(VmThread& t, RClass* c) {
     Object* m = roots(New(t, wk.klass));
     if (!m)
         return nullptr;
+    m_heap->PinForever(m);
     m->At<RClass*>(m_mirrorSlot) = c;
     c->mirror = m;
     static JField *componentType, *primitive, *modifiers, *accessFlags, *classLoader;
@@ -738,9 +740,31 @@ void Vm::ForEachRoot(const std::function<void(Object*&)>& f) {
     m_natives->ForEachRoot(f);
 }
 
-void Vm::AfterMark(const std::function<bool(Object*)>& isLive) {
-    std::erase_if(m_monitors, [&](const auto& e) { return !isLive(e.first) && !e.second->owner; });
-    m_natives->AfterMark(isLive);
+void Vm::ForEachNativeHeld(const std::function<void(Object*)>& f) {
+    for (auto& t : m_threads)
+        for (Object* o : t->jniLocals)
+            if (o)
+                f(o);
+    for (Object* o : m_natives->GlobalRefs())
+        if (o)
+            f(o);
+}
+
+void Vm::ProcessWeak(const std::function<Object*(Object*)>& forward) {
+    std::vector<std::pair<Object*, std::unique_ptr<Monitor>>> moved;
+    for (auto it = m_monitors.begin(); it != m_monitors.end();) {
+        Object* n = forward(it->first);
+        if (n == it->first || (!n && it->second->owner)) {
+            ++it;
+            continue;
+        }
+        if (n)
+            moved.emplace_back(n, std::move(it->second));
+        it = m_monitors.erase(it);
+    }
+    for (auto& [o, m] : moved)
+        m_monitors.emplace(o, std::move(m));
+    m_natives->ProcessWeak(forward);
 }
 
 void Vm::Exit(int code) {

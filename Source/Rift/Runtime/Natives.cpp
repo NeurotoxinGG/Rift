@@ -101,13 +101,13 @@ void Natives::ForEachRoot(const std::function<void(Object*&)>& f) {
         f(m_bootUnnamed);
 }
 
-void PurgeMembers(const std::function<bool(Object*)>& isLive);
+void ForwardMembers(const std::function<Object*(Object*)>& forward);
 
-void JniPurgeWeak(const std::function<bool(Object*)>& isLive);
+void JniForwardWeak(const std::function<Object*(Object*)>& forward);
 
-void Natives::AfterMark(const std::function<bool(Object*)>& isLive) {
-    PurgeMembers(isLive);
-    JniPurgeWeak(isLive);
+void Natives::ProcessWeak(const std::function<Object*(Object*)>& forward) {
+    ForwardMembers(forward);
+    JniForwardWeak(forward);
 }
 
 namespace {
