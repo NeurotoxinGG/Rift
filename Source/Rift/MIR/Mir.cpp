@@ -70,7 +70,7 @@ const char* OpName(Op op) {
                                   "neg",   "fadd",   "fsub",  "fmul",  "fdiv",      "fneg",   "fsqrt",  "cmp",
                                   "fcmp",  "select", "sext8", "sext16", "zext8",    "zext16", "bool",   "sext32", "zext32",
                                   "trunc", "itof",   "ftoi",  "ftof",  "bitstof",   "ftobits", "load",  "store",
-                                  "call",  "jump",   "branch", "switch", "ret",     "trap"};
+                                  "call",  "callind", "jump",   "branch", "switch", "ret",     "trap"};
     return names[u32(op)];
 }
 

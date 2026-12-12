@@ -17,6 +17,9 @@
 #include <format>
 #include <unordered_map>
 
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
 namespace Rift::Runtime {
 
 namespace H = Rift::HIR;
@@ -109,9 +112,13 @@ u64 HArrayStoreCheck(VmThread* t, Array* arr, Object* v) {
 
 u64 HInvoke(VmThread* t, JMethod* m, const u64* args, u64 n) { return t->vm->Interp().Invoke(*t, m, args, u32(n)); }
 
+// A bimorphic call-site cache. Compiled code compares the receiver class with both classes and calls the matching
+// entry when its target is compiled; everything else goes through HInvokeVirtual, which fills the slots in turn.
 struct InlineCache {
-    RClass* klass = nullptr;
-    JMethod* target = nullptr;
+    RClass* klass[2] = {};
+    JitEntry entry[2] = {};
+    JMethod* target[2] = {};
+    u32 next = 0;
 };
 
 u64 HInvokeVirtual(VmThread* t, JMethod* m, const u64* args, u64 n, InlineCache* cache) {
@@ -121,9 +128,11 @@ u64 HInvokeVirtual(VmThread* t, JMethod* m, const u64* args, u64 n, InlineCache*
         vm.Throw(*t, "java/lang/NullPointerException");
         return 0;
     }
+    Jit& jit = vm.Interp().GetJit();
+    u32 slot = cache->klass[0] == recv->klass ? 0 : cache->klass[1] == recv->klass ? 1 : 2;
     JMethod* target;
-    if (cache->klass == recv->klass) {
-        target = cache->target;
+    if (slot < 2) {
+        target = cache->target[slot];
     } else {
         target = vm.Dispatch(recv->klass, m);
         if (!target) {
@@ -131,10 +140,17 @@ u64 HInvokeVirtual(VmThread* t, JMethod* m, const u64* args, u64 n, InlineCache*
                      std::format("{}.{}", recv->klass->Name(), vm.Sym().Str(m->name)));
             return 0;
         }
-        cache->klass = recv->klass;
-        cache->target = target;
+        slot = cache->next;
+        cache->next ^= 1;
+        cache->klass[slot] = recv->klass;
+        cache->target[slot] = target;
+        cache->entry[slot] = jit.Entry(target);
     }
-    return vm.Interp().Invoke(*t, target, args, u32(n));
+    u64 r = vm.Interp().Invoke(*t, target, args, u32(n));
+    // The call may have compiled the target, or refilled the slot meanwhile.
+    if (cache->target[slot] == target)
+        cache->entry[slot] = jit.Entry(target);
+    return r;
 }
 
 u64 HInvokeHandle(VmThread* t, JMethod* m, u64 desc, const u64* args, u64 n) {
@@ -275,8 +291,9 @@ M::Cond MirCond(H::Cond c) { return M::Cond(u8(c)); }
 
 class Lowering {
 public:
-    Lowering(Vm& vm, VmThread& t, H::Graph& g, M::Function& f, MethodCode& frameCode, std::deque<InlineCache>& caches)
-        : m_vm(vm), m_t(t), G(g), F(f), m_frameCode(frameCode), m_caches(caches) {}
+    Lowering(Vm& vm, VmThread& t, H::Graph& g, M::Function& f, MethodCode& frameCode, std::deque<InlineCache>& caches,
+             JitEntry* table)
+        : m_vm(vm), m_t(t), G(g), F(f), m_frameCode(frameCode), m_caches(caches), m_table(table) {}
 
     bool Run(std::string& error);
 
@@ -340,6 +357,7 @@ private:
     MV StoreArgs(H::ValueId v, u32 first);
 
     bool LowerValue(H::ValueId v);
+    bool Intrinsic(H::ValueId v, JMethod* m, MV& r);
     bool LowerTerminator(H::BlockId hb, H::ValueId v);
     void Poll();
 
@@ -349,6 +367,7 @@ private:
     M::Function& F;
     MethodCode& m_frameCode;
     std::deque<InlineCache>& m_caches;
+    JitEntry* m_table;
     std::vector<MV> m_map;
     std::vector<MB> m_head;
     std::unordered_map<H::BlockId, MB> m_dispatch;
@@ -870,18 +889,54 @@ bool Lowering::LowerValue(H::ValueId v) {
     case H::Op::InvokeDynamic:
     case H::Op::InvokeHandle: {
         auto* m = x.Ptr<JMethod>();
+        if (x.op == H::Op::InvokeStatic && Intrinsic(v, m, r))
+            break;
         MV area = StoreArgs(v, 0);
         MV n = K(G.OperandCount(v));
         SetSite(x.bci);
         MV res;
         if (x.op == H::Op::InvokeVirtual || x.op == H::Op::InvokeInterface) {
             InlineCache* cache = &m_caches.emplace_back();
-            res = Call(Fn(&HInvokeVirtual), Ty::I64, {m_thread, K(Ptr(m)), area, n, K(Ptr(cache))});
+            MV recv = Get(G.Operand(v, 0));
+            MB join = NewBlock(), check = NewBlock(), second = NewBlock(), hit0 = NewBlock(), hit1 = NewBlock();
+            MB found = NewBlock(), fast = NewBlock(), slow = NewBlock();
+            res = F.AddParam(join, Ty::I64);
+            MV e = F.AddParam(found, Ty::I64);
+            Branch(Cmp(M::Cond::Eq, recv, K(0)), slow, check);
+            m_cur = check;
+            MV k = Ld(M::Mem::U64, Ty::I64, recv, OffKlass);
+            MV c = K(Ptr(cache));
+            Branch(Cmp(M::Cond::Eq, k, Ld(M::Mem::U64, Ty::I64, c, offsetof(InlineCache, klass))), hit0, second);
+            m_cur = second;
+            Branch(Cmp(M::Cond::Eq, k, Ld(M::Mem::U64, Ty::I64, c, offsetof(InlineCache, klass) + 8)), hit1, slow);
+            m_cur = hit0;
+            F.Jump(m_cur, found, {Ld(M::Mem::U64, Ty::I64, c, offsetof(InlineCache, entry))});
+            m_cur = hit1;
+            F.Jump(m_cur, found, {Ld(M::Mem::U64, Ty::I64, c, offsetof(InlineCache, entry) + 8)});
+            m_cur = found;
+            Branch(Cmp(M::Cond::Eq, e, K(0)), slow, fast);
+            m_cur = fast;
+            F.Jump(m_cur, join, {F.EmitN(m_cur, M::Op::CallInd, Ty::I64, {e, m_thread, area})});
+            m_cur = slow;
+            F.Jump(m_cur, join, {Call(Fn(&HInvokeVirtual), Ty::I64, {m_thread, K(Ptr(m)), area, n, K(Ptr(cache))})});
+            m_cur = join;
         } else if (x.op == H::Op::InvokeHandle) {
             Symbol desc = CallSiteDescriptor(G.Method(), x.bci);
             res = Call(Fn(&HInvokeHandle), Ty::I64, {m_thread, K(Ptr(m)), K(desc.id), area, n});
-        } else {
+        } else if (NativeFn fn = m_vm.Native().Find(m)) {
+            res = Call(Fn(fn), Ty::I64, {m_thread, area});
+        } else if (m->IsNative() || m->IsAbstract() || m->id >= Jit::TableSize) {
             res = Call(Fn(&HInvoke), Ty::I64, {m_thread, K(Ptr(m)), area, n});
+        } else {
+            MV e = Ld(M::Mem::U64, Ty::I64, K(Ptr(m_table + m->id)), 0);
+            MB join = NewBlock(), fast = NewBlock(), slow = NewBlock();
+            res = F.AddParam(join, Ty::I64);
+            Branch(Cmp(M::Cond::Eq, e, K(0)), slow, fast);
+            m_cur = fast;
+            F.Jump(m_cur, join, {F.EmitN(m_cur, M::Op::CallInd, Ty::I64, {e, m_thread, area})});
+            m_cur = slow;
+            F.Jump(m_cur, join, {Call(Fn(&HInvoke), Ty::I64, {m_thread, K(Ptr(m)), area, n})});
+            m_cur = join;
         }
         CheckException();
         if (x.type != H::Type::Void)
@@ -907,6 +962,31 @@ bool Lowering::LowerValue(H::ValueId v) {
     if (v < m_map.size())
         m_map[v] = r;
     return true;
+}
+
+// Static calls the code generator implements inline.
+bool Lowering::Intrinsic(H::ValueId v, JMethod* m, MV& r) {
+    SymbolTable& sym = m_vm.Sym();
+    std::string_view owner = sym.Str(m->owner->name);
+    if (owner != "java/lang/Math" && owner != "java/lang/StrictMath")
+        return false;
+    std::string_view name = sym.Str(m->name), desc = sym.Str(m->desc);
+    MV a = G.OperandCount(v) ? Get(G.Operand(v, 0)) : M::None;
+    if (name == "sqrt" && desc == "(D)D") {
+        r = E(M::Op::FSqrt, Ty::F64, {a});
+        return true;
+    }
+    if (name == "abs" && desc == "(D)D") {
+        MV bits = E(M::Op::And, Ty::I64, {E(M::Op::FToBits, Ty::I64, {a}), K(INT64_MAX)});
+        r = E(M::Op::BitsToF, Ty::F64, {bits});
+        return true;
+    }
+    if (name == "abs" && desc == "(F)F") {
+        MV bits = E(M::Op::And, Ty::I32, {E(M::Op::FToBits, Ty::I32, {a}), K(INT32_MAX, Ty::I32)});
+        r = E(M::Op::BitsToF, Ty::F32, {E(M::Op::ZExt32, Ty::I64, {bits})});
+        return true;
+    }
+    return false;
 }
 
 bool Lowering::LowerTerminator(H::BlockId hb, H::ValueId v) {
@@ -1048,6 +1128,9 @@ std::string MethodName(Vm& vm, JMethod* m) {
 } // namespace
 
 Jit::Jit(Vm& vm) : m_vm(vm) {
+    // Reserved and committed lazily by the system: untouched pages cost nothing.
+    m_table = static_cast<JitEntry*>(
+        VirtualAlloc(nullptr, TableSize * sizeof(JitEntry), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     if (const char* e = std::getenv("RIFT_JIT"))
         m_options.enabled = std::string_view(e) != "0";
     if (const char* e = std::getenv("RIFT_JIT_THRESHOLD"))
@@ -1064,6 +1147,7 @@ Jit::Jit(Vm& vm) : m_vm(vm) {
 }
 
 Jit::~Jit() {
+    VirtualFree(m_table, 0, MEM_RELEASE);
     if (m_options.trace)
         std::fprintf(stderr, "[jit] %u methods, %zu bytes of code\n", m_compiled, m_codeBytes);
 }
@@ -1095,7 +1179,7 @@ JitEntry Jit::Compile(VmThread& t, JMethod* m) {
     frameCode->method = m;
     M::Function f;
     f.name = name;
-    Lowering lower(m_vm, t, *g, f, *frameCode, caches);
+    Lowering lower(m_vm, t, *g, f, *frameCode, caches, m_table);
     if (!lower.Run(err)) {
         if (m_options.trace)
             std::fprintf(stderr, "[jit] skip %s: %s\n", name.c_str(), err.c_str());

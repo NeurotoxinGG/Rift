@@ -30,10 +30,16 @@ public:
     // Returns the compiled entry of m, or nullptr when it cannot be compiled.
     JitEntry Compile(VmThread& t, JMethod* m);
 
+    // Compiled entries by method id. The table never moves, so compiled code reads it directly.
+    static constexpr u32 TableSize = 1u << 20;
+    JitEntry* Table() const { return m_table; }
+    JitEntry Entry(JMethod* m) const { return m->id < TableSize ? m_table[m->id] : nullptr; }
+
 private:
     Vm& m_vm;
     JitOptions m_options;
     R6::CodeHeap m_heap;
+    JitEntry* m_table = nullptr;
     u32 m_compiled = 0;
     usize m_codeBytes = 0;
 };

@@ -192,18 +192,18 @@ Interpreter::~Interpreter() = default;
 
 // Counts an invocation of m and compiles it once hot. Returns its compiled entry, if any.
 JitEntry Interpreter::Tier(VmThread& t, JMethod* m) {
-    if (m_hotness.size() <= m->id) {
-        m_hotness.resize(usize(m->id) + 4096, 0);
-        m_entries.resize(usize(m->id) + 4096, nullptr);
-    }
-    if (JitEntry e = m_entries[m->id])
+    if (m->id >= Jit::TableSize)
+        return nullptr;
+    if (JitEntry e = m_jit->Table()[m->id])
         return e;
+    if (m_hotness.size() <= m->id)
+        m_hotness.resize(usize(m->id) + 4096, 0);
     u32& h = m_hotness[m->id];
     if (h == ~0u || ++h < m_threshold)
         return nullptr;
     h = ~0u;
     JitEntry e = m_jit->Compile(t, m);
-    m_entries[m->id] = e;
+    m_jit->Table()[m->id] = e;
     return e;
 }
 

@@ -62,6 +62,7 @@ enum class Op : u8 {
     Load,  // [a + b * scale + imm] with b optional; mem and scale in aux
     Store, // [a + b * scale + imm] = c
     Call,  // native call of the function at imm with operands as arguments; I64 or Void result
+    CallInd, // native call of the function operand 0 points to, with the remaining operands as arguments
     // Terminators.
     Jump, Branch, Switch, Ret, Trap,
 };

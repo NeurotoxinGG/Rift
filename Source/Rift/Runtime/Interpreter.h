@@ -50,6 +50,7 @@ public:
     // Returns the result; on exception t.exception is set and the result is zero.
     u64 Invoke(VmThread& t, JMethod* m, const u64* args, u32 argc);
     MethodCode* Code(VmThread& t, JMethod* m);
+    Jit& GetJit() { return *m_jit; }
     void ForEachFrameRoot(VmThread& t, const std::function<void(Object*&)>& f);
 
 private:
@@ -62,7 +63,6 @@ private:
     std::vector<MethodCode*> m_codes;
     std::vector<u8> m_failed;
     std::unique_ptr<Jit> m_jit;
-    std::vector<JitEntry> m_entries;
     std::vector<u32> m_hotness; // invocations and back edges; ~0u once compilation was attempted
     u32 m_threshold = ~0u;
 };

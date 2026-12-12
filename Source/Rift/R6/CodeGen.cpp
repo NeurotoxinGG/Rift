@@ -281,7 +281,7 @@ void Gen::Allocate() {
         for (ValueId v : F.B(b).insts) {
             const Inst& in = F.I(v);
             u64 mask = 0;
-            if (in.op == Op::Call)
+            if (in.op == Op::Call || in.op == Op::CallInd)
                 mask = GprCallClobber | u64(XmmCallClobber) << 32;
             else if (in.op == Op::SDiv || in.op == Op::SRem)
                 mask = 1u << u32(Gpr::Rax) | 1u << u32(Gpr::Rdx);
@@ -322,7 +322,7 @@ void Gen::Allocate() {
             }
         for (ValueId v : blk.insts) {
             const Inst& in = F.I(v);
-            if (in.operandCount && Needed(v) && in.op != Op::Call && in.op != Op::Load && in.op != Op::Store &&
+            if (in.operandCount && Needed(v) && in.op != Op::Call && in.op != Op::CallInd && in.op != Op::Load && in.op != Op::Store &&
                 Needed(F.Operand(v, 0)))
                 hints[v].push_back(F.Operand(v, 0));
         }
@@ -409,10 +409,11 @@ void Gen::Layout() {
     for (BlockId b : m_order)
         for (ValueId v : F.B(b).insts) {
             const Inst& in = F.I(v);
-            if (in.op == Op::Call) {
+            if (in.op == Op::Call || in.op == Op::CallInd) {
                 calls = true;
-                if (in.operandCount > 4)
-                    m_maxStackArgs = std::max(m_maxStackArgs, in.operandCount - 4);
+                u32 args = in.operandCount - (in.op == Op::CallInd);
+                if (args > 4)
+                    m_maxStackArgs = std::max(m_maxStackArgs, args - 4);
             }
         }
     u32 off = calls ? 32 + 8 * m_maxStackArgs : 0;
@@ -979,17 +980,26 @@ void Gen::EmitInst(ValueId v) {
         A.Store(size, m, r);
         break;
     }
-    case Op::Call: {
+    case Op::Call:
+    case Op::CallInd: {
         std::vector<std::pair<Loc, Loc>> moves;
         static constexpr Gpr ArgRegs[] = {Gpr::Rcx, Gpr::Rdx, Gpr::R8, Gpr::R9};
-        for (u32 i = 4; i < in.operandCount; ++i) {
-            ToGpr(Scratch0, L(F.Operand(v, i)));
+        u32 first = in.op == Op::CallInd;
+        u32 count = in.operandCount - first;
+        for (u32 i = 4; i < count; ++i) {
+            ToGpr(Scratch0, L(F.Operand(v, first + i)));
             A.Store(8, StackMem(i32(32 + 8 * (i - 4))), Scratch0);
         }
-        for (u32 i = 0; i < in.operandCount && i < 4; ++i)
-            moves.push_back({Loc{Loc::Gp, u8(ArgRegs[i])}, L(F.Operand(v, i))});
+        // Argument moves only ever use r10 as a temporary, so r11 holds the target across them.
+        if (first)
+            ToGpr(Scratch1, L(F.Operand(v, 0)));
+        for (u32 i = 0; i < count && i < 4; ++i)
+            moves.push_back({Loc{Loc::Gp, u8(ArgRegs[i])}, L(F.Operand(v, first + i))});
         ParallelMove(moves);
-        A.Call(reinterpret_cast<const void*>(in.imm));
+        if (first)
+            A.CallR(Scratch1);
+        else
+            A.Call(reinterpret_cast<const void*>(in.imm));
         if (in.ty != Ty::Void)
             FromGpr(L(v), Gpr::Rax);
         break;
