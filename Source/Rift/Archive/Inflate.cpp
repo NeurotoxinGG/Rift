@@ -1,5 +1,6 @@
 #include "Rift/Archive/Inflate.h"
 
+#include <algorithm>
 #include <cstring>
 
 namespace Rift {
@@ -82,10 +83,19 @@ struct HuffmanTable {
 
 class Decoder {
 public:
-    Decoder(std::span<const u8> in, u8* out, usize outSize)
-        : m_in(in.data()), m_inEnd(in.data() + in.size()), m_outBegin(out), m_out(out), m_outEnd(out + outSize) {}
+    Decoder(std::span<const u8> in, u8* out, usize outSize, bool exact = true)
+        : m_inBegin(in.data()), m_in(in.data()), m_inEnd(in.data() + in.size()), m_outBegin(out), m_out(out),
+          m_outEnd(out + outSize), m_exact(exact) {}
 
     InflateResult Run();
+    usize Produced() const { return usize(m_out - m_outBegin); }
+    usize Consumed() const {
+        u32 buffered = m_count >> 3;
+        u32 phantom = m_overrun >> 3;
+        usize read = usize(m_in - m_inBegin);
+        usize unread = buffered > phantom ? buffered - phantom : 0;
+        return read > unread ? read - unread : 0;
+    }
 
 private:
     RIFT_INLINE void Refill() {
@@ -136,11 +146,13 @@ private:
     InflateResult Stored();
     InflateResult Codes();
 
+    const u8* m_inBegin;
     const u8* m_in;
     const u8* m_inEnd;
     u8* m_outBegin;
     u8* m_out;
     u8* m_outEnd;
+    bool m_exact;
     u64 m_bits = 0;
     u32 m_count = 0;
     u32 m_overrun = 0;
@@ -301,7 +313,7 @@ InflateResult Decoder::Run() {
         if (m_overrun > m_count + 64)
             return InflateResult::Truncated;
         if (final)
-            return m_out == m_outEnd ? InflateResult::Ok : InflateResult::SizeMismatch;
+            return !m_exact || m_out == m_outEnd ? InflateResult::Ok : InflateResult::SizeMismatch;
     }
 }
 
@@ -313,14 +325,23 @@ InflateResult Inflate(std::span<const u8> in, u8* out, usize outSize) {
 }
 
 InflateResult Inflate(std::span<const u8> in, std::vector<u8>& out) {
-    usize cap = in.size() * 4 + 1024;
+    usize consumed;
+    return Inflate(in, out, consumed);
+}
+
+InflateResult Inflate(std::span<const u8> in, std::vector<u8>& out, usize& consumed) {
+    usize cap = std::max<usize>(in.size() * 4, 4096);
     for (;;) {
         out.resize(cap);
-        Decoder d(in, out.data(), cap);
+        Decoder d(in, out.data(), cap, false);
         InflateResult r = d.Run();
-        if (r == InflateResult::SizeMismatch && cap < (usize(1) << 32)) {
+        if (r == InflateResult::SizeMismatch && cap < (usize(1) << 34)) {
             cap *= 2;
             continue;
+        }
+        if (r == InflateResult::Ok) {
+            out.resize(d.Produced());
+            consumed = d.Consumed();
         }
         return r;
     }
