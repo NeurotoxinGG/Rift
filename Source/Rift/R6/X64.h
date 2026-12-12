@@ -67,6 +67,15 @@ public:
     void ImulRR(bool w64, Gpr dst, Gpr src);
     void ImulRRI(bool w64, Gpr dst, Gpr src, i32 imm);
     void Idiv(bool w64, Gpr src);
+    void Div(bool w64, Gpr src);   // unsigned rdx:rax / src
+    void Mul1(bool w64, Gpr src);  // unsigned rdx:rax = rax * src
+    void Imul1(bool w64, Gpr src); // signed rdx:rax = rax * src
+    void Popcnt(bool w64, Gpr dst, Gpr src);
+    void Lzcnt(bool w64, Gpr dst, Gpr src);
+    void Tzcnt(bool w64, Gpr dst, Gpr src);
+    void Bsr(bool w64, Gpr dst, Gpr src);
+    void Bsf(bool w64, Gpr dst, Gpr src);
+    void Bswap(bool w64, Gpr r);
     void SignExtendAx(bool w64); // cdq / cqo
     void Neg(bool w64, Gpr r);
     void Not(bool w64, Gpr r);
@@ -99,6 +108,13 @@ public:
     void MovdToX(bool w64, Xmm dst, Gpr src);
     void MovdFromX(bool w64, Gpr dst, Xmm src);
     void Xorps(Xmm dst, Xmm src);
+    void Orps(Xmm dst, Xmm src);
+    void Andps(Xmm dst, Xmm src);
+    // SSE4.1 round with mode 0 nearest-even, 1 down, 2 up, 3 toward zero; never raises inexact.
+    void Round(bool dbl, Xmm dst, Xmm src, u8 mode);
+    // FMA3: dst = a * b + dst.
+    void Fmadd231(bool dbl, Xmm dst, Xmm a, Xmm b);
+    void Fmadd231M(bool dbl, Xmm dst, Xmm a, Mem b);
     void MovupsLoad(Xmm dst, Mem m);
     void MovupsStore(Mem m, Xmm src);
 

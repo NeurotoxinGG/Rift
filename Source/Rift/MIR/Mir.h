@@ -47,7 +47,15 @@ enum class Op : u8 {
     Add, Sub, Mul, And, Or, Xor, Shl, Sar, Shr,
     SDiv, SRem, // Java semantics: MIN / -1 == MIN, MIN % -1 == 0; divisor is never zero
     Neg,
+    Clz, Ctz, Popcnt, // of the operand's width; I32 result
+    Bswap,
+    Rotl, Rotr,
+    UDiv, URem,         // divisor is never zero
+    MulHigh, UMulHigh,  // high half of the full product
     FAdd, FSub, FMul, FDiv, FNeg, FSqrt,
+    FRound,       // imm: 0 nearest-even, 1 floor, 2 ceil, 3 toward zero; needs SSE4.1
+    FFma,         // a * b + c with one rounding; needs FMA
+    FMin, FMax,   // Java semantics: NaN wins, -0.0 < +0.0
     Cmp,  // integer or reference compare of a, b by cond; I32 0/1 result
     FCmp, // float compare; Unordered/Ordered test for NaN, others are false on NaN
     Select, // a ? b : c

@@ -2,6 +2,7 @@
 
 #include "Rift/R6/CodeGen.h"
 #include "Rift/R6/CodeHeap.h"
+#include "Rift/R6/Cpu.h"
 
 #include <bit>
 #include <cmath>
@@ -274,6 +275,78 @@ std::vector<Case> Cases() {
                       f.Ret(s.b, s.Op2(Op::Add, Ty::I64, m, s.Op1(Op::FToI, Ty::I64, fm)));
                   },
                   {{{3, 9}, 12}, {{9, 3}, 12}, {{u64(-1), 2}, 4}}});
+    auto bits = [](Op op, Ty t) {
+        return [op, t](Function& f) {
+            B s = Start(f);
+            ValueId r = s.Op1(op, Ty::I32, s.Arg(0, t));
+            f.Ret(s.b, s.Op1(Op::ZExt32, Ty::I64, r));
+        };
+    };
+    cs.push_back({"clz32", bits(Op::Clz, Ty::I32), {{{0}, 32}, {{1}, 31}, {{0x80000000u}, 0}, {{0x00f00000}, 8}}});
+    cs.push_back({"clz64", bits(Op::Clz, Ty::I64), {{{0}, 64}, {{1}, 63}, {{1ull << 63}, 0}, {{0xffffffffull}, 32}}});
+    cs.push_back({"ctz32", bits(Op::Ctz, Ty::I32), {{{0}, 32}, {{1}, 0}, {{0x80000000u}, 31}, {{0x00f00000}, 20}}});
+    cs.push_back({"ctz64", bits(Op::Ctz, Ty::I64), {{{0}, 64}, {{1ull << 63}, 63}, {{1ull << 40}, 40}}});
+    cs.push_back({"popcnt", bits(Op::Popcnt, Ty::I64), {{{0}, 0}, {{~0ull}, 64}, {{0xf0f0ull}, 8}}});
+    cs.push_back({"bswap", [](Function& f) {
+                      B s = Start(f);
+                      ValueId a = s.Op1(Op::Bswap, Ty::I32, s.Arg(0, Ty::I32));
+                      ValueId b = s.Op1(Op::Bswap, Ty::I64, s.Arg(1));
+                      f.Ret(s.b, s.Op2(Op::Xor, Ty::I64, s.Op1(Op::ZExt32, Ty::I64, a), b));
+                  },
+                  {{{0x11223344, 0x0102030405060708ull}, 0x44332211ull ^ 0x0807060504030201ull}}});
+    cs.push_back({"rotate", [](Function& f) {
+                      B s = Start(f);
+                      ValueId a = s.Arg(0, Ty::I32), n = s.Arg(1, Ty::I32);
+                      ValueId l = s.Op2(Op::Rotl, Ty::I32, a, n);
+                      ValueId r = s.Op2(Op::Rotr, Ty::I64, s.Arg(2), s.C(8));
+                      f.Ret(s.b, s.Op2(Op::Xor, Ty::I64, s.Op1(Op::ZExt32, Ty::I64, l), r));
+                  },
+                  {{{0x80000001u, 33, 0xffull}, 0x00000003ull ^ 0xff00000000000000ull}}});
+    cs.push_back({"udiv", [](Function& f) {
+                      B s = Start(f);
+                      ValueId q = s.Op2(Op::UDiv, Ty::I64, s.Arg(0), s.Arg(1));
+                      ValueId r = s.Op2(Op::URem, Ty::I32, s.Arg(2, Ty::I32), s.Arg(3, Ty::I32));
+                      f.Ret(s.b, s.Op2(Op::Add, Ty::I64, q, s.Op1(Op::ZExt32, Ty::I64, r)));
+                  },
+                  {{{~0ull, 2, 0xffffffffull, 10}, (~0ull / 2) + 5}}});
+    cs.push_back({"mulhigh", [](Function& f) {
+                      B s = Start(f);
+                      ValueId h = s.Op2(Op::MulHigh, Ty::I64, s.Arg(0), s.Arg(1));
+                      ValueId u = s.Op2(Op::UMulHigh, Ty::I64, s.Arg(0), s.Arg(1));
+                      f.Ret(s.b, s.Op2(Op::Sub, Ty::I64, u, h));
+                  },
+                  {{{~0ull, 2}, 1 - u64(-1)}}});
+    if (Target().sse41)
+        cs.push_back({"fround", [](Function& f) {
+                          B s = Start(f);
+                          ValueId a = s.Arg(0, Ty::F64);
+                          ValueId fl = f.Emit(s.b, Op::FRound, Ty::F64, {a}, 1);
+                          ValueId ce = f.Emit(s.b, Op::FRound, Ty::F64, {a}, 2);
+                          ValueId ne = f.Emit(s.b, Op::FRound, Ty::F64, {a}, 0);
+                          ValueId sum = s.Op2(Op::FAdd, Ty::F64, s.Op2(Op::FMul, Ty::F64, fl, s.C(D(100.0), Ty::F64)),
+                                              s.Op2(Op::FAdd, Ty::F64, s.Op2(Op::FMul, Ty::F64, ce, s.C(D(10.0), Ty::F64)), ne));
+                          f.Ret(s.b, s.Op1(Op::FToBits, Ty::I64, sum));
+                      },
+                      {{{D(2.5)}, D(200.0 + 30.0 + 2.0)}, {{D(-1.5)}, D(-200.0 - 10.0 - 2.0)}}});
+    if (Target().fma)
+        cs.push_back({"ffma", [](Function& f) {
+                          B s = Start(f);
+                          ValueId r = f.Emit(s.b, Op::FFma, Ty::F64, {s.Arg(0, Ty::F64), s.Arg(1, Ty::F64), s.Arg(2, Ty::F64)});
+                          ValueId k = f.Emit(s.b, Op::FFma, Ty::F64, {r, s.C(D(2.0), Ty::F64), s.C(D(1.0), Ty::F64)});
+                          f.Ret(s.b, s.Op1(Op::FToBits, Ty::I64, k));
+                      },
+                      {{{D(0.1), D(10.0), D(-1.0)}, D(std::fma(std::fma(0.1, 10.0, -1.0), 2.0, 1.0))}}});
+    auto minmax = [](Op op) {
+        return [op](Function& f) {
+            B s = Start(f);
+            f.Ret(s.b, s.Op1(Op::FToBits, Ty::I64, s.Op2(op, Ty::F64, s.Arg(0, Ty::F64), s.Arg(1, Ty::F64))));
+        };
+    };
+    u64 nan = D(std::numeric_limits<double>::quiet_NaN());
+    cs.push_back({"fmin", minmax(Op::FMin),
+                  {{{D(1.0), D(2.0)}, D(1.0)}, {{D(0.0), D(-0.0)}, D(-0.0)}, {{D(-0.0), D(0.0)}, D(-0.0)}, {{D(1.0), nan}, nan}}});
+    cs.push_back({"fmax", minmax(Op::FMax),
+                  {{{D(1.0), D(2.0)}, D(2.0)}, {{D(0.0), D(-0.0)}, D(0.0)}, {{D(-0.0), D(0.0)}, D(0.0)}, {{nan, D(1.0)}, nan}}});
     return cs;
 }
 
@@ -282,6 +355,14 @@ std::vector<Case> Cases() {
 int RunSelfTest(bool verbose) {
     CodeHeap heap;
     u32 failed = 0, total = 0;
+    // Once for the host, once for a baseline without LZCNT/BMI to cover the fallback sequences.
+    CpuFeatures host = Target();
+    for (int pass = 0; pass < 2; ++pass) {
+    if (pass == 1) {
+        CpuFeatures base = BaselineV2();
+        base.sse41 = host.sse41;
+        SetTarget(base);
+    }
     for (Case& c : Cases()) {
         Function f;
         f.name = c.name;
@@ -309,6 +390,8 @@ int RunSelfTest(bool verbose) {
             }
         }
     }
+    }
+    SetTarget(host);
     std::printf("r6 self test: %u/%u passed\n", total - failed, total);
     return failed ? 1 : 0;
 }

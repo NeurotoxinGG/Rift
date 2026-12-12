@@ -67,7 +67,9 @@ namespace {
 const char* OpName(Op op) {
     static const char* names[] = {"param", "thread", "args",  "const", "stackaddr", "add",    "sub",    "mul",
                                   "and",   "or",     "xor",   "shl",   "sar",       "shr",    "sdiv",   "srem",
-                                  "neg",   "fadd",   "fsub",  "fmul",  "fdiv",      "fneg",   "fsqrt",  "cmp",
+                                  "neg",   "clz",    "ctz",   "popcnt", "bswap",    "rotl",   "rotr",   "udiv",  "urem",
+                                  "mulhigh", "umulhigh", "fadd",   "fsub",  "fmul",  "fdiv",      "fneg",   "fsqrt",
+                                  "fround", "ffma", "fmin", "fmax", "cmp",
                                   "fcmp",  "select", "sext8", "sext16", "zext8",    "zext16", "bool",   "sext32", "zext32",
                                   "trunc", "itof",   "ftoi",  "ftof",  "bitstof",   "ftobits", "load",  "store",
                                   "call",  "callind", "jump",   "branch", "switch", "ret",     "trap"};

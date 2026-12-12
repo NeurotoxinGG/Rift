@@ -276,6 +276,29 @@ void Assembler::ImulRRI(bool w64, Gpr dst, Gpr src, i32 imm) {
 }
 
 void Assembler::Idiv(bool w64, Gpr src) { OpRR(w64, {0xf7}, 7, R(src)); }
+void Assembler::Div(bool w64, Gpr src) { OpRR(w64, {0xf7}, 6, R(src)); }
+void Assembler::Mul1(bool w64, Gpr src) { OpRR(w64, {0xf7}, 4, R(src)); }
+void Assembler::Imul1(bool w64, Gpr src) { OpRR(w64, {0xf7}, 5, R(src)); }
+void Assembler::Popcnt(bool w64, Gpr dst, Gpr src) {
+    Byte(0xf3);
+    OpRR(w64, {0x0f, 0xb8}, R(dst), R(src));
+}
+void Assembler::Lzcnt(bool w64, Gpr dst, Gpr src) {
+    Byte(0xf3);
+    OpRR(w64, {0x0f, 0xbd}, R(dst), R(src));
+}
+void Assembler::Tzcnt(bool w64, Gpr dst, Gpr src) {
+    Byte(0xf3);
+    OpRR(w64, {0x0f, 0xbc}, R(dst), R(src));
+}
+void Assembler::Bsr(bool w64, Gpr dst, Gpr src) { OpRR(w64, {0x0f, 0xbd}, R(dst), R(src)); }
+void Assembler::Bsf(bool w64, Gpr dst, Gpr src) { OpRR(w64, {0x0f, 0xbc}, R(dst), R(src)); }
+void Assembler::Bswap(bool w64, Gpr r) {
+    u8 x = R(r);
+    Rex(w64, 0, 0, x);
+    Byte(0x0f);
+    Byte(u8(0xc8 | (x & 7)));
+}
 void Assembler::SignExtendAx(bool w64) {
     if (w64)
         Byte(0x48);
@@ -371,6 +394,38 @@ void Assembler::CvtF2F(bool toDbl, Xmm dst, Xmm src) { SseRR(toDbl ? 0xf3 : 0xf2
 void Assembler::MovdToX(bool w64, Xmm dst, Gpr src) { SseRR(0x66, 0x6e, R(dst), R(src), w64); }
 void Assembler::MovdFromX(bool w64, Gpr dst, Xmm src) { SseRR(0x66, 0x7e, R(src), R(dst), w64); }
 void Assembler::Xorps(Xmm dst, Xmm src) { SseRR(0, 0x57, R(dst), R(src)); }
+void Assembler::Orps(Xmm dst, Xmm src) { SseRR(0, 0x56, R(dst), R(src)); }
+void Assembler::Andps(Xmm dst, Xmm src) { SseRR(0, 0x54, R(dst), R(src)); }
+
+void Assembler::Round(bool dbl, Xmm dst, Xmm src, u8 mode) {
+    u8 d = R(dst), s = R(src);
+    Byte(0x66);
+    Rex(false, d, 0, s);
+    Byte(0x0f);
+    Byte(0x3a);
+    Byte(dbl ? 0x0b : 0x0a);
+    ModRmReg(d, s);
+    Byte(u8(mode | 8));
+}
+
+void Assembler::Fmadd231(bool dbl, Xmm dst, Xmm a, Xmm b) {
+    u8 d = R(dst), v = R(a), m = R(b);
+    Byte(0xc4);
+    Byte(u8((d & 8 ? 0 : 0x80) | 0x40 | (m & 8 ? 0 : 0x20) | 0x02));
+    Byte(u8((dbl ? 0x80 : 0) | (~v & 15) << 3 | 0x01));
+    Byte(0xb9);
+    ModRmReg(d, m);
+}
+
+void Assembler::Fmadd231M(bool dbl, Xmm dst, Xmm a, Mem b) {
+    u8 d = R(dst), v = R(a);
+    u8 base = b.base == Gpr::None ? 0 : R(b.base), index = b.index == Gpr::None ? 0 : R(b.index);
+    Byte(0xc4);
+    Byte(u8((d & 8 ? 0 : 0x80) | (index & 8 ? 0 : 0x40) | (base & 8 ? 0 : 0x20) | 0x02));
+    Byte(u8((dbl ? 0x80 : 0) | (~v & 15) << 3 | 0x01));
+    Byte(0xb9);
+    ModRmMem(d, b);
+}
 void Assembler::MovupsLoad(Xmm dst, Mem m) { SseRM(0, 0x10, R(dst), m); }
 void Assembler::MovupsStore(Mem m, Xmm src) { SseRM(0, 0x11, R(src), m); }
 

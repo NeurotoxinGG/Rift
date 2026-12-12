@@ -1,5 +1,7 @@
 #include "Rift/R6/CodeGen.h"
 
+#include "Rift/R6/Cpu.h"
+#include "Rift/Support/Assert.h"
 #include "Rift/R6/X64.h"
 
 #include <algorithm>
@@ -317,9 +319,12 @@ void Gen::Allocate() {
             u64 mask = 0;
             if (in.op == Op::Call || in.op == Op::CallInd)
                 mask = GprCallClobber | u64(XmmCallClobber) << 32;
-            else if (in.op == Op::SDiv || in.op == Op::SRem)
+            else if (in.op == Op::SDiv || in.op == Op::SRem || in.op == Op::UDiv || in.op == Op::URem ||
+                     in.op == Op::MulHigh || in.op == Op::UMulHigh)
                 mask = 1u << u32(Gpr::Rax) | 1u << u32(Gpr::Rdx);
-            else if ((in.op == Op::Shl || in.op == Op::Sar || in.op == Op::Shr) && F.I(F.Operand(v, 1)).op != Op::Const)
+            else if ((in.op == Op::Shl || in.op == Op::Sar || in.op == Op::Shr || in.op == Op::Rotl ||
+                      in.op == Op::Rotr) &&
+                     F.I(F.Operand(v, 1)).op != Op::Const)
                 mask = 1u << u32(Gpr::Rcx);
             if (mask)
                 m_clobbers.push_back({m_pos[v], mask});
@@ -733,8 +738,14 @@ void Gen::EmitInst(ValueId v) {
     }
     case Op::Shl:
     case Op::Sar:
-    case Op::Shr: {
-        Shift sh = in.op == Op::Shl ? Shift::Shl : in.op == Op::Sar ? Shift::Sar : Shift::Shr;
+    case Op::Shr:
+    case Op::Rotl:
+    case Op::Rotr: {
+        Shift sh = in.op == Op::Shl    ? Shift::Shl
+                   : in.op == Op::Sar  ? Shift::Sar
+                   : in.op == Op::Shr  ? Shift::Shr
+                   : in.op == Op::Rotl ? Shift::Rol
+                                       : Shift::Ror;
         ValueId a = op0(), b = op1();
         if (L(b).kind == Loc::Imm) {
             Gpr d = DestGpr(v);
@@ -775,6 +786,117 @@ void Gen::EmitInst(ValueId v) {
         ToGpr(d, L(op0()));
         A.Neg(w64, d);
         FinishGpr(v, d);
+        break;
+    }
+    case Op::Clz:
+    case Op::Ctz:
+    case Op::Popcnt: {
+        bool ow = IsWide(F.I(op0()).ty);
+        Gpr s = GprOf(op0(), Scratch0);
+        Gpr d = DestGpr(v);
+        const CpuFeatures& cpu = Target();
+        if (in.op == Op::Popcnt) {
+            A.Popcnt(ow, d, s);
+        } else if (in.op == Op::Clz && cpu.lzcnt) {
+            A.Lzcnt(ow, d, s);
+        } else if (in.op == Op::Ctz && cpu.bmi1) {
+            A.Tzcnt(ow, d, s);
+        } else if (in.op == Op::Clz) {
+            // bsr leaves ZF set on zero; 63 ^ 31 (127 ^ 63) then gives the width.
+            A.MovRI(Scratch1, ow ? 127 : 63);
+            A.Bsr(ow, d, s);
+            A.Cmov(Cc::E, true, d, Scratch1);
+            A.AluRI(Alu::Xor, false, d, ow ? 63 : 31);
+        } else {
+            A.MovRI(Scratch1, ow ? 64 : 32);
+            A.Bsf(ow, d, s);
+            A.Cmov(Cc::E, true, d, Scratch1);
+        }
+        FinishGpr(v, d);
+        break;
+    }
+    case Op::Bswap: {
+        Gpr d = DestGpr(v);
+        ToGpr(d, L(op0()));
+        A.Bswap(w64, d);
+        FinishGpr(v, d);
+        break;
+    }
+    case Op::UDiv:
+    case Op::URem: {
+        ToGpr(Scratch0, L(op1()));
+        ToGpr(Gpr::Rax, L(op0()));
+        A.AluRR(Alu::Xor, false, Gpr::Rdx, Gpr::Rdx);
+        A.Div(w64, Scratch0);
+        FromGpr(L(v), in.op == Op::UDiv ? Gpr::Rax : Gpr::Rdx);
+        break;
+    }
+    case Op::MulHigh:
+    case Op::UMulHigh: {
+        ToGpr(Scratch0, L(op1()));
+        ToGpr(Gpr::Rax, L(op0()));
+        if (in.op == Op::MulHigh)
+            A.Imul1(w64, Scratch0);
+        else
+            A.Mul1(w64, Scratch0);
+        FromGpr(L(v), Gpr::Rdx);
+        break;
+    }
+    case Op::FRound: {
+        bool dbl = in.ty == Ty::F64;
+        Xmm d = DestXmm(v);
+        A.Round(dbl, d, XmmOf(op0(), FScratch1), u8(in.imm & 3));
+        FinishXmm(v, d);
+        break;
+    }
+    case Op::FFma: {
+        // acc = c, then acc += a * b. One factor may come from memory, the other needs a register.
+        bool dbl = in.ty == Ty::F64;
+        ValueId x = op0(), y = op1();
+        if (L(x).kind != Loc::Fp && L(y).kind == Loc::Fp)
+            std::swap(x, y);
+        if (L(x).kind != Loc::Fp && L(x).kind == Loc::Stack)
+            std::swap(x, y);
+        ToXmm(FScratch0, L(F.Operand(v, 2)), dbl);
+        Xmm rx = XmmOf(x, FScratch1);
+        const Loc& ly = L(y);
+        if (ly.kind == Loc::Fp) {
+            A.Fmadd231(dbl, FScratch0, rx, Xmm(ly.reg));
+        } else if (ly.kind == Loc::Stack) {
+            A.Fmadd231M(dbl, FScratch0, rx, StackMem(ly.off));
+        } else {
+            // A constant factor goes through a stack slot so it never needs a third register.
+            RIFT_CHECK(ly.kind == Loc::Imm);
+            A.MovRI(Scratch0, ly.imm);
+            A.Push(Scratch0);
+            A.Fmadd231M(dbl, FScratch0, rx, At(Gpr::Rsp));
+            A.Pop(Scratch0);
+        }
+        FromXmm(L(v), FScratch0, dbl);
+        break;
+    }
+    case Op::FMin:
+    case Op::FMax: {
+        bool dbl = in.ty == Ty::F64;
+        Label nan = A.NewLabel(), diff = A.NewLabel(), done = A.NewLabel();
+        ToXmm(FScratch0, L(op0()), dbl);
+        Xmm b = XmmOf(op1(), FScratch1);
+        A.Ucomi(dbl, FScratch0, b);
+        A.Jcc(Cc::P, nan);
+        A.Jcc(Cc::NE, diff);
+        // Equal: only the signs of zeros can differ; or keeps -0.0 for min, and keeps +0.0 for max.
+        if (in.op == Op::FMin)
+            A.Orps(FScratch0, b);
+        else
+            A.Andps(FScratch0, b);
+        A.Jmp(done);
+        A.Bind(diff);
+        A.SseOp(in.op == Op::FMin ? Sse::Min : Sse::Max, dbl, FScratch0, b);
+        A.Jmp(done);
+        A.Bind(nan);
+        A.SseOp(Sse::Add, dbl, FScratch0, b);
+        A.Bind(done);
+        FromXmm(L(v), FScratch0, dbl);
         break;
     }
     case Op::FAdd:
