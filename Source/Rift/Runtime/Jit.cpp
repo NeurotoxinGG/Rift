@@ -1,0 +1,1118 @@
+#include "Rift/Runtime/Jit.h"
+
+#include "Rift/HIR/GraphBuilder.h"
+#include "Rift/MIR/Mir.h"
+#include "Rift/Opt/Pipeline.h"
+#include "Rift/R6/CodeGen.h"
+#include "Rift/Runtime/Interpreter.h"
+#include "Rift/Runtime/Natives.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <format>
+#include <unordered_map>
+
+namespace Rift::Runtime {
+
+namespace H = Rift::HIR;
+namespace M = Rift::MIR;
+using M::Ty;
+
+namespace {
+
+// ---------------------------------------------------------------------------------------------------------------
+// Runtime helpers called from compiled code. All take the thread first and report exceptions through it.
+// ---------------------------------------------------------------------------------------------------------------
+
+enum class ThrowKind : u64 { Null, Bounds, DivZero, NegativeSize, ClassCast, Internal, Instantiation, StackOverflow };
+
+std::string JavaName(std::string_view internal) {
+    std::string s(internal);
+    std::replace(s.begin(), s.end(), '/', '.');
+    return s;
+}
+
+u64 HThrow(VmThread* t, u64 kind, u64 a, u64 b) {
+    Vm& vm = *t->vm;
+    switch (ThrowKind(kind)) {
+    case ThrowKind::Null:
+        vm.Throw(*t, "java/lang/NullPointerException");
+        break;
+    case ThrowKind::Bounds:
+        vm.Throw(*t, "java/lang/ArrayIndexOutOfBoundsException",
+                 std::format("Index {} out of bounds for length {}", i32(a), i32(b)));
+        break;
+    case ThrowKind::DivZero:
+        vm.Throw(*t, "java/lang/ArithmeticException", "/ by zero");
+        break;
+    case ThrowKind::NegativeSize:
+        vm.Throw(*t, "java/lang/NegativeArraySizeException", std::to_string(i32(a)));
+        break;
+    case ThrowKind::ClassCast: {
+        auto* o = reinterpret_cast<Object*>(a);
+        auto* target = reinterpret_cast<RClass*>(b);
+        vm.Throw(*t, "java/lang/ClassCastException",
+                 std::format("class {} cannot be cast to class {}", JavaName(o->klass->Name()),
+                             JavaName(target->Name())));
+        break;
+    }
+    case ThrowKind::Internal:
+        vm.Throw(*t, "java/lang/InternalError", "reached unreachable code");
+        break;
+    case ThrowKind::Instantiation:
+        vm.Throw(*t, "java/lang/InstantiationError", std::string(reinterpret_cast<RClass*>(a)->Name()));
+        break;
+    case ThrowKind::StackOverflow:
+        vm.Throw(*t, "java/lang/StackOverflowError");
+        break;
+    }
+    return 0;
+}
+
+u64 HLinkError(VmThread* t, u64 sym) {
+    std::string_view what = t->vm->Sym().Str(Symbol{u32(sym)});
+    usize nl = what.find('\n');
+    t->vm->Throw(*t, what.substr(0, nl), what.substr(nl + 1));
+    return 0;
+}
+
+u64 HInitClass(VmThread* t, RClass* c) {
+    t->vm->Initialize(*t, c);
+    return 0;
+}
+
+u64 HNew(VmThread* t, RClass* c) { return reinterpret_cast<u64>(t->vm->New(*t, c)); }
+
+u64 HNewArray(VmThread* t, RClass* c, u64 length) {
+    return reinterpret_cast<u64>(t->vm->NewArray(*t, c, i32(length)));
+}
+
+u64 HNewMulti(VmThread* t, RClass* c, const u64* dims, u64 n) {
+    std::vector<i32> d(n);
+    for (u64 i = 0; i < n; ++i)
+        d[i] = i32(dims[i]);
+    return reinterpret_cast<u64>(t->vm->Native().NewMultiArray(*t, c, d));
+}
+
+u64 HAssignable(VmThread* t, RClass* from, RClass* to) { return t->vm->IsAssignable(from, to); }
+
+u64 HArrayStoreCheck(VmThread* t, Array* arr, Object* v) {
+    if (!t->vm->IsAssignable(v->klass, arr->klass->component))
+        t->vm->Throw(*t, "java/lang/ArrayStoreException", JavaName(v->klass->Name()));
+    return 0;
+}
+
+u64 HInvoke(VmThread* t, JMethod* m, const u64* args, u64 n) { return t->vm->Interp().Invoke(*t, m, args, u32(n)); }
+
+struct InlineCache {
+    RClass* klass = nullptr;
+    JMethod* target = nullptr;
+};
+
+u64 HInvokeVirtual(VmThread* t, JMethod* m, const u64* args, u64 n, InlineCache* cache) {
+    auto* recv = reinterpret_cast<Object*>(args[0]);
+    Vm& vm = *t->vm;
+    if (!recv) {
+        vm.Throw(*t, "java/lang/NullPointerException");
+        return 0;
+    }
+    JMethod* target;
+    if (cache->klass == recv->klass) {
+        target = cache->target;
+    } else {
+        target = vm.Dispatch(recv->klass, m);
+        if (!target) {
+            vm.Throw(*t, "java/lang/AbstractMethodError",
+                     std::format("{}.{}", recv->klass->Name(), vm.Sym().Str(m->name)));
+            return 0;
+        }
+        cache->klass = recv->klass;
+        cache->target = target;
+    }
+    return vm.Interp().Invoke(*t, target, args, u32(n));
+}
+
+u64 HInvokeHandle(VmThread* t, JMethod* m, u64 desc, const u64* args, u64 n) {
+    return t->vm->Native().InvokeHandle(*t, m, Symbol{u32(desc)}, args, u32(n));
+}
+
+u64 HResolveConstant(VmThread* t, JMethod* m, u64 op, u64 aux) {
+    return t->vm->Native().ResolveConstant(*t, m, H::Op(op), aux);
+}
+
+u64 HMonitorEnter(VmThread* t, Object* o) {
+    t->vm->MonitorEnter(*t, o);
+    return 0;
+}
+
+u64 HMonitorExit(VmThread* t, Object* o) {
+    if (!t->vm->MonitorExit(*t, o))
+        t->vm->Throw(*t, "java/lang/IllegalMonitorStateException");
+    return 0;
+}
+
+u64 HYield(VmThread* t) {
+    t->vm->YieldLock(*t);
+    return 0;
+}
+
+u64 HFRem32(u64 a, u64 b) {
+    return std::bit_cast<u32>(std::fmod(std::bit_cast<f32>(u32(a)), std::bit_cast<f32>(u32(b))));
+}
+
+u64 HFRem64(u64 a, u64 b) { return std::bit_cast<u64>(std::fmod(std::bit_cast<f64>(a), std::bit_cast<f64>(b))); }
+
+template <typename F> i64 Fn(F* f) { return i64(reinterpret_cast<uintptr_t>(f)); }
+i64 Ptr(const void* p) { return i64(reinterpret_cast<uintptr_t>(p)); }
+
+constexpr i64 OffException = offsetof(VmThread, exception);
+constexpr i64 OffCaught = offsetof(VmThread, caught);
+constexpr i64 OffTop = offsetof(VmThread, top);
+constexpr i64 OffDepth = offsetof(VmThread, nativeDepth);
+constexpr i64 OffFrameParent = offsetof(Frame, parent);
+constexpr i64 OffFrameCode = offsetof(Frame, code);
+constexpr i64 OffFrameSlots = offsetof(Frame, slots);
+constexpr i64 OffFramePc = offsetof(Frame, pc);
+constexpr i64 OffKlass = offsetof(Object, klass);
+constexpr i64 OffLength = offsetof(Array, length);
+constexpr i64 OffInit = offsetof(RClass, init);
+constexpr i64 OffComponent = offsetof(RClass, component);
+constexpr u32 MaxDepth = 4000;
+
+Symbol CallSiteDescriptor(JMethod* m, u32 bci) {
+    const Code* c = m->info ? m->info->code : nullptr;
+    if (!c || bci + 2 >= c->bytecode.size())
+        return m->desc;
+    u16 index = u16(c->bytecode[bci + 1] << 8 | c->bytecode[bci + 2]);
+    MemberRef ref;
+    if (!m->owner->file->pool.Member(index, ref))
+        return m->desc;
+    return ref.desc;
+}
+
+Ty MirTy(H::Type t) {
+    switch (t) {
+    case H::Type::Void:
+        return Ty::Void;
+    case H::Type::I64:
+    case H::Type::Ref:
+        return Ty::I64;
+    case H::Type::F32:
+        return Ty::F32;
+    case H::Type::F64:
+        return Ty::F64;
+    default:
+        return Ty::I32;
+    }
+}
+
+M::Mem LoadMem(H::Type t) {
+    switch (t) {
+    case H::Type::Bool:
+        return M::Mem::U8;
+    case H::Type::I8:
+        return M::Mem::I8;
+    case H::Type::U16:
+        return M::Mem::U16;
+    case H::Type::I16:
+        return M::Mem::I16;
+    case H::Type::I32:
+        return M::Mem::I32;
+    case H::Type::F32:
+        return M::Mem::F32;
+    case H::Type::F64:
+        return M::Mem::F64;
+    default:
+        return M::Mem::U64;
+    }
+}
+
+M::Mem StoreMem(H::Type t) {
+    switch (t) {
+    case H::Type::Bool:
+    case H::Type::I8:
+        return M::Mem::U8;
+    case H::Type::U16:
+    case H::Type::I16:
+        return M::Mem::U16;
+    case H::Type::I32:
+        return M::Mem::U32;
+    case H::Type::F32:
+        return M::Mem::F32;
+    case H::Type::F64:
+        return M::Mem::F64;
+    default:
+        return M::Mem::U64;
+    }
+}
+
+u32 TypeShift(H::Type t) {
+    switch (t) {
+    case H::Type::Bool:
+    case H::Type::I8:
+        return 0;
+    case H::Type::U16:
+    case H::Type::I16:
+        return 1;
+    case H::Type::I32:
+    case H::Type::F32:
+        return 2;
+    default:
+        return 3;
+    }
+}
+
+M::Cond MirCond(H::Cond c) { return M::Cond(u8(c)); }
+
+// ---------------------------------------------------------------------------------------------------------------
+// HIR -> MIR lowering against the live runtime layout.
+// ---------------------------------------------------------------------------------------------------------------
+
+class Lowering {
+public:
+    Lowering(Vm& vm, VmThread& t, H::Graph& g, M::Function& f, MethodCode& frameCode, std::deque<InlineCache>& caches)
+        : m_vm(vm), m_t(t), G(g), F(f), m_frameCode(frameCode), m_caches(caches) {}
+
+    bool Run(std::string& error);
+
+private:
+    using MV = M::ValueId;
+    using MB = M::BlockId;
+
+    // Emission into the current block.
+    MV E(M::Op op, Ty ty, std::initializer_list<MV> ops = {}, i64 imm = 0) { return F.Emit(m_cur, op, ty, ops, imm); }
+    MV K(i64 v, Ty ty = Ty::I64) { return F.Emit(m_cur, M::Op::Const, ty, {}, v); }
+    MV Ld(M::Mem mem, Ty ty, MV base, i64 disp, MV index = M::None, u8 scale = 1) {
+        MV v = index == M::None ? E(M::Op::Load, ty, {base}, disp) : E(M::Op::Load, ty, {base, index}, disp);
+        F.I(v).mem = mem;
+        F.I(v).scale = scale;
+        return v;
+    }
+    void St(M::Mem mem, MV base, i64 disp, MV value, MV index = M::None, u8 scale = 1) {
+        MV v = index == M::None ? E(M::Op::Store, Ty::Void, {base, value}, disp)
+                                : E(M::Op::Store, Ty::Void, {base, index, value}, disp);
+        F.I(v).mem = mem;
+        F.I(v).scale = scale;
+    }
+    MV Call(i64 fn, Ty ty, const std::vector<MV>& args) { return F.EmitN(m_cur, M::Op::Call, ty, args, fn); }
+    MV Cmp(M::Cond c, MV a, MV b) {
+        MV v = E(M::Op::Cmp, Ty::I32, {a, b});
+        F.I(v).cond = c;
+        return v;
+    }
+    MV FCmp(M::Cond c, MV a, MV b) {
+        MV v = E(M::Op::FCmp, Ty::I32, {a, b});
+        F.I(v).cond = c;
+        return v;
+    }
+    MB NewBlock(bool cold = false) {
+        MB b = F.NewBlock();
+        F.B(b).cold = cold;
+        return b;
+    }
+    // Ends the current block with a branch; continues in the false successor when it is the fallthrough.
+    void Branch(MV c, MB t, MB f) { F.Branch(m_cur, c, t, f); }
+
+    MV Get(H::ValueId v) const { return m_map[v]; }
+    MV Canon(H::Type t, MV v);
+    MV To64(H::Type t, MV v);
+    MV From64(H::Type t, MV r);
+    MV ZeroOf(Ty ty) { return K(0, ty); }
+
+    void SetSite(u32 bci);
+    void PopFrame();
+    MB Unwind();
+    MB Dispatch(H::BlockId hb, u32 succ);
+    MB ExitTarget();
+    void CheckException();
+    MB ThrowBlock(ThrowKind kind, MV a, MV b, u32 bci);
+    void Guard(MV failed, MB throwBlock) {
+        MB cont = NewBlock();
+        Branch(failed, throwBlock, cont);
+        m_cur = cont;
+    }
+    std::vector<MV> EdgeArgs(H::BlockId hb, u32 succ);
+    MV StoreArgs(H::ValueId v, u32 first);
+
+    bool LowerValue(H::ValueId v);
+    bool LowerTerminator(H::BlockId hb, H::ValueId v);
+    void Poll();
+
+    Vm& m_vm;
+    VmThread& m_t;
+    H::Graph& G;
+    M::Function& F;
+    MethodCode& m_frameCode;
+    std::deque<InlineCache>& m_caches;
+    std::vector<MV> m_map;
+    std::vector<MB> m_head;
+    std::unordered_map<H::BlockId, MB> m_dispatch;
+    MB m_unwind = M::None;
+    MB m_cur = M::None;
+    H::BlockId m_hb = 0;
+    MV m_thread = M::None, m_frame = M::None, m_argArea = M::None;
+    std::string m_error;
+};
+
+M::ValueId Lowering::Canon(H::Type t, MV v) {
+    switch (t) {
+    case H::Type::Bool:
+        return E(M::Op::Bool, Ty::I32, {v});
+    case H::Type::I8:
+        return E(M::Op::SExt8, Ty::I32, {v});
+    case H::Type::U16:
+        return E(M::Op::ZExt16, Ty::I32, {v});
+    case H::Type::I16:
+        return E(M::Op::SExt16, Ty::I32, {v});
+    default:
+        return v;
+    }
+}
+
+// The canonical 64-bit slot form of a value, as interpreter frames and argument arrays hold it.
+M::ValueId Lowering::To64(H::Type t, MV v) {
+    switch (t) {
+    case H::Type::I64:
+    case H::Type::Ref:
+        return v;
+    case H::Type::F32:
+        return E(M::Op::ZExt32, Ty::I64, {E(M::Op::FToBits, Ty::I32, {v})});
+    case H::Type::F64:
+        return E(M::Op::FToBits, Ty::I64, {v});
+    default:
+        return E(M::Op::SExt32, Ty::I64, {v});
+    }
+}
+
+M::ValueId Lowering::From64(H::Type t, MV r) {
+    switch (t) {
+    case H::Type::I64:
+    case H::Type::Ref:
+        return r;
+    case H::Type::F32:
+        return E(M::Op::BitsToF, Ty::F32, {r});
+    case H::Type::F64:
+        return E(M::Op::BitsToF, Ty::F64, {r});
+    default:
+        return Canon(t, E(M::Op::Trunc, Ty::I32, {r}));
+    }
+}
+
+void Lowering::SetSite(u32 bci) {
+    Insn in{};
+    in.bci = bci;
+    m_frameCode.insns.push_back(in);
+    St(M::Mem::U32, m_frame, OffFramePc, K(i64(m_frameCode.insns.size() - 1), Ty::I32));
+}
+
+void Lowering::PopFrame() {
+    St(M::Mem::U64, m_thread, OffTop, Ld(M::Mem::U64, Ty::I64, m_frame, OffFrameParent));
+    MV d = Ld(M::Mem::U32, Ty::I32, m_thread, OffDepth);
+    St(M::Mem::U32, m_thread, OffDepth, E(M::Op::Sub, Ty::I32, {d, K(1, Ty::I32)}));
+}
+
+M::BlockId Lowering::Unwind() {
+    if (m_unwind != M::None)
+        return m_unwind;
+    MB saved = m_cur;
+    m_unwind = m_cur = NewBlock(true);
+    PopFrame();
+    F.Ret(m_cur, K(0));
+    m_cur = saved;
+    return m_unwind;
+}
+
+// A block that hands the pending exception to the handler along successor succ of hb.
+M::BlockId Lowering::Dispatch(H::BlockId hb, u32 succ) {
+    if (auto it = m_dispatch.find(hb); it != m_dispatch.end())
+        return it->second;
+    MB saved = m_cur;
+    MB d = m_cur = NewBlock(true);
+    m_dispatch[hb] = d;
+    St(M::Mem::U64, m_thread, OffCaught, Ld(M::Mem::U64, Ty::I64, m_thread, OffException));
+    St(M::Mem::U64, m_thread, OffException, K(0));
+    F.Jump(d, m_head[G.B(hb).succs[succ].target], EdgeArgs(hb, succ));
+    m_cur = saved;
+    return d;
+}
+
+M::BlockId Lowering::ExitTarget() {
+    H::ValueId term = G.Terminator(m_hb);
+    if (term != NoIndex && G.V(term).op == H::Op::TryJump)
+        return Dispatch(m_hb, 1);
+    return Unwind();
+}
+
+void Lowering::CheckException() {
+    MV ex = Ld(M::Mem::U64, Ty::I64, m_thread, OffException);
+    MB cont = NewBlock();
+    Branch(Cmp(M::Cond::Ne, ex, K(0)), ExitTarget(), cont);
+    m_cur = cont;
+}
+
+M::BlockId Lowering::ThrowBlock(ThrowKind kind, MV a, MV b, u32 bci) {
+    MB saved = m_cur;
+    MB tb = m_cur = NewBlock(true);
+    SetSite(bci);
+    Call(Fn(&HThrow), Ty::I64, {m_thread, K(i64(kind)), a == M::None ? K(0) : a, b == M::None ? K(0) : b});
+    F.Jump(m_cur, ExitTarget());
+    m_cur = saved;
+    return tb;
+}
+
+std::vector<M::ValueId> Lowering::EdgeArgs(H::BlockId hb, u32 succ) {
+    std::vector<H::ValueId> scratch;
+    auto args = G.EdgeArgs(hb, succ, scratch);
+    std::vector<MV> out;
+    out.reserve(args.size());
+    for (H::ValueId a : args)
+        out.push_back(Get(a));
+    return out;
+}
+
+// Stores the operands of v from index first on into the argument area in their slot form.
+M::ValueId Lowering::StoreArgs(H::ValueId v, u32 first) {
+    u32 n = G.OperandCount(v);
+    for (u32 i = first; i < n; ++i) {
+        H::ValueId o = G.Operand(v, i);
+        St(M::Mem::U64, m_argArea, 8 * i64(i - first), To64(G.V(o).type, Get(o)));
+    }
+    return m_argArea;
+}
+
+void Lowering::Poll() {
+    const void* next = m_vm.Lock().NextCounter();
+    const void* serving = m_vm.Lock().ServingCounter();
+    MV n = Ld(M::Mem::U64, Ty::I64, K(Ptr(next)), 0);
+    MV s = Ld(M::Mem::U64, Ty::I64, K(Ptr(serving)), 0);
+    MV c = Cmp(M::Cond::Above, E(M::Op::Sub, Ty::I64, {n, s}), K(1));
+    MB slow = NewBlock(true), cont = NewBlock();
+    Branch(c, slow, cont);
+    m_cur = slow;
+    Call(Fn(&HYield), Ty::I64, {m_thread});
+    F.Jump(m_cur, cont);
+    m_cur = cont;
+}
+
+bool Lowering::LowerValue(H::ValueId v) {
+    const H::Value& x = G.V(v);
+    Ty ty = MirTy(x.type);
+    auto op = [&](u32 i) { return Get(G.Operand(v, i)); };
+    auto opType = [&](u32 i) { return G.V(G.Operand(v, i)).type; };
+    MV r = M::None;
+    switch (x.op) {
+    case H::Op::Nop:
+    case H::Op::Param:
+        return true;
+    case H::Op::Const: {
+        switch (x.type) {
+        case H::Type::Bool:
+            r = K(i64(x.aux & 1), Ty::I32);
+            break;
+        case H::Type::I8:
+            r = K(i64(i8(x.aux)), Ty::I32);
+            break;
+        case H::Type::U16:
+            r = K(i64(u16(x.aux)), Ty::I32);
+            break;
+        case H::Type::I16:
+            r = K(i64(i16(x.aux)), Ty::I32);
+            break;
+        case H::Type::I32:
+            r = K(i64(i32(x.aux)), Ty::I32);
+            break;
+        case H::Type::F32:
+            r = K(i64(u32(x.aux)), Ty::F32);
+            break;
+        case H::Type::F64:
+            r = K(i64(x.aux), Ty::F64);
+            break;
+        default:
+            r = K(i64(x.aux), Ty::I64);
+            break;
+        }
+        break;
+    }
+    case H::Op::ConstNull:
+        r = K(0);
+        break;
+    case H::Op::ConstString: {
+        Object* s = m_vm.ConstantString(m_t, Symbol{u32(x.aux)});
+        if (m_t.exception)
+            return false;
+        r = K(Ptr(s));
+        break;
+    }
+    case H::Op::ConstClass: {
+        Object* mirror = m_vm.Mirror(m_t, m_vm.Class(x.Ptr<JClass>()));
+        if (m_t.exception)
+            return false;
+        r = K(Ptr(mirror));
+        break;
+    }
+    case H::Op::ConstMethodType:
+    case H::Op::ConstMethodHandle:
+        SetSite(x.bci);
+        r = Call(Fn(&HResolveConstant), Ty::I64,
+                 {m_thread, K(Ptr(G.Method())), K(i64(x.op)), K(i64(x.aux))});
+        CheckException();
+        break;
+    case H::Op::ExceptionObject:
+        r = Ld(M::Mem::U64, Ty::I64, m_thread, OffCaught);
+        St(M::Mem::U64, m_thread, OffCaught, K(0));
+        break;
+    case H::Op::Add:
+    case H::Op::Sub:
+    case H::Op::Mul:
+    case H::Op::Div:
+    case H::Op::Rem:
+    case H::Op::And:
+    case H::Op::Or:
+    case H::Op::Xor:
+    case H::Op::Shl:
+    case H::Op::Shr:
+    case H::Op::UShr: {
+        MV a = op(0), b = op(1);
+        if (x.type == H::Type::F32 || x.type == H::Type::F64) {
+            bool dbl = x.type == H::Type::F64;
+            switch (x.op) {
+            case H::Op::Add:
+                r = E(M::Op::FAdd, ty, {a, b});
+                break;
+            case H::Op::Sub:
+                r = E(M::Op::FSub, ty, {a, b});
+                break;
+            case H::Op::Mul:
+                r = E(M::Op::FMul, ty, {a, b});
+                break;
+            case H::Op::Div:
+                r = E(M::Op::FDiv, ty, {a, b});
+                break;
+            case H::Op::Rem: {
+                Ty bits = dbl ? Ty::I64 : Ty::I32;
+                MV ba = E(M::Op::FToBits, bits, {a}), bb = E(M::Op::FToBits, bits, {b});
+                if (!dbl) {
+                    ba = E(M::Op::ZExt32, Ty::I64, {ba});
+                    bb = E(M::Op::ZExt32, Ty::I64, {bb});
+                }
+                MV res = Call(dbl ? Fn(&HFRem64) : Fn(&HFRem32), Ty::I64, {ba, bb});
+                r = E(M::Op::BitsToF, ty, {res});
+                break;
+            }
+            default:
+                m_error = "float op";
+                return false;
+            }
+            break;
+        }
+        if (x.type == H::Type::I32 || x.type == H::Type::I64) {
+            M::Op mop;
+            switch (x.op) {
+            case H::Op::Add: mop = M::Op::Add; break;
+            case H::Op::Sub: mop = M::Op::Sub; break;
+            case H::Op::Mul: mop = M::Op::Mul; break;
+            case H::Op::Div: mop = M::Op::SDiv; break;
+            case H::Op::Rem: mop = M::Op::SRem; break;
+            case H::Op::And: mop = M::Op::And; break;
+            case H::Op::Or: mop = M::Op::Or; break;
+            case H::Op::Xor: mop = M::Op::Xor; break;
+            case H::Op::Shl: mop = M::Op::Shl; break;
+            case H::Op::Shr: mop = M::Op::Sar; break;
+            default: mop = M::Op::Shr; break;
+            }
+            r = E(mop, ty, {a, b});
+            break;
+        }
+        // Sub-int arithmetic, as the interpreter defines it.
+        M::Op mop = x.op == H::Op::And ? M::Op::And : x.op == H::Op::Or ? M::Op::Or : x.op == H::Op::Xor ? M::Op::Xor : M::Op::Add;
+        r = Canon(x.type, E(mop, Ty::I32, {a, b}));
+        break;
+    }
+    case H::Op::Neg:
+        r = E(IsFloat(ty) ? M::Op::FNeg : M::Op::Neg, ty, {op(0)});
+        break;
+    case H::Op::LCmp: {
+        MV a = op(0), b = op(1);
+        r = E(M::Op::Sub, Ty::I32, {Cmp(M::Cond::Gt, a, b), Cmp(M::Cond::Lt, a, b)});
+        break;
+    }
+    case H::Op::FCmpL:
+    case H::Op::FCmpG: {
+        MV a = op(0), b = op(1);
+        MV diff = E(M::Op::Sub, Ty::I32, {FCmp(M::Cond::Gt, a, b), FCmp(M::Cond::Lt, a, b)});
+        MV nan = FCmp(M::Cond::Unordered, a, b);
+        r = E(M::Op::Select, Ty::I32, {nan, K(x.op == H::Op::FCmpL ? -1 : 1, Ty::I32), diff});
+        break;
+    }
+    case H::Op::Compare:
+    case H::Op::RefCompare: {
+        H::Type sub = opType(0);
+        H::Cond c = H::CompareCond(x.aux);
+        if (sub == H::Type::F32 || sub == H::Type::F64) {
+            r = FCmp(MirCond(c), op(0), op(1));
+            if ((x.aux & H::CompareUnordered) && c != H::Cond::Ne)
+                r = E(M::Op::Or, Ty::I32, {r, FCmp(M::Cond::Unordered, op(0), op(1))});
+        } else if (sub == H::Type::Ref) {
+            r = Cmp(c == H::Cond::Eq ? M::Cond::Eq : M::Cond::Ne, op(0), op(1));
+        } else {
+            r = Cmp(MirCond(c), op(0), op(1));
+        }
+        break;
+    }
+    case H::Op::Convert: {
+        H::Type from = opType(0), to = x.type;
+        MV a = op(0);
+        if (H::IsInt(from) && H::IsInt(to)) {
+            if (to == H::Type::I64)
+                r = from == H::Type::I64 ? a : E(M::Op::SExt32, Ty::I64, {a});
+            else
+                r = Canon(to, from == H::Type::I64 ? E(M::Op::Trunc, Ty::I32, {a}) : a);
+        } else if (H::IsInt(from)) {
+            r = E(M::Op::IToF, ty, {a});
+        } else if (H::IsInt(to)) {
+            r = E(M::Op::FToI, to == H::Type::I64 ? Ty::I64 : Ty::I32, {a});
+            if (to != H::Type::I64 && to != H::Type::I32)
+                r = Canon(to, r);
+        } else {
+            r = from == to ? a : E(M::Op::FToF, ty, {a});
+        }
+        break;
+    }
+    case H::Op::Extend:
+        r = ty == Ty::I64 && MirTy(opType(0)) != Ty::I64 ? E(M::Op::SExt32, Ty::I64, {op(0)}) : op(0);
+        break;
+    case H::Op::Narrow: {
+        MV a = op(0);
+        if (MirTy(opType(0)) == Ty::I64 && ty == Ty::I32)
+            a = E(M::Op::Trunc, Ty::I32, {a});
+        r = Canon(x.type, a);
+        break;
+    }
+    case H::Op::Select:
+        r = E(M::Op::Select, ty, {op(0), op(1), op(2)});
+        break;
+    case H::Op::NullCheck:
+        r = op(0);
+        Guard(Cmp(M::Cond::Eq, r, K(0)), ThrowBlock(ThrowKind::Null, M::None, M::None, x.bci));
+        break;
+    case H::Op::BoundsCheck: {
+        MV arr = op(0), idx = op(1);
+        MV len = Ld(M::Mem::I32, Ty::I32, arr, OffLength);
+        Guard(Cmp(M::Cond::AboveEq, idx, len), ThrowBlock(ThrowKind::Bounds, idx, len, x.bci));
+        r = idx;
+        break;
+    }
+    case H::Op::DivZeroCheck: {
+        r = op(0);
+        Ty t = MirTy(opType(0));
+        Guard(Cmp(M::Cond::Eq, r, K(0, t)), ThrowBlock(ThrowKind::DivZero, M::None, M::None, x.bci));
+        break;
+    }
+    case H::Op::NegativeSizeCheck:
+        r = op(0);
+        Guard(Cmp(M::Cond::Lt, r, K(0, Ty::I32)), ThrowBlock(ThrowKind::NegativeSize, r, M::None, x.bci));
+        break;
+    case H::Op::CheckCast: {
+        r = op(0);
+        RClass* target = m_vm.Class(x.Ptr<JClass>());
+        MB done = NewBlock(), check = NewBlock(), slow = NewBlock();
+        Branch(Cmp(M::Cond::Eq, r, K(0)), done, check);
+        m_cur = check;
+        MV k = Ld(M::Mem::U64, Ty::I64, r, OffKlass);
+        Branch(Cmp(M::Cond::Eq, k, K(Ptr(target))), done, slow);
+        m_cur = slow;
+        MV ok = Call(Fn(&HAssignable), Ty::I64, {m_thread, k, K(Ptr(target))});
+        MV bad = Cmp(M::Cond::Eq, E(M::Op::Trunc, Ty::I32, {ok}), K(0, Ty::I32));
+        Branch(bad, ThrowBlock(ThrowKind::ClassCast, r, K(Ptr(target)), x.bci), done);
+        m_cur = done;
+        break;
+    }
+    case H::Op::ArrayStoreCheck: {
+        MV arr = op(0), val = op(1);
+        MB done = NewBlock(), check = NewBlock(), slow = NewBlock();
+        Branch(Cmp(M::Cond::Eq, val, K(0)), done, check);
+        m_cur = check;
+        MV comp = Ld(M::Mem::U64, Ty::I64, Ld(M::Mem::U64, Ty::I64, arr, OffKlass), OffComponent);
+        Branch(Cmp(M::Cond::Eq, Ld(M::Mem::U64, Ty::I64, val, OffKlass), comp), done, slow);
+        m_cur = slow;
+        SetSite(x.bci);
+        Call(Fn(&HArrayStoreCheck), Ty::I64, {m_thread, arr, val});
+        CheckException();
+        F.Jump(m_cur, done);
+        m_cur = done;
+        return true;
+    }
+    case H::Op::ClassInit: {
+        RClass* c = m_vm.Class(x.Ptr<JClass>());
+        if (c->init == InitState::Initialized)
+            return true;
+        MV state = Ld(M::Mem::U8, Ty::I32, K(Ptr(c)), OffInit);
+        MB slow = NewBlock(true), done = NewBlock();
+        Branch(Cmp(M::Cond::Ne, state, K(i64(InitState::Initialized), Ty::I32)), slow, done);
+        m_cur = slow;
+        SetSite(x.bci);
+        Call(Fn(&HInitClass), Ty::I64, {m_thread, K(Ptr(c))});
+        CheckException();
+        F.Jump(m_cur, done);
+        m_cur = done;
+        return true;
+    }
+    case H::Op::LinkError: {
+        SetSite(x.bci);
+        Call(Fn(&HLinkError), Ty::I64, {m_thread, K(i64(x.aux))});
+        F.Jump(m_cur, ExitTarget());
+        m_cur = NewBlock(); // unreachable remainder
+        return true;
+    }
+    case H::Op::InstanceOf: {
+        MV o = op(0);
+        RClass* target = m_vm.Class(x.Ptr<JClass>());
+        MB join = NewBlock(), check = NewBlock(), slow = NewBlock();
+        r = F.AddParam(join, Ty::I32);
+        MV zero = K(0, Ty::I32), one = K(1, Ty::I32);
+        F.Branch(m_cur, Cmp(M::Cond::Eq, o, K(0)), join, check, {zero}, {});
+        m_cur = check;
+        MV k = Ld(M::Mem::U64, Ty::I64, o, OffKlass);
+        F.Branch(m_cur, Cmp(M::Cond::Eq, k, K(Ptr(target))), join, slow, {one}, {});
+        m_cur = slow;
+        MV res = Call(Fn(&HAssignable), Ty::I64, {m_thread, k, K(Ptr(target))});
+        F.Jump(m_cur, join, {E(M::Op::Bool, Ty::I32, {E(M::Op::Trunc, Ty::I32, {res})})});
+        m_cur = join;
+        break;
+    }
+    case H::Op::ArrayLength:
+        r = Ld(M::Mem::I32, Ty::I32, op(0), OffLength);
+        break;
+    case H::Op::GetField: {
+        u32 off = m_vm.FieldOffset(x.Ptr<JField>());
+        r = Ld(LoadMem(x.type), ty, op(0), off);
+        if (x.type == H::Type::Bool)
+            r = E(M::Op::Bool, Ty::I32, {r});
+        break;
+    }
+    case H::Op::PutField: {
+        u32 off = m_vm.FieldOffset(x.Ptr<JField>());
+        St(StoreMem(opType(1)), op(0), off, op(1));
+        return true;
+    }
+    case H::Op::GetStatic: {
+        u8* addr = m_vm.StaticAddress(x.Ptr<JField>());
+        r = Ld(LoadMem(x.type), ty, K(Ptr(addr)), 0);
+        if (x.type == H::Type::Bool)
+            r = E(M::Op::Bool, Ty::I32, {r});
+        break;
+    }
+    case H::Op::PutStatic: {
+        u8* addr = m_vm.StaticAddress(x.Ptr<JField>());
+        St(StoreMem(opType(0)), K(Ptr(addr)), 0, op(0));
+        return true;
+    }
+    case H::Op::ArrayLoad: {
+        H::ValueId hi = G.Operand(v, 1);
+        u32 shift = TypeShift(x.type);
+        if (G.V(hi).op == H::Op::Const) {
+            r = Ld(LoadMem(x.type), ty, op(0), ArrayHeaderSize + (i64(u32(G.V(hi).aux)) << shift));
+        } else {
+            MV idx = E(M::Op::ZExt32, Ty::I64, {op(1)});
+            r = Ld(LoadMem(x.type), ty, op(0), ArrayHeaderSize, idx, u8(1u << shift));
+        }
+        if (x.type == H::Type::Bool)
+            r = E(M::Op::Bool, Ty::I32, {r});
+        break;
+    }
+    case H::Op::ArrayStore: {
+        H::Type et = H::Type(x.aux);
+        H::ValueId hi = G.Operand(v, 1);
+        u32 shift = TypeShift(et);
+        if (G.V(hi).op == H::Op::Const) {
+            St(StoreMem(et), op(0), ArrayHeaderSize + (i64(u32(G.V(hi).aux)) << shift), op(2));
+        } else {
+            MV idx = E(M::Op::ZExt32, Ty::I64, {op(1)});
+            St(StoreMem(et), op(0), ArrayHeaderSize, op(2), idx, u8(1u << shift));
+        }
+        return true;
+    }
+    case H::Op::New: {
+        RClass* c = m_vm.Class(x.Ptr<JClass>());
+        SetSite(x.bci);
+        if (c->jc->IsAbstract() || c->jc->IsInterface()) {
+            Call(Fn(&HThrow), Ty::I64, {m_thread, K(i64(ThrowKind::Instantiation)), K(Ptr(c)), K(0)});
+            F.Jump(m_cur, ExitTarget());
+            m_cur = NewBlock();
+            r = K(0);
+            break;
+        }
+        r = Call(Fn(&HNew), Ty::I64, {m_thread, K(Ptr(c))});
+        CheckException();
+        break;
+    }
+    case H::Op::NewArray: {
+        RClass* c = m_vm.Class(x.Ptr<JClass>());
+        SetSite(x.bci);
+        r = Call(Fn(&HNewArray), Ty::I64, {m_thread, K(Ptr(c)), E(M::Op::SExt32, Ty::I64, {op(0)})});
+        CheckException();
+        break;
+    }
+    case H::Op::NewMultiArray: {
+        RClass* c = m_vm.Class(x.Ptr<JClass>());
+        MV area = StoreArgs(v, 0);
+        SetSite(x.bci);
+        r = Call(Fn(&HNewMulti), Ty::I64, {m_thread, K(Ptr(c)), area, K(G.OperandCount(v))});
+        CheckException();
+        break;
+    }
+    case H::Op::InvokeStatic:
+    case H::Op::InvokeSpecial:
+    case H::Op::InvokeVirtual:
+    case H::Op::InvokeInterface:
+    case H::Op::InvokeDynamic:
+    case H::Op::InvokeHandle: {
+        auto* m = x.Ptr<JMethod>();
+        MV area = StoreArgs(v, 0);
+        MV n = K(G.OperandCount(v));
+        SetSite(x.bci);
+        MV res;
+        if (x.op == H::Op::InvokeVirtual || x.op == H::Op::InvokeInterface) {
+            InlineCache* cache = &m_caches.emplace_back();
+            res = Call(Fn(&HInvokeVirtual), Ty::I64, {m_thread, K(Ptr(m)), area, n, K(Ptr(cache))});
+        } else if (x.op == H::Op::InvokeHandle) {
+            Symbol desc = CallSiteDescriptor(G.Method(), x.bci);
+            res = Call(Fn(&HInvokeHandle), Ty::I64, {m_thread, K(Ptr(m)), K(desc.id), area, n});
+        } else {
+            res = Call(Fn(&HInvoke), Ty::I64, {m_thread, K(Ptr(m)), area, n});
+        }
+        CheckException();
+        if (x.type != H::Type::Void)
+            r = From64(x.type, res);
+        break;
+    }
+    case H::Op::MonitorEnter: {
+        MV o = op(0);
+        Guard(Cmp(M::Cond::Eq, o, K(0)), ThrowBlock(ThrowKind::Null, M::None, M::None, x.bci));
+        SetSite(x.bci);
+        Call(Fn(&HMonitorEnter), Ty::I64, {m_thread, o});
+        return true;
+    }
+    case H::Op::MonitorExit:
+        SetSite(x.bci);
+        Call(Fn(&HMonitorExit), Ty::I64, {m_thread, op(0)});
+        CheckException();
+        return true;
+    default:
+        m_error = std::format("unsupported HIR op {}", H::OpName(x.op));
+        return false;
+    }
+    if (v < m_map.size())
+        m_map[v] = r;
+    return true;
+}
+
+bool Lowering::LowerTerminator(H::BlockId hb, H::ValueId v) {
+    const H::Value& x = G.V(v);
+    const H::Block& blk = G.B(hb);
+    switch (x.op) {
+    case H::Op::Jump:
+    case H::Op::TryJump:
+        F.Jump(m_cur, m_head[blk.succs[0].target], EdgeArgs(hb, 0));
+        return true;
+    case H::Op::Branch:
+        F.Branch(m_cur, Get(G.Operand(v, 0)), m_head[blk.succs[0].target], m_head[blk.succs[1].target],
+                 EdgeArgs(hb, 0), EdgeArgs(hb, 1));
+        return true;
+    case H::Op::Switch: {
+        auto* table = x.Ptr<H::SwitchTable>();
+        E(M::Op::Switch, Ty::Void, {Get(G.Operand(v, 0))});
+        for (u32 i = 0; i < blk.succs.size(); ++i)
+            F.AddSucc(m_cur, m_head[blk.succs[i].target], EdgeArgs(hb, i));
+        F.B(m_cur).switchKeys.assign(table->keys, table->keys + table->count);
+        return true;
+    }
+    case H::Op::Return: {
+        MV r = x.operandCount ? To64(G.V(G.Operand(v, 0)).type, Get(G.Operand(v, 0))) : M::None;
+        PopFrame();
+        F.Ret(m_cur, r == M::None ? K(0) : r);
+        return true;
+    }
+    case H::Op::Throw: {
+        MV e = Get(G.Operand(v, 0));
+        MB exit = blk.succs.empty() ? Unwind() : Dispatch(hb, 0);
+        MB store = NewBlock();
+        MB npe = NewBlock(true);
+        Branch(Cmp(M::Cond::Eq, e, K(0)), npe, store);
+        m_cur = npe;
+        SetSite(x.bci);
+        Call(Fn(&HThrow), Ty::I64, {m_thread, K(i64(ThrowKind::Null)), K(0), K(0)});
+        F.Jump(m_cur, exit);
+        m_cur = store;
+        St(M::Mem::U64, m_thread, OffException, e);
+        F.Jump(m_cur, exit);
+        return true;
+    }
+    case H::Op::Unreachable:
+        SetSite(x.bci);
+        Call(Fn(&HThrow), Ty::I64, {m_thread, K(i64(ThrowKind::Internal)), K(0), K(0)});
+        F.Jump(m_cur, Unwind());
+        return true;
+    default:
+        m_error = std::format("unsupported terminator {}", H::OpName(x.op));
+        return false;
+    }
+}
+
+bool Lowering::Run(std::string& error) {
+    std::vector<H::BlockId> rpo = G.ReversePostOrder();
+    std::vector<u32> rpoIndex(G.BlockCount(), NoIndex);
+    for (u32 i = 0; i < rpo.size(); ++i)
+        rpoIndex[rpo[i]] = i;
+    m_map.assign(G.ValueCount(), M::None);
+    m_head.assign(G.BlockCount(), M::None);
+
+    u32 maxArgs = 1;
+    for (H::BlockId b : rpo)
+        G.ForEachValue(b, [&](H::ValueId v) {
+            H::Op op = G.V(v).op;
+            if (H::IsInvoke(op) || op == H::Op::NewMultiArray)
+                maxArgs = std::max(maxArgs, G.OperandCount(v));
+        });
+
+    MB entry = NewBlock();
+    m_cur = entry;
+    m_thread = E(M::Op::Thread, Ty::I64);
+    MV args = E(M::Op::Args, Ty::I64);
+    m_frame = E(M::Op::StackAddr, Ty::I64, {}, sizeof(Frame));
+    m_argArea = E(M::Op::StackAddr, Ty::I64, {}, 8 * i64(maxArgs));
+    for (H::BlockId b : rpo) {
+        m_head[b] = NewBlock();
+        for (H::ValueId p : G.B(b).params)
+            m_map[p] = F.AddParam(m_head[b], MirTy(G.V(p).type));
+    }
+
+    // Prologue: depth check, then push a frame whose pc indexes the call sites recorded in m_frameCode.
+    MV depth = Ld(M::Mem::U32, Ty::I32, m_thread, OffDepth);
+    MV depth1 = E(M::Op::Add, Ty::I32, {depth, K(1, Ty::I32)});
+    St(M::Mem::U32, m_thread, OffDepth, depth1);
+    MB overflow = NewBlock(true), body = NewBlock();
+    Branch(Cmp(M::Cond::Above, depth1, K(MaxDepth, Ty::I32)), overflow, body);
+    m_cur = overflow;
+    St(M::Mem::U32, m_thread, OffDepth, depth);
+    Call(Fn(&HThrow), Ty::I64, {m_thread, K(i64(ThrowKind::StackOverflow)), K(0), K(0)});
+    F.Ret(m_cur, K(0));
+    m_cur = body;
+    Insn first{};
+    first.bci = 0;
+    m_frameCode.insns.push_back(first);
+    St(M::Mem::U64, m_frame, OffFrameParent, Ld(M::Mem::U64, Ty::I64, m_thread, OffTop));
+    St(M::Mem::U64, m_frame, OffFrameCode, K(Ptr(&m_frameCode)));
+    St(M::Mem::U64, m_frame, OffFrameSlots, K(0));
+    St(M::Mem::U32, m_frame, OffFramePc, K(0, Ty::I32));
+    St(M::Mem::U64, m_thread, OffTop, m_frame);
+    std::vector<MV> params;
+    const auto& hparams = G.B(G.Entry()).params;
+    for (u32 i = 0; i < hparams.size(); ++i) {
+        H::Type t = G.V(hparams[i]).type;
+        params.push_back(Ld(LoadMem(t == H::Type::Bool ? H::Type::I32 : t), MirTy(t), args, 8 * i64(i)));
+    }
+    F.Jump(m_cur, m_head[G.Entry()], params);
+
+    for (H::BlockId hb : rpo) {
+        m_hb = hb;
+        m_cur = m_head[hb];
+        bool header = false;
+        for (const H::PredEdge& p : G.B(hb).preds)
+            if (rpoIndex[p.block] != NoIndex && rpoIndex[p.block] >= rpoIndex[hb])
+                header = true;
+        if (header)
+            Poll();
+        H::ValueId term = G.Terminator(hb);
+        if (term == NoIndex) {
+            error = "block without terminator";
+            return false;
+        }
+        for (H::ValueId v = G.B(hb).first; v != NoIndex; v = G.V(v).next) {
+            bool ok = v == term ? LowerTerminator(hb, v) : LowerValue(v);
+            if (!ok) {
+                error = m_error.empty() ? "lowering failed" : m_error;
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+std::string MethodName(Vm& vm, JMethod* m) {
+    return std::format("{}.{}{}", vm.Sym().Str(m->owner->name), vm.Sym().Str(m->name), vm.Sym().Str(m->desc));
+}
+
+} // namespace
+
+Jit::Jit(Vm& vm) : m_vm(vm) {
+    if (const char* e = std::getenv("RIFT_JIT"))
+        m_options.enabled = std::string_view(e) != "0";
+    if (const char* e = std::getenv("RIFT_JIT_THRESHOLD"))
+        m_options.threshold = u32(std::strtoul(e, nullptr, 10));
+    if (const char* e = std::getenv("RIFT_JIT_LIMIT"))
+        m_options.limit = u32(std::strtoul(e, nullptr, 10));
+    if (const char* e = std::getenv("RIFT_JIT_ONLY"))
+        m_options.only = e;
+    if (const char* e = std::getenv("RIFT_JIT_DUMP"))
+        m_options.dump = e;
+    m_options.trace = std::getenv("RIFT_JIT_TRACE") != nullptr;
+}
+
+Jit::~Jit() {
+    if (m_options.trace)
+        std::fprintf(stderr, "[jit] %u methods, %zu bytes of code\n", m_compiled, m_codeBytes);
+}
+
+JitEntry Jit::Compile(VmThread& t, JMethod* m) {
+    if (m_compiled >= m_options.limit)
+        return nullptr;
+    std::string name = MethodName(m_vm, m);
+    if (!m_options.only.empty() && name.find(m_options.only) == std::string::npos)
+        return nullptr;
+    std::string err;
+    auto g = H::BuildGraph(m_vm.U(), m, {}, err);
+    if (!g)
+        return nullptr;
+    Opt::PipelineStats st;
+    Opt::Optimize(*g, st);
+
+    static std::deque<InlineCache> caches;
+    auto* frameCode = new MethodCode();
+    frameCode->method = m;
+    M::Function f;
+    f.name = name;
+    Lowering lower(m_vm, t, *g, f, *frameCode, caches);
+    if (!lower.Run(err)) {
+        if (m_options.trace)
+            std::fprintf(stderr, "[jit] skip %s: %s\n", name.c_str(), err.c_str());
+        delete frameCode;
+        t.exception = nullptr;
+        return nullptr;
+    }
+    std::vector<u8> code;
+    R6::CodeStats stats;
+    if (!R6::Generate(f, code, err, &stats)) {
+        if (m_options.trace)
+            std::fprintf(stderr, "[jit] codegen failed %s: %s\n", name.c_str(), err.c_str());
+        delete frameCode;
+        return nullptr;
+    }
+    if (!m_options.dump.empty() && name.find(m_options.dump) != std::string::npos)
+        std::fprintf(stderr, "%s", f.Print().c_str());
+    void* entry = m_heap.Install(code);
+    if (!entry)
+        return nullptr;
+    ++m_compiled;
+    m_codeBytes += code.size();
+    if (m_options.trace)
+        std::fprintf(stderr, "[jit] #%u %s: %zu bytes, %u spills\n", m_compiled, name.c_str(), code.size(),
+                     stats.spills);
+    return reinterpret_cast<JitEntry>(entry);
+}
+
+} // namespace Rift::Runtime

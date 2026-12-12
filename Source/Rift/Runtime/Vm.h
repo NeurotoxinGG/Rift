@@ -128,6 +128,8 @@ public:
         if (m_waiters.load() != 0)
             WakeTicketWaiters(m_serving);
     }
+    const std::atomic<u64>* NextCounter() const { return &m_next; }
+    const std::atomic<u64>* ServingCounter() const { return &m_serving; }
     bool Contended() const { return m_next.load(std::memory_order_relaxed) - m_serving.load(std::memory_order_relaxed) > 1; }
 
 private:

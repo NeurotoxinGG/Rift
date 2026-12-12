@@ -3,6 +3,7 @@
 #include "Rift/HIR/GraphBuilder.h"
 #include "Rift/Opt/Pipeline.h"
 #include "Rift/Runtime/Heap.h"
+#include "Rift/Runtime/Jit.h"
 #include "Rift/Runtime/Natives.h"
 
 #include <algorithm>
@@ -181,6 +182,30 @@ Symbol CallSiteDescriptor(JMethod* m, u32 bci) {
 }
 
 } // namespace
+
+Interpreter::Interpreter(Vm& vm) : m_vm(vm), m_jit(std::make_unique<Jit>(vm)) {
+    if (m_jit->Options().enabled)
+        m_threshold = m_jit->Options().threshold;
+}
+
+Interpreter::~Interpreter() = default;
+
+// Counts an invocation of m and compiles it once hot. Returns its compiled entry, if any.
+JitEntry Interpreter::Tier(VmThread& t, JMethod* m) {
+    if (m_hotness.size() <= m->id) {
+        m_hotness.resize(usize(m->id) + 4096, 0);
+        m_entries.resize(usize(m->id) + 4096, nullptr);
+    }
+    if (JitEntry e = m_entries[m->id])
+        return e;
+    u32& h = m_hotness[m->id];
+    if (h == ~0u || ++h < m_threshold)
+        return nullptr;
+    h = ~0u;
+    JitEntry e = m_jit->Compile(t, m);
+    m_entries[m->id] = e;
+    return e;
+}
 
 MethodCode* Interpreter::Code(VmThread& t, JMethod* m) {
     if (m_codes.size() <= m->id) {
@@ -367,6 +392,9 @@ u64 Interpreter::Invoke(VmThread& t, JMethod* m, const u64* args, u32 argc) {
                    std::format("{}.{}", m_vm.Sym().Str(m->owner->name), m_vm.Sym().Str(m->name)));
         return 0;
     }
+    if (m_threshold != ~0u)
+        if (JitEntry e = Tier(t, m))
+            return e(&t, args);
     MethodCode* code = Code(t, m);
     if (!code) {
         if (!t.exception)
@@ -418,6 +446,8 @@ u64 Interpreter::Execute(VmThread& t, MethodCode& code, const u64* args, u32 arg
         }
         const Insn* next = insns + E.target;
         if (next <= ip) {
+            if (m_threshold != ~0u && code.method->id < m_hotness.size() && m_hotness[code.method->id] < m_threshold)
+                m_hotness[code.method->id] += 16;
             if (m_vm.Lock().Contended())
                 m_vm.YieldLock(t);
         }

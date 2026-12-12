@@ -53,6 +53,7 @@ enum class Op : u8 {
     Select, // a ? b : c
     SExt8, SExt16, ZExt8, ZExt16, Bool, // canonicalize the low bits of an I32
     SExt32, // I32 -> I64
+    ZExt32, // I32 -> I64
     Trunc,  // I64 -> I32
     IToF,   // I32/I64 (operand type) -> F32/F64
     FToI,   // F32/F64 -> I32/I64, saturating with NaN -> 0

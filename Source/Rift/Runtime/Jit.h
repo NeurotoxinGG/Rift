@@ -1,0 +1,40 @@
+#pragma once
+
+#include "Rift/R6/CodeHeap.h"
+#include "Rift/Runtime/Vm.h"
+
+#include <memory>
+#include <string>
+
+namespace Rift::Runtime {
+
+using JitEntry = u64 (*)(VmThread* thread, const u64* args);
+
+struct JitOptions {
+    bool enabled = true;
+    u32 threshold = 1000;
+    u32 limit = ~0u;          // compile at most this many methods
+    std::string only;          // compile only methods whose name contains this
+    std::string dump;          // print the MIR of methods whose name contains this
+    bool trace = false;
+};
+
+// Compiles hot methods from their optimized HIR through MIR and R6 into executable memory.
+class Jit {
+public:
+    explicit Jit(Vm& vm);
+    ~Jit();
+
+    const JitOptions& Options() const { return m_options; }
+    // Returns the compiled entry of m, or nullptr when it cannot be compiled.
+    JitEntry Compile(VmThread& t, JMethod* m);
+
+private:
+    Vm& m_vm;
+    JitOptions m_options;
+    R6::CodeHeap m_heap;
+    u32 m_compiled = 0;
+    usize m_codeBytes = 0;
+};
+
+} // namespace Rift::Runtime

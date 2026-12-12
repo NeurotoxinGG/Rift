@@ -68,7 +68,7 @@ const char* OpName(Op op) {
     static const char* names[] = {"param", "thread", "args",  "const", "stackaddr", "add",    "sub",    "mul",
                                   "and",   "or",     "xor",   "shl",   "sar",       "shr",    "sdiv",   "srem",
                                   "neg",   "fadd",   "fsub",  "fmul",  "fdiv",      "fneg",   "fsqrt",  "cmp",
-                                  "fcmp",  "select", "sext8", "sext16", "zext8",    "zext16", "bool",   "sext32",
+                                  "fcmp",  "select", "sext8", "sext16", "zext8",    "zext16", "bool",   "sext32", "zext32",
                                   "trunc", "itof",   "ftoi",  "ftof",  "bitstof",   "ftobits", "load",  "store",
                                   "call",  "jump",   "branch", "switch", "ret",     "trap"};
     return names[u32(op)];

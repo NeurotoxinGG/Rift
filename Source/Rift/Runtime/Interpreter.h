@@ -39,9 +39,13 @@ struct MethodCode {
     u32 slotCount = 0;
 };
 
+class Jit;
+using JitEntry = u64 (*)(VmThread* thread, const u64* args);
+
 class Interpreter {
 public:
-    explicit Interpreter(Vm& vm) : m_vm(vm) {}
+    explicit Interpreter(Vm& vm);
+    ~Interpreter();
 
     // Returns the result; on exception t.exception is set and the result is zero.
     u64 Invoke(VmThread& t, JMethod* m, const u64* args, u32 argc);
@@ -52,9 +56,15 @@ private:
     u64 Execute(VmThread& t, MethodCode& code, const u64* args, u32 argc);
     MethodCode* Compile(VmThread& t, JMethod* m);
 
+    JitEntry Tier(VmThread& t, JMethod* m);
+
     Vm& m_vm;
     std::vector<MethodCode*> m_codes;
     std::vector<u8> m_failed;
+    std::unique_ptr<Jit> m_jit;
+    std::vector<JitEntry> m_entries;
+    std::vector<u32> m_hotness; // invocations and back edges; ~0u once compilation was attempted
+    u32 m_threshold = ~0u;
 };
 
 } // namespace Rift::Runtime

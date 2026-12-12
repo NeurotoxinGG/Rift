@@ -373,13 +373,17 @@ void Gen::Allocate() {
 
 void Gen::Layout() {
     m_areaOffset.assign(F.InstCount(), 0);
+    bool calls = false;
     for (BlockId b : m_order)
         for (ValueId v : F.B(b).insts) {
             const Inst& in = F.I(v);
-            if (in.op == Op::Call && in.operandCount > 4)
-                m_maxStackArgs = std::max(m_maxStackArgs, in.operandCount - 4);
+            if (in.op == Op::Call) {
+                calls = true;
+                if (in.operandCount > 4)
+                    m_maxStackArgs = std::max(m_maxStackArgs, in.operandCount - 4);
+            }
         }
-    u32 off = 32 + 8 * m_maxStackArgs;
+    u32 off = calls ? 32 + 8 * m_maxStackArgs : 0;
     for (BlockId b : m_order)
         for (ValueId v : F.B(b).insts)
             if (F.I(v).op == Op::StackAddr) {
@@ -786,6 +790,7 @@ void Gen::EmitInst(ValueId v) {
     case Op::ZExt16:
     case Op::Bool:
     case Op::SExt32:
+    case Op::ZExt32:
     case Op::Trunc: {
         Gpr s = GprOf(op0(), Scratch0);
         Gpr d = DestGpr(v);
@@ -808,6 +813,9 @@ void Gen::EmitInst(ValueId v) {
             break;
         case Op::SExt32:
             A.Movsxd(d, s);
+            break;
+        case Op::ZExt32:
+            A.MovRR(false, d, s);
             break;
         default:
             A.MovRR(false, d, s);
