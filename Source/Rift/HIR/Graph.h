@@ -101,6 +101,9 @@ public:
         return Append(b, op, t, std::span<const ValueId>(operands.begin(), operands.size()), aux);
     }
     ValueId InsertBefore(ValueId before, Op op, Type t, std::span<const ValueId> operands = {}, u64 aux = 0);
+    ValueId InsertBefore(ValueId before, Op op, Type t, std::initializer_list<ValueId> operands, u64 aux = 0) {
+        return InsertBefore(before, op, t, std::span<const ValueId>(operands.begin(), operands.size()), aux);
+    }
     ValueId Terminate(BlockId b, Op op, std::span<const ValueId> fixed, std::initializer_list<EdgeSpec> edges,
                       u64 aux = 0);
     ValueId Terminate(BlockId b, Op op, std::span<const ValueId> fixed, std::span<const EdgeSpec> edges, u64 aux = 0);

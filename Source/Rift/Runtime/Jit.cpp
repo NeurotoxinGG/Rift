@@ -6,6 +6,7 @@
 #include "Rift/Opt/Pipeline.h"
 #include "Rift/Opt/IfConvert.h"
 #include "Rift/Opt/Intrinsics.h"
+#include "Rift/Opt/LoopUnroll.h"
 #include "Rift/Opt/RangeChecks.h"
 #include "Rift/Opt/ScalarReplace.h"
 #include "Rift/R6/CodeGen.h"
@@ -1546,6 +1547,8 @@ Jit::Jit(Vm& vm) : m_vm(vm) {
     m_options.trace = std::getenv("RIFT_JIT_TRACE") != nullptr;
     if (const char* e = std::getenv("RIFT_EA"))
         m_options.escapeAnalysis = std::string_view(e) != "0";
+    if (const char* e = std::getenv("RIFT_UNROLL"))
+        m_options.unroll = std::string_view(e) != "0";
     if (const char* e = std::getenv("RIFT_INLINE"))
         m_options.inlining = std::string_view(e) != "0";
 }
@@ -1587,6 +1590,8 @@ JitEntry Jit::Compile(VmThread& t, JMethod* m) {
     if (Opt::MemoryStats ms = Opt::OptimizeMemory(*g); ms.boundsChecksRemoved || ms.loadsForwarded)
         Opt::Optimize(*g, st);
     if (Opt::IfConvert(*g).converted)
+        Opt::Optimize(*g, st);
+    if (m_options.unroll && Opt::UnrollLoops(*g).loops)
         Opt::Optimize(*g, st);
 
     static std::deque<InlineCache> caches;
