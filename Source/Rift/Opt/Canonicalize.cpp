@@ -678,6 +678,8 @@ ValueId Canonicalizer::Simplify(ValueId v) {
             return ++m_stats.folded, MakeBool(v, false);
         if (s.klass && s.IsExact() && s.IsNonNull())
             return ++m_stats.folded, MakeBool(v, s.klass == x.Ptr<JClass>());
+        if (s.klass && s.IsExact() && s.klass != x.Ptr<JClass>())
+            return ++m_stats.folded, MakeBool(v, false);
         return NoIndex;
     }
     case Op::ArrayLength: {

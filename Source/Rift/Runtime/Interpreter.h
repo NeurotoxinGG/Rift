@@ -26,6 +26,22 @@ struct EdgeInfo {
     u32 moveCount;
 };
 
+// A call site's profile, which the JIT inlines by: how often it ran and, for virtual calls, the last receiver class
+// and target plus the classes it has seen. mega is set once a fifth class shows up.
+struct SiteCache {
+    RClass* klass = nullptr;
+    JMethod* target = nullptr;
+    RClass* seen[4] = {};
+    u32 count = 0;
+    bool mega = false;
+};
+
+struct SiteProfile {
+    bool known = false; // the method was interpreted, so count is meaningful
+    u32 count = 0;
+    std::vector<RClass*> classes; // empty when the site saw none or more than four
+};
+
 struct MethodCode {
     JMethod* method;
     std::vector<Insn> insns;
@@ -34,7 +50,7 @@ struct MethodCode {
     std::vector<u32> moves;
     std::vector<u32> params;
     std::vector<u8> refSlots;
-    std::vector<std::pair<RClass*, JMethod*>> caches;
+    std::vector<SiteCache> caches;
     std::vector<i32> switchKeys;
     u32 slotCount = 0;
 };
@@ -52,6 +68,9 @@ public:
     // Returns the result; on exception t.exception is set and the result is zero.
     u64 Invoke(VmThread& t, JMethod* m, const u64* args, u32 argc);
     MethodCode* Code(VmThread& t, JMethod* m);
+    // The receiver classes the virtual call at bci in m has seen while interpreted; empty when it saw none or more
+    // than four.
+    SiteProfile Profile(JMethod* m, u32 bci) const;
     Jit& GetJit() { return *m_jit; }
     usize CodeBytes() const;
     usize CodeCount() const;

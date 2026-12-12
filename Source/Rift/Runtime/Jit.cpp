@@ -1879,6 +1879,28 @@ std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot)
             return target && !target->IsAbstract() ? target : nullptr;
         };
         io.receivers = [&](JClass* bound, JMethod* resolved, u32 limit) { return Receivers(bound, resolved, limit); };
+        if (!aot) {
+            static const u32 growth = [] {
+                const char* e = std::getenv("RIFT_INLINE_GROWTH");
+                return e ? u32(std::atoi(e)) : 3000u;
+            }();
+            io.maxGrowth = growth;
+            static const u32 depth = [] {
+                const char* e = std::getenv("RIFT_INLINE_DEPTH");
+                return e ? u32(std::atoi(e)) : 8u;
+            }();
+            io.rounds = depth;
+            io.profile = [&](JMethod* method, u32 bci) {
+                std::vector<JClass*> out;
+                for (RClass* k : m_vm.Interp().Profile(method, bci).classes)
+                    out.push_back(k->jc);
+                return out;
+            };
+            io.frequency = [&](JMethod* method, u32 bci) -> i64 {
+                SiteProfile p = m_vm.Interp().Profile(method, bci);
+                return p.known ? i64(p.count) : -1;
+            };
+        }
         Opt::Inline(*g, io);
         if (Opt::Intrinsify(*g).calls)
             Opt::Optimize(*g, st);

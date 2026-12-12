@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <string>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -57,6 +58,8 @@ private:
     u32 m_round = 0;
     std::unordered_map<JMethod*, bool> m_rejected;
     std::unordered_set<ValueId> m_fallbacks;
+    // The method and bci an invoke copied from a callee came from.
+    std::unordered_map<ValueId, std::pair<JMethod*, u32>> m_origin;
 };
 
 JMethod* Inliner::Target(ValueId invoke) {
@@ -206,6 +209,8 @@ void Inliner::InlineAt(ValueId invoke, Graph& C) {
                 ops.push_back(vmap[C.Operand(v, i)]);
             ValueId nv = G.Append(nb, x.op, x.type, ops, x.aux);
             G.V(nv).bci = inv.bci;
+            if (IsInvoke(x.op))
+                m_origin[nv] = {C.Method(), x.bci};
             G.StampOf(nv) = C.StampOf(v);
             vmap[v] = nv;
         }
@@ -262,6 +267,17 @@ bool Inliner::GuardedDispatch(ValueId invoke, std::vector<ValueId>& sites) {
     ValueId recv = G.Operand(invoke, 0);
     JClass* bound = G.StampOf(recv).klass ? G.StampOf(recv).klass : m->owner;
     auto cands = O.receivers(bound, m, O.maxReceivers);
+    if (cands.empty() && O.profile && O.dispatch) {
+        auto it = m_origin.find(invoke);
+        auto [method, bci] = it != m_origin.end() ? it->second : std::pair{G.Method(), inv.bci};
+        for (JClass* k : O.profile(method, bci)) {
+            if (!U.IsAssignable(k, bound))
+                return false;
+            cands.push_back({k, O.dispatch(k, m)});
+        }
+        if (!cands.empty())
+            ++m_stats.profiled;
+    }
     if (cands.empty())
         return false;
     std::vector<JMethod*> targets;
@@ -285,9 +301,15 @@ bool Inliner::GuardedDispatch(ValueId invoke, std::vector<ValueId>& sites) {
         G.ReplaceAllUses(invoke, result);
     }
     G.Remove(invoke);
+    auto origin = m_origin.find(invoke);
+    std::optional<std::pair<JMethod*, u32>> from;
+    if (origin != m_origin.end())
+        from = origin->second;
     auto call = [&](BlockId into, Op op, JMethod* target) {
         ValueId c = G.Append(into, op, inv.type, args, reinterpret_cast<u64>(target));
         G.V(c).bci = inv.bci;
+        if (from)
+            m_origin[c] = *from;
         G.StampOf(c) = resultStamp;
         std::vector<ValueId> out;
         if (result != NoIndex)
@@ -340,6 +362,20 @@ InlineStats Inliner::Run() {
                 if (IsInvoke(G.V(v).op) && !InTryBlock(v))
                     sites.push_back(v);
             });
+        if (O.frequency) {
+            std::vector<std::pair<i64, ValueId>> ranked;
+            for (ValueId v : sites) {
+                auto it = m_origin.find(v);
+                auto [method, bci] = it != m_origin.end() ? it->second : std::pair{G.Method(), G.V(v).bci};
+                i64 f = O.frequency(method, bci);
+                if (f != 0)
+                    ranked.push_back({f < 0 ? 1 : f, v});
+            }
+            std::stable_sort(ranked.begin(), ranked.end(), [](auto& a, auto& b) { return a.first > b.first; });
+            sites.clear();
+            for (auto& [f, v] : ranked)
+                sites.push_back(v);
+        }
         u32 before = m_stats.inlined;
         for (usize i = 0; i < sites.size(); ++i) {
             ValueId v = sites[i];

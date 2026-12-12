@@ -197,6 +197,29 @@ Interpreter::Interpreter(Vm& vm) : m_vm(vm), m_jit(std::make_unique<Jit>(vm)) {
 Interpreter::~Interpreter() = default;
 
 // Counts an invocation of m and compiles it once hot. Returns its compiled entry, if any.
+SiteProfile Interpreter::Profile(JMethod* m, u32 bci) const {
+    SiteProfile out;
+    if (m->id >= m_codes.size() || !m_codes[m->id])
+        return out;
+    const MethodCode& code = *m_codes[m->id];
+    out.known = true;
+    for (const Insn& in : code.insns) {
+        if (in.bci != bci || in.op < HIR::Op::InvokeStatic || in.op > HIR::Op::InvokeInterface)
+            continue;
+        const SiteCache& c = code.caches[in.c];
+        out.count += c.count;
+        if (in.op == HIR::Op::InvokeVirtual || in.op == HIR::Op::InvokeInterface) {
+            if (c.mega)
+                out.classes.clear();
+            else
+                for (RClass* k : c.seen)
+                    if (k)
+                        out.classes.push_back(k);
+        }
+    }
+    return out;
+}
+
 JitEntry Interpreter::Tier(VmThread& t, JMethod* m) {
     if (m->id >= Jit::TableSize)
         return nullptr;
@@ -339,9 +362,9 @@ MethodCode* Interpreter::Compile(VmThread& t, JMethod* m) {
                 in.b = x.operandCount;
                 for (u32 i = 0; i < x.operandCount; ++i)
                     code->operands.push_back(G.Operand(v, i));
-                if (x.op == Op::InvokeVirtual || x.op == Op::InvokeInterface) {
+                if (x.op != Op::InvokeHandle && x.op != Op::InvokeDynamic) {
                     in.c = u32(code->caches.size());
-                    code->caches.push_back({nullptr, nullptr});
+                    code->caches.emplace_back();
                 }
                 if (x.op == Op::InvokeHandle)
                     in.c = CallSiteDescriptor(m, x.bci).id;
@@ -875,20 +898,33 @@ u64 Interpreter::Execute(VmThread& t, MethodCode& code, const u64* args, u32 arg
                 if (!recv)
                     THROW_NEW("java/lang/NullPointerException", {})
                 auto& cache = code.caches[in.c];
+                ++cache.count;
                 JMethod* target;
-                if (cache.first == recv->klass) {
-                    target = cache.second;
+                if (cache.klass == recv->klass) {
+                    target = cache.target;
                 } else {
                     target = m_vm.Dispatch(recv->klass, m);
                     if (!target)
                         THROW_NEW("java/lang/AbstractMethodError",
                                   std::format("{}.{}", recv->klass->Name(), m_vm.Sym().Str(m->name)))
-                    cache = {recv->klass, target};
+                    cache.klass = recv->klass;
+                    cache.target = target;
+                    if (!cache.mega) {
+                        u32 i = 0;
+                        while (i < 4 && cache.seen[i] && cache.seen[i] != recv->klass)
+                            ++i;
+                        if (i == 4)
+                            cache.mega = true;
+                        else
+                            cache.seen[i] = recv->klass;
+                    }
                 }
                 r = Invoke(t, target, av, in.b);
             } else if (in.op == Op::InvokeHandle) {
                 r = m_vm.Native().InvokeHandle(t, m, Symbol{in.c}, av, in.b);
             } else {
+                if (in.op != Op::InvokeDynamic)
+                    ++code.caches[in.c].count;
                 r = Invoke(t, m, av, in.b);
             }
             THROW_CHECK

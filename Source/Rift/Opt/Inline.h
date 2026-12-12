@@ -18,7 +18,7 @@ namespace Rift::Opt {
 struct InlineOptions {
     u32 maxCalleeSize = 60; // live values of the optimized callee
     u32 maxGrowth = 3000;   // values the caller may grow by in total
-    u32 rounds = 3;         // inlining depth
+    u32 rounds = 8;         // inlining depth
     // With a factor, the growth budget is also bounded by factor times the caller's size, at least minGrowth.
     u32 growthFactor = 0;
     u32 minGrowth = 300;
@@ -30,12 +30,18 @@ struct InlineOptions {
     // there are more than limit of them.
     std::function<std::vector<std::pair<JClass*, JMethod*>>(JClass* bound, JMethod* resolved, u32 limit)> receivers;
     u32 maxReceivers = 3;
+    // The receiver classes a virtual call at bci in method was seen with, when there is a profile.
+    std::function<std::vector<JClass*>(JMethod* method, u32 bci)> profile;
+    // How often the call at bci in method ran while profiled, or -1 without a profile. Calls that never ran stay
+    // calls, and hotter calls are inlined first.
+    std::function<i64(JMethod* method, u32 bci)> frequency;
 };
 
 struct InlineStats {
     u32 inlined = 0;
     u32 devirtualized = 0;
     u32 guarded = 0;
+    u32 profiled = 0;
 };
 
 // Replaces calls with known targets outside exception handlers by copies of the callee's optimized graph.
