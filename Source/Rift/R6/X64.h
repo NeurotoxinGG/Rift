@@ -42,6 +42,8 @@ public:
 
     Label NewLabel();
     void Bind(Label l);
+    // Pads with multi-byte nops up to a multiple of bytes from the start of the code.
+    void Align(u32 bytes);
     u32 LabelOffset(Label l) const { return m_labels[l.id]; }
     // Resolves every jump; call once before taking the code.
     void Finish();

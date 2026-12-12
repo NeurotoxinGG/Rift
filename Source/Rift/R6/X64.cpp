@@ -1,5 +1,6 @@
 #include "Rift/R6/X64.h"
 
+#include <algorithm>
 #include <cstring>
 
 namespace Rift::R6 {
@@ -356,6 +357,26 @@ void Assembler::Jcc(Cc c, Label l) {
 }
 
 void Assembler::JmpR(Gpr r) { OpRR(false, {0xff}, 4, R(r)); }
+void Assembler::Align(u32 bytes) {
+    static constexpr u8 Nops[9][9] = {
+        {0x90},
+        {0x66, 0x90},
+        {0x0f, 0x1f, 0x00},
+        {0x0f, 0x1f, 0x40, 0x00},
+        {0x0f, 0x1f, 0x44, 0x00, 0x00},
+        {0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00},
+        {0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00},
+        {0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00},
+        {0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00},
+    };
+    usize pad = (bytes - m_code.size() % bytes) % bytes;
+    while (pad) {
+        usize n = std::min<usize>(pad, 9);
+        m_code.insert(m_code.end(), Nops[n - 1], Nops[n - 1] + n);
+        pad -= n;
+    }
+}
+
 void Assembler::CallR(Gpr r) { OpRR(false, {0xff}, 2, R(r)); }
 
 void Assembler::Call(const void* target) {

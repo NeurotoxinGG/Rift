@@ -1,5 +1,6 @@
 #include "Rift/R6/CodeHeap.h"
 
+#include <cstdlib>
 #include <algorithm>
 #include <cstring>
 

@@ -504,6 +504,7 @@ private:
     MB m_cur = M::None;
     H::BlockId m_hb = 0;
     MV m_thread = M::None, m_frame = M::None, m_argArea = M::None;
+    MV m_pollAddr = M::None; // the lock's waiter count, which loops poll; defined once so it can stay in a register
     bool m_leaf = false;
     std::string m_error;
 };
@@ -743,7 +744,7 @@ M::ValueId Lowering::Allocate(MV bytes, RClass* klass, MV length, const std::fun
 }
 
 void Lowering::Poll() {
-    MV waiters = Ld(M::Mem::U32, Ty::I32, KS(m_vm.Lock().WaitersCounter(), "vm:lock.waiters"), 0);
+    MV waiters = Ld(M::Mem::U32, Ty::I32, m_pollAddr, 0);
     MV c = Cmp(M::Cond::Ne, waiters, K(0, Ty::I32));
     MB slow = NewBlock(true), cont = NewBlock();
     Branch(c, slow, cont);
@@ -1595,6 +1596,12 @@ bool Lowering::Run(std::string& error) {
     MB entry = NewBlock();
     m_cur = entry;
     m_thread = E(M::Op::Thread, Ty::I64);
+    bool loops = false;
+    for (H::BlockId b : rpo)
+        for (const H::Edge& e : G.B(b).succs)
+            loops |= rpoIndex[e.target] != NoIndex && rpoIndex[e.target] <= rpoIndex[b];
+    if (loops)
+        m_pollAddr = KS(m_vm.Lock().WaitersCounter(), "vm:lock.waiters");
     const auto& entryParams = G.B(G.Entry()).params;
     std::vector<MV> incoming;
     for (u32 i = 0; i < std::min<u32>(u32(entryParams.size()), RegisterArgs); ++i)

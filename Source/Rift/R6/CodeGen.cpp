@@ -103,7 +103,13 @@ private:
     void EmitEdge(BlockId from, u32 succ);
     void EmitReturn();
 
-    bool Remat(ValueId v) const { return F.I(v).op == Op::Const || F.I(v).op == Op::StackAddr; }
+    // Constants are rebuilt at each use, except a 64-bit one used more than once, which keeps a register.
+    bool Remat(ValueId v) const {
+        const Inst& in = F.I(v);
+        if (in.op == Op::StackAddr)
+            return true;
+        return in.op == Op::Const && (in.ty != Ty::I64 || FitsI32(in.imm) || m_uses[v] <= 1);
+    }
     bool Needed(ValueId v) const { return F.I(v).ty != Ty::Void && !Remat(v); }
     Loc L(ValueId v) const { return m_loc[v]; }
     Mem StackMem(i32 off) const { return At(Gpr::Rsp, off); }
@@ -143,6 +149,7 @@ private:
     std::vector<std::vector<std::pair<u32, u32>>> m_ranges;
     std::vector<BlockId> m_defBlock;
     bool Overlaps(ValueId a, ValueId v) const;
+    bool EdgeEmpty(BlockId from, u32 succ) const;
     std::vector<Loc> m_loc;
     std::vector<std::pair<u32, u64>> m_clobbers; // position -> gpr mask | xmm mask << 32
     std::vector<Label> m_labels;
@@ -155,7 +162,10 @@ private:
     u32 m_spillBase = 0;
     u32 m_xmmSave = 0;
     std::vector<Gpr> m_pushed;
-    ValueId m_skip = None; // a compare fused into the following branch
+    std::vector<u32> m_layoutPos;
+    std::vector<u8> m_loopHead; // targets of back edges in the layout, aligned for the front end
+    ValueId m_skip = None;       // a compare fused into the following branch
+    ValueId m_foldedLoad = None; // a load the following compare reads from memory itself
 };
 
 void Gen::Order() {
@@ -382,7 +392,7 @@ void Gen::Allocate() {
                 mask = 1u << u32(Gpr::Rcx);
             if (mask)
                 m_clobbers.push_back({m_pos[v], mask});
-            if (in.op == Op::Const)
+            if (in.op == Op::Const && Remat(v))
                 m_loc[v] = Loc{Loc::Imm, 0, 0, in.ty == Ty::I32 ? i64(u32(in.imm)) : in.imm};
         }
     std::vector<ValueId> order;
@@ -707,8 +717,12 @@ Cc Gen::Compare(ValueId c, bool& floatEq, bool& floatNe) {
     ValueId a = F.Operand(c, 0), b = F.Operand(c, 1);
     if (in.op == Op::Cmp) {
         bool w64 = IsWide(F.I(a).ty);
-        Gpr ra = GprOf(a, Scratch0);
         const Loc& lb = L(b);
+        if (a == m_foldedLoad) {
+            A.AluMI(Alu::Cmp, w64 ? 8 : 4, Address(a), i32(lb.imm));
+            return IntCc(in.cond);
+        }
+        Gpr ra = GprOf(a, Scratch0);
         if (lb.kind == Loc::Imm && ImmFits(lb.imm, w64))
             A.AluRI(Alu::Cmp, w64, ra, i32(lb.imm));
         else
@@ -749,10 +763,16 @@ void Gen::EmitInst(ValueId v) {
     auto op0 = [&] { return F.Operand(v, 0); };
     auto op1 = [&] { return F.Operand(v, 1); };
     switch (in.op) {
+    case Op::Const:
+        if (!Remat(v)) {
+            Gpr d = DestGpr(v);
+            A.MovRI64(d, in.imm);
+            FinishGpr(v, d);
+        }
+        break;
     case Op::Param:
     case Op::Thread:
     case Op::Args:
-    case Op::Const:
     case Op::StackAddr:
         break;
     case Op::Sym: {
@@ -768,8 +788,12 @@ void Gen::EmitInst(ValueId v) {
     case Op::Xor:
     case Op::Mul: {
         ValueId a = op0(), b = op1();
-        const Loc& lb = L(b);
         Gpr d = DestGpr(v);
+        // A commutative operation whose second operand already sits in the destination works on it in place.
+        if (in.op != Op::Sub && L(b).kind == Loc::Gp && Gpr(L(b).reg) == d &&
+            !(L(a).kind == Loc::Gp && Gpr(L(a).reg) == d))
+            std::swap(a, b);
+        const Loc& lb = L(b);
         bool bInD = lb.kind == Loc::Gp && Gpr(lb.reg) == d;
         if (bInD)
             d = Scratch0;
@@ -997,15 +1021,16 @@ void Gen::EmitInst(ValueId v) {
             break;
         bool feq, fne;
         Cc cc = Compare(v, feq, fne);
+        // setcc writes only the low byte; clearing the register first (without touching the flags) keeps it from
+        // depending on whatever last wrote it, which can chain loop iterations together.
+        A.MovRIKeepFlags(Scratch0, 0);
         if (feq || fne) {
+            A.MovRIKeepFlags(Scratch1, 0);
             A.Setcc(feq ? Cc::NP : Cc::P, Scratch0);
             A.Setcc(cc, Scratch1);
-            A.MovZx(1, Scratch0, Scratch0);
-            A.MovZx(1, Scratch1, Scratch1);
             A.AluRR(feq ? Alu::And : Alu::Or, false, Scratch0, Scratch1);
         } else {
             A.Setcc(cc, Scratch0);
-            A.MovZx(1, Scratch0, Scratch0);
         }
         FromGpr(L(v), Scratch0);
         break;
@@ -1023,6 +1048,23 @@ void Gen::EmitInst(ValueId v) {
             ToXmm(FScratch0, L(b), dbl);
             A.Bind(done);
             FromXmm(L(v), FScratch0, dbl);
+        } else if (c == m_skip) {
+            // cmp; cmov straight into the destination, which holds the other value beforehand.
+            Gpr d = Gpr(L(v).reg);
+            if (L(b).kind == Loc::Imm)
+                A.MovRI(d, L(b).imm);
+            else
+                ToGpr(d, L(b));
+            bool feq, fne;
+            Cc cc = Compare(c, feq, fne);
+            Gpr ra;
+            if (L(a).kind == Loc::Imm) {
+                A.MovRIKeepFlags(Scratch1, L(a).imm);
+                ra = Scratch1;
+            } else {
+                ra = GprOf(a, Scratch1);
+            }
+            A.Cmov(cc, true, d, ra);
         } else {
             ToGpr(Scratch0, L(b));
             Gpr rc = GprOf(c, Scratch1);
@@ -1256,6 +1298,18 @@ void Gen::EmitEdge(BlockId from, u32 succ) {
     ParallelMove(moves);
 }
 
+// Whether taking the edge moves nothing, so a branch can go straight to the target.
+bool Gen::EdgeEmpty(BlockId from, u32 succ) const {
+    const Succ& s = F.B(from).succs[succ];
+    const auto& params = F.B(s.target).params;
+    for (u32 i = 0; i < s.argCount; ++i) {
+        const Loc& d = m_loc[params[i]];
+        if (d.kind != Loc::None && !(d == m_loc[F.EdgeArg(s, i)]))
+            return false;
+    }
+    return true;
+}
+
 void Gen::EmitTerminator(BlockId b, ValueId v, BlockId next) {
     const Inst& in = F.I(v);
     const Block& blk = F.B(b);
@@ -1276,8 +1330,15 @@ void Gen::EmitTerminator(BlockId b, ValueId v, BlockId next) {
             cc = Cc::NE;
         }
         // Jump on the condition to one successor and fall into the other, preferring to fall into the next block.
+        // With neither next, the jump goes to the successor whose edge moves nothing, and the other's moves follow.
         u32 js = 0, fs = 1;
-        if (blk.succs[0].target == next && blk.succs[1].target != next) {
+        bool stub0 = !EdgeEmpty(b, 0), stub1 = !EdgeEmpty(b, 1);
+        bool neither = blk.succs[0].target != next && blk.succs[1].target != next;
+        // A loop's back edge takes the conditional jump, so an iteration runs one taken branch.
+        bool back0 = m_layoutPos[blk.succs[0].target] <= m_layoutPos[b];
+        bool back1 = m_layoutPos[blk.succs[1].target] <= m_layoutPos[b];
+        if ((blk.succs[0].target == next && blk.succs[1].target != next) || (neither && stub0 && !stub1) ||
+            (neither && stub0 == stub1 && back1 && !back0)) {
             std::swap(js, fs);
             if (feq || fne) {
                 std::swap(feq, fne);
@@ -1288,7 +1349,8 @@ void Gen::EmitTerminator(BlockId b, ValueId v, BlockId next) {
         }
         const Succ& j = blk.succs[js];
         const Succ& f = blk.succs[fs];
-        Label jl = j.argCount ? A.NewLabel() : m_labels[j.target];
+        bool stub = js == 0 ? stub0 : stub1;
+        Label jl = stub ? A.NewLabel() : m_labels[j.target];
         if (feq) {
             Label skip = A.NewLabel();
             A.Jcc(Cc::P, skip);
@@ -1301,9 +1363,9 @@ void Gen::EmitTerminator(BlockId b, ValueId v, BlockId next) {
             A.Jcc(cc, jl);
         }
         EmitEdge(b, fs);
-        if (f.target != next || j.argCount)
+        if (f.target != next || stub)
             A.Jmp(m_labels[f.target]);
-        if (j.argCount) {
+        if (stub) {
             A.Bind(jl);
             EmitEdge(b, js);
             A.Jmp(m_labels[j.target]);
@@ -1352,6 +1414,8 @@ void Gen::EmitTerminator(BlockId b, ValueId v, BlockId next) {
 }
 
 void Gen::EmitBlock(BlockId b, BlockId next) {
+    if (m_loopHead[b])
+        A.Align(16);
     A.Bind(m_labels[b]);
     const Block& blk = F.B(b);
     for (usize i = 0; i < blk.insts.size(); ++i) {
@@ -1360,6 +1424,36 @@ void Gen::EmitBlock(BlockId b, BlockId next) {
         if (IsTerminator(in.op)) {
             EmitTerminator(b, v, next);
             break;
+        }
+        usize after = i + 1;
+        while (in.op == Op::Load && after < blk.insts.size() && Remat(blk.insts[after]) &&
+               F.I(blk.insts[after]).op == Op::Const)
+            ++after;
+        if (in.op == Op::Load && m_uses[v] == 1 && after < blk.insts.size()) {
+            ValueId c = blk.insts[after];
+            const Inst& ci = F.I(c);
+            bool size = in.mem == MIR::Mem::U32 || in.mem == MIR::Mem::I32 || in.mem == MIR::Mem::U64;
+            if (size && ci.op == Op::Cmp && F.Operand(c, 0) == v && F.Operand(c, 1) != v &&
+                F.I(F.Operand(c, 1)).op == Op::Const && Remat(F.Operand(c, 1)) &&
+                FitsI32(L(F.Operand(c, 1)).imm)) {
+                m_foldedLoad = v;
+                continue;
+            }
+        }
+        if (in.op == Op::Cmp && m_uses[v] == 1) {
+            usize k = i + 1;
+            while (k < blk.insts.size() && Remat(blk.insts[k]) && F.I(blk.insts[k]).op == Op::Const)
+                ++k;
+            if (k < blk.insts.size()) {
+                ValueId t = blk.insts[k];
+                const Inst& ti = F.I(t);
+                const Loc& d = L(t);
+                auto holds = [&](ValueId x) { return L(x).kind == Loc::Gp && L(x).reg == d.reg; };
+                if (ti.op == Op::Select && F.Operand(t, 0) == v && !IsFloat(ti.ty) && d.kind == Loc::Gp &&
+                    Gpr(d.reg) != Scratch0 && Gpr(d.reg) != Scratch1 && !holds(F.Operand(v, 0)) &&
+                    !holds(F.Operand(v, 1)) && !holds(F.Operand(t, 1)))
+                    m_skip = v;
+            }
         }
         if ((in.op == Op::Cmp || in.op == Op::FCmp) && m_uses[v] == 1 && i + 1 < blk.insts.size()) {
             ValueId t = blk.insts[i + 1];
@@ -1403,6 +1497,15 @@ void Gen::Emit() {
     m_labels.resize(F.BlockCount());
     for (BlockId b = 0; b < F.BlockCount(); ++b)
         m_labels[b] = A.NewLabel();
+    m_layoutPos.assign(F.BlockCount(), ~0u);
+    for (u32 i = 0; i < m_order.size(); ++i)
+        m_layoutPos[m_order[i]] = i;
+    m_loopHead.assign(F.BlockCount(), 0);
+    for (BlockId p : m_order)
+        if (!F.B(p).cold)
+            for (const Succ& s : F.B(p).succs)
+                if (m_layoutPos[s.target] <= m_layoutPos[p] && !F.B(s.target).cold)
+                    m_loopHead[s.target] = 1;
     for (usize i = 0; i < m_order.size() && m_error.empty(); ++i)
         EmitBlock(m_order[i], i + 1 < m_order.size() ? m_order[i + 1] : None);
     A.Finish();
