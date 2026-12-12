@@ -230,7 +230,8 @@ void Heap::Collect() {
     m_nextCollection = stress ? m_live + MinCollection : std::max(MinCollection, m_live * 2);
     if (m_nextCollection > m_limit)
         m_nextCollection = m_limit;
-    if (m_vm.Tracing())
+    static const bool gcTrace = std::getenv("RIFT_GC_TRACE") != nullptr;
+    if (m_vm.Tracing() || gcTrace)
         std::fprintf(stderr, "[rift] gc #%u: live %.1f MB, committed %.1f MB\n", m_collections,
                      double(m_live) / (1 << 20), double(m_committed) / (1 << 20));
     m_collecting = false;

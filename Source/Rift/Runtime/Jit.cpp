@@ -1966,7 +1966,8 @@ bool Jit::Install(VmThread& t, const ImageMethod& im, std::string& err) {
             t.exception = nullptr;
             return false;
         }
-    std::vector<u8> code = im.code;
+    std::span<const u8> src = im.Code();
+    std::vector<u8> code(src.begin(), src.end());
     for (const R6::Reloc& r : im.relocs)
         std::memcpy(code.data() + r.offset, &values[r.sym], 8);
     void* entry = m_heap.Install(code);

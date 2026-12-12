@@ -117,11 +117,9 @@ bool Bundle::Deserialize(std::span<const u8> bytes, std::string& error) {
         arguments.push_back(r.Str());
     for (u64 n = r.Get64(); n-- && r.ok;) {
         std::string name = r.Str();
-        auto data = r.Bytes();
-        jars.push_back({name, {data.begin(), data.end()}});
+        jarViews.push_back({name, r.Bytes()});
     }
-    auto img = r.Bytes();
-    image.assign(img.begin(), img.end());
+    imageView = r.Bytes();
     if (!r.ok)
         error = "corrupt bundle";
     return r.ok;
@@ -292,8 +290,8 @@ int RunBundle(std::span<const u8> payload, int argc, char** argv) {
     fs::path cache = fs::temp_directory_path(ec) / std::format("rift-{:016x}", hash);
     fs::create_directories(cache, ec);
     std::vector<std::string> entries;
-    for (usize i = 0; i < b.jars.size(); ++i) {
-        auto& [name, data] = b.jars[i];
+    for (usize i = 0; i < b.jarViews.size(); ++i) {
+        auto& [name, data] = b.jarViews[i];
         fs::path file = cache / std::format("{}-{}", i, name);
         if (fs::file_size(file, ec) != data.size()) {
             fs::path part = file;
@@ -309,7 +307,6 @@ int RunBundle(std::span<const u8> payload, int argc, char** argv) {
             return 1;
         }
         entries.push_back(path);
-        std::vector<u8>().swap(data);
     }
     Universe universe(cp, symbols);
     JClass* mainClass = universe.Lookup(b.mainClass);
@@ -325,8 +322,8 @@ int RunBundle(std::span<const u8> payload, int argc, char** argv) {
         usize eq = d.find('=');
         vm.SetProperty(d.substr(0, eq), eq == std::string::npos ? "" : d.substr(eq + 1));
     }
-    std::vector<u8> imageBytes = std::move(b.image);
-    vm.SetBootHook([&vm, &imageBytes](Runtime::VmThread& t) {
+    std::span<const u8> imageBytes = b.imageView;
+    vm.SetBootHook([&vm, imageBytes, payload](Runtime::VmThread& t) {
         Runtime::Image image;
         std::string why;
         if (imageBytes.empty())
@@ -338,8 +335,11 @@ int RunBundle(std::span<const u8> payload, int argc, char** argv) {
         Runtime::Jit& jit = vm.Interp().GetJit();
         for (const Runtime::ImageMethod& m : image.methods)
             jit.Install(t, m, why);
-        imageBytes.clear();
-        imageBytes.shrink_to_fit();
+#ifdef _WIN32
+        // The section's pages are clean file-backed memory; drop them from the working set now that the code lives
+        // in the code heap.
+        VirtualUnlock(const_cast<u8*>(payload.data()), payload.size());
+#endif
         return true;
     });
     return vm.Run(mainClass, args);

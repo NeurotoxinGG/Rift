@@ -13,8 +13,11 @@ struct Bundle {
     std::string mainClass;
     std::vector<std::string> defines;   // key=value system properties
     std::vector<std::string> arguments; // passed before the command line's own
+    // Built bundles own their contents; loaded ones view them inside the executable.
     std::vector<std::pair<std::string, std::vector<u8>>> jars;
     std::vector<u8> image;
+    std::vector<std::pair<std::string, std::span<const u8>>> jarViews;
+    std::span<const u8> imageView;
 
     std::vector<u8> Serialize() const;
     bool Deserialize(std::span<const u8> bytes, std::string& error);

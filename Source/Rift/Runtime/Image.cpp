@@ -145,8 +145,7 @@ bool Image::Deserialize(std::span<const u8> bytes, std::string& error) {
     for (u64 i = 0; i < n && r.ok; ++i) {
         ImageMethod& m = methods.emplace_back();
         m.key = str(r.Var());
-        auto code = r.Bytes();
-        m.code.assign(code.begin(), code.end());
+        m.view = r.Bytes();
         u64 ns = r.Var();
         for (u64 k = 0; k < ns && r.ok; ++k)
             m.symbols.push_back(str(r.Var()));
@@ -168,7 +167,7 @@ bool Image::Deserialize(std::span<const u8> bytes, std::string& error) {
                 m.checks.push_back(checks[usize(ci)]);
         }
         for (const R6::Reloc& rel : m.relocs)
-            if (rel.sym >= m.symbols.size() || usize(rel.offset) + 8 > m.code.size())
+            if (rel.sym >= m.symbols.size() || usize(rel.offset) + 8 > m.view.size())
                 r.ok = false;
     }
     if (!r.ok)
