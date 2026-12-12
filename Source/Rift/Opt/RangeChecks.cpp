@@ -46,6 +46,7 @@ private:
     Analysis::Dominators m_dom;
     Analysis::LoopInfo m_loops;
     MemoryStats m_stats;
+    std::vector<BlockId> m_touched;
 };
 
 bool MemoryOptimizer::NonNegative(ValueId v) const {
@@ -178,6 +179,7 @@ void MemoryOptimizer::EliminateBoundsChecks() {
         }
         if (!safe)
             continue;
+        m_touched.push_back(G.V(v).block);
         G.ReplaceAllUses(v, idx);
         G.Remove(v);
         ++m_stats.boundsChecksRemoved;
@@ -257,6 +259,8 @@ void MemoryOptimizer::ForwardLoads(BlockId b) {
     }
     for (ValueId v : dead)
         G.Remove(v);
+    if (!dead.empty())
+        m_touched.push_back(b);
 }
 
 MemoryStats MemoryOptimizer::Run() {
@@ -264,6 +268,10 @@ MemoryStats MemoryOptimizer::Run() {
         EliminateBoundsChecks();
     for (BlockId b : m_dom.ReversePostOrder())
         ForwardLoads(b);
+    // A try region may have been there only for an op removed here; collapsed last, the dominator tree stays valid
+    // while the passes above use it.
+    for (BlockId b : m_touched)
+        G.CollapseTryJump(b);
     return m_stats;
 }
 
