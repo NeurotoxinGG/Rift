@@ -609,6 +609,8 @@ void RegisterLangNatives(Natives& n) {
     n.Register("jdk/internal/misc/VM", "getgid", "()J", Null);
     n.Register("jdk/internal/misc/VM", "getegid", "()J", Null);
     n.Register("jdk/internal/misc/CDS", "getCDSConfigStatus", "()I", Null);
+    // sun.misc.Unsafe memory-access warnings walk the stack on first use; Rift prints no such warnings.
+    n.Register("sun/misc/Unsafe", "beforeMemoryAccess", "()V", Null);
     n.Register("jdk/internal/misc/CDS", "initializeFromArchive", "(Ljava/lang/Class;)V", Noop);
     n.Register("jdk/internal/misc/CDS", "defineArchivedModules", "(Ljava/lang/ClassLoader;Ljava/lang/ClassLoader;)V", Noop);
     n.Register("jdk/internal/misc/CDS", "getRandomSeedForDumping", "()J", Null);
