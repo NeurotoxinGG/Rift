@@ -97,6 +97,9 @@ struct VmThread {
     u32 nativeDepth = 0;
     bool parkPermit = false;
     std::condition_variable_any parkCv;
+    std::condition_variable_any sleepCv;
+    // The condition the thread is blocked on under the VM lock, which an interrupt signals.
+    std::condition_variable_any* blockedOn = nullptr;
     // Native state captured when the thread releases the VM lock, scanned conservatively by the collector.
     u64 savedRegs[15] = {};
     u64 savedRsp = 0;

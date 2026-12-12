@@ -116,9 +116,11 @@ u64 Yield0(VmThread& t, const u64*) { return V(t).YieldLock(t), 0; }
 
 u64 SleepNanos0(VmThread& t, const u64* a) {
     i64 nanos = ArgLong(a, 0);
-    {
-        Blocking b(V(t).Lock());
-        std::this_thread::sleep_for(std::chrono::nanoseconds(std::max<i64>(nanos, 0)));
+    if (nanos > 0 && !t.interrupted) {
+        auto until = std::chrono::steady_clock::now() + std::chrono::nanoseconds(nanos);
+        t.blockedOn = &t.sleepCv;
+        t.sleepCv.wait_until(V(t).Lock(), until, [&] { return t.interrupted; });
+        t.blockedOn = nullptr;
     }
     if (t.interrupted) {
         t.interrupted = false;
@@ -139,8 +141,11 @@ u64 HoldsLock(VmThread& t, const u64* a) {
 u64 Interrupt0(VmThread& t, const u64* a) {
     Object* jt = ArgRef(a, 0);
     auto* vt = reinterpret_cast<VmThread*>(jt->At<i64>(Off(t, "java/lang/Thread", "eetop")));
-    if (vt)
+    if (vt) {
         vt->interrupted = true;
+        if (vt->blockedOn)
+            vt->blockedOn->notify_all();
+    }
     return 0;
 }
 

@@ -649,10 +649,12 @@ bool Vm::Wait(VmThread& t, Object* o, i64 millis) {
     m->owner = nullptr;
     m->count = 0;
     m->entry.notify_one();
+    t.blockedOn = &m->waiters;
     if (millis > 0)
         m->waiters.wait_for(m_lock, std::chrono::milliseconds(millis));
     else
         m->waiters.wait(m_lock);
+    t.blockedOn = nullptr;
     while (m->owner)
         m->entry.wait(m_lock);
     m->owner = &t;

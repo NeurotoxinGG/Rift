@@ -207,6 +207,7 @@ u64 Park(VmThread& t, const u64* a) {
     if (t.interrupted)
         return 0;
     using namespace std::chrono;
+    t.blockedOn = &t.parkCv;
     if (absolute) {
         auto until = system_clock::time_point(milliseconds(time));
         t.parkCv.wait_until(vm.Lock(), until);
@@ -215,6 +216,7 @@ u64 Park(VmThread& t, const u64* a) {
     } else if (time == 0) {
         t.parkCv.wait(vm.Lock());
     }
+    t.blockedOn = nullptr;
     t.parkPermit = false;
     return 0;
 }
