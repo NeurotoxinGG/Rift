@@ -333,8 +333,10 @@ int RunBundle(std::span<const u8> payload, int argc, char** argv) {
             return false;
         }
         Runtime::Jit& jit = vm.Interp().GetJit();
+        bool report = std::getenv("RIFT_IMAGE_TRACE");
         for (const Runtime::ImageMethod& m : image.methods)
-            jit.Install(t, m, why);
+            if (!jit.Install(t, m, why) && report)
+                std::fprintf(stderr, "image: %s: %s\n", m.key.c_str(), why.c_str());
 #ifdef _WIN32
         // The section's pages are clean file-backed memory; drop them from the working set now that the code lives
         // in the code heap.

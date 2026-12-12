@@ -1893,6 +1893,8 @@ bool Jit::CompileForImage(VmThread& t, JMethod* m, ImageMethod& out, std::string
     frameCode.method = m;
     M::Function f;
     f.name = MethodName(m_vm, m);
+    if (const char* d = std::getenv("RIFT_HIR_DUMP"); d && f.name.find(d) != std::string::npos)
+        std::fprintf(stderr, "%s", H::Print(*g).c_str());
     Lowering lower(m_vm, t, *g, f, frameCode, caches, m_table, true);
     if (!lower.Run(err)) {
         t.exception = nullptr;
@@ -1902,6 +1904,11 @@ bool Jit::CompileForImage(VmThread& t, JMethod* m, ImageMethod& out, std::string
     f.SinkCompares();
     if (!R6::Generate(f, out.code, err, &stats))
         return false;
+    if (const char* bytes = std::getenv("RIFT_JIT_BYTES"); bytes && f.name.find(bytes) != std::string::npos)
+        if (std::FILE* o = std::fopen("aot.bin", "wb")) {
+            std::fwrite(out.code.data(), 1, out.code.size(), o);
+            std::fclose(o);
+        }
     out.key = f.name;
     out.symbols = std::move(f.symbols);
     out.relocs = std::move(stats.relocs);

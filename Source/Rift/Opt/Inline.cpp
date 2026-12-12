@@ -84,6 +84,9 @@ JMethod* Inliner::Target(ValueId invoke) {
     }
 }
 
+constexpr u32 TinyLeaf = 12;
+constexpr u32 ExtraLeafRounds = 3;
+
 std::unique_ptr<Graph> Inliner::Callee(JMethod* m) {
     if (m->IsNative() || m->IsAbstract() || !m->info || !m->info->code)
         return nullptr;
@@ -100,13 +103,14 @@ std::unique_ptr<Graph> Inliner::Callee(JMethod* m) {
     PipelineStats st;
     Optimize(*g, st);
     u32 size = 0;
-    bool ok = true;
+    bool ok = true, leaf = true;
     for (BlockId b : g->ReversePostOrder())
         g->ForEachValue(b, [&](ValueId v) {
             const Value& x = g->V(v);
             if (x.op == Op::Nop || x.op == Op::Param || x.op == Op::Const)
                 return;
             ++size;
+            leaf &= !IsInvoke(x.op);
             switch (x.op) {
             case Op::InvokeHandle:
             case Op::InvokeDynamic:
@@ -124,6 +128,10 @@ std::unique_ptr<Graph> Inliner::Callee(JMethod* m) {
         m_rejected[m] = true;
         return nullptr;
     }
+    // Past the regular depth only tiny leaves go in, such as the empty constructors at the bottom of a chain of
+    // constructors, which would otherwise keep every object along the chain from being scalar replaced.
+    if (m_round >= O.rounds && (!leaf || size > TinyLeaf))
+        return nullptr;
     if (m_growth + size > m_budget)
         return nullptr;
     m_growth += size;
@@ -324,7 +332,7 @@ InlineStats Inliner::Run() {
             G.ForEachValue(b, [&](ValueId) { ++size; });
         m_budget = std::min(O.maxGrowth, std::max(O.minGrowth, size * O.growthFactor));
     }
-    for (u32 round = 0; round < O.rounds; ++round) {
+    for (u32 round = 0; round < O.rounds + ExtraLeafRounds; ++round) {
         m_round = round;
         std::vector<ValueId> sites;
         for (BlockId b : G.ReversePostOrder())

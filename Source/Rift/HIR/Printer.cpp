@@ -57,13 +57,13 @@ void Printer::Aux(const Value& v) {
     case Op::Compare:
         Append(" %s%s", CondName(CompareCond(v.aux)), v.aux & CompareUnordered ? ".u" : "");
         break;
-    case Op::ConstClass:
-    case Op::ClassInit:
     case Op::Intrinsic:
     case Op::IntrinsicGuard:
         m_out += ' ';
         m_out += Opt::IntrinsicName(Opt::Intrinsic(v.aux));
         break;
+    case Op::ConstClass:
+    case Op::ClassInit:
     case Op::New:
     case Op::NewArray:
     case Op::NewMultiArray:

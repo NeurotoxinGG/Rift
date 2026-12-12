@@ -77,8 +77,9 @@ int Build(const Args& args) {
             std::string why;
             if (jit.CompileForImage(t, m, im, why))
                 image.methods.push_back(std::move(im));
-            else
-                ++failed;
+            else if (++failed; std::getenv("RIFT_AOT_FAILURES"))
+                std::fprintf(stderr, "%s.%s%s: %s\n", std::string(symbols.Str(m->owner->name)).c_str(),
+                             std::string(symbols.Str(m->name)).c_str(), std::string(symbols.Str(m->desc)).c_str(), why.c_str());
             t.exception = nullptr;
         }
         task->Finish(std::format("{} compiled, {} left to the interpreter", image.methods.size(), failed));
