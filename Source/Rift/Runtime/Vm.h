@@ -4,6 +4,7 @@
 #include "Rift/Universe/Universe.h"
 
 #include <atomic>
+#include <immintrin.h>
 #include <condition_variable>
 #include <functional>
 #include <memory>
@@ -67,6 +68,10 @@ struct VmThread {
     bool daemon = false;
     bool interrupted = false;
     void* jniEnv = nullptr;
+    // JNI local references of the native frames on this thread, and the marks of their local frames.
+    std::vector<Object*> jniLocals;
+    std::vector<usize> jniFrames;
+    bool inNative = false;
     u32 nativeDepth = 0;
     bool parkPermit = false;
     std::condition_variable_any parkCv;
@@ -93,32 +98,46 @@ private:
 
 void CaptureCurrentThread();
 
-// Global VM lock: a fair ticket lock so threads yielding at safepoints hand over in order.
+void WaitForTicket(std::atomic<u64>& serving, u64 seen);
+void WakeTicketWaiters(std::atomic<u64>& serving);
+
+// Global VM lock: a fair ticket lock. Uncontended lock and unlock are one atomic each; waiters spin briefly, then
+// sleep on the serving counter.
 class GlobalLock {
 public:
     void lock() {
-        m_queued.fetch_add(1, std::memory_order_relaxed);
-        std::unique_lock l(m_mutex);
-        u64 ticket = m_next++;
-        m_cv.wait(l, [&] { return m_serving == ticket; });
-        m_queued.fetch_sub(1, std::memory_order_relaxed);
+        u64 ticket = m_next.fetch_add(1);
+        if (m_serving.load() == ticket)
+            return;
+        m_waiters.fetch_add(1);
+        for (u32 i = 0; i < 128; ++i) {
+            if (m_serving.load() == ticket) {
+                m_waiters.fetch_sub(1);
+                return;
+            }
+            Pause();
+        }
+        for (u64 seen; (seen = m_serving.load()) != ticket;)
+            WaitForTicket(m_serving, seen);
+        m_waiters.fetch_sub(1);
     }
     void unlock() {
         CaptureCurrentThread();
-        {
-            std::lock_guard l(m_mutex);
-            ++m_serving;
-        }
-        m_cv.notify_all();
+        m_serving.fetch_add(1);
+        if (m_waiters.load() != 0)
+            WakeTicketWaiters(m_serving);
     }
-    bool Contended() const { return m_queued.load(std::memory_order_relaxed) != 0; }
+    bool Contended() const { return m_next.load(std::memory_order_relaxed) - m_serving.load(std::memory_order_relaxed) > 1; }
 
 private:
-    std::mutex m_mutex;
-    std::condition_variable m_cv;
-    u64 m_next = 0;
-    u64 m_serving = 0;
-    std::atomic<u32> m_queued{0};
+    static void Pause() {
+#if defined(_M_X64) || defined(__x86_64__)
+        _mm_pause();
+#endif
+    }
+    alignas(64) std::atomic<u64> m_next{0};
+    alignas(64) std::atomic<u64> m_serving{0};
+    std::atomic<u32> m_waiters{0};
 };
 
 // Releases the VM lock while a native blocks.

@@ -710,6 +710,9 @@ void Vm::ForEachRoot(const std::function<void(Object*&)>& f) {
         for (Object*& o : t->roots)
             if (o)
                 f(o);
+        for (Object*& o : t->jniLocals)
+            if (o)
+                f(o);
         m_interp->ForEachFrameRoot(*t, f);
     }
     for (RClass* c : m_classes) {
@@ -894,6 +897,9 @@ LONG WINAPI CrashFilter(EXCEPTION_POINTERS* info) {
 }
 
 } // namespace
+
+void WaitForTicket(std::atomic<u64>& serving, u64 seen) { WaitOnAddress(&serving, &seen, sizeof(seen), INFINITE); }
+void WakeTicketWaiters(std::atomic<u64>& serving) { WakeByAddressAll(&serving); }
 
 int Vm::Run(JClass* mainClass, const std::vector<std::string>& args) {
     m_args = args;
