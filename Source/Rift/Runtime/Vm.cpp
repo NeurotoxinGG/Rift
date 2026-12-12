@@ -17,6 +17,7 @@
 #endif
 #include <process.h>
 #include <windows.h>
+#include <dbghelp.h>
 #endif
 
 namespace Rift::Runtime {
@@ -168,6 +169,9 @@ bool Vm::Link(RClass* rc) {
     size = (size + 7) & ~7u;
     if (c->name == m_u.Names().javaLangClass) {
         m_mirrorSlot = size;
+        size += 8;
+    } else if (Sym().Str(c->name) == "jdk/internal/reflect/ConstantPool") {
+        m_poolSlot = size;
         size += 8;
     }
     rc->instanceSize = size;
@@ -833,10 +837,67 @@ void PrintException(Vm& vm, VmThread& t) {
     vm.Native().PrintBacktrace(t, e);
 }
 
+LONG WINAPI CrashFilter(EXCEPTION_POINTERS* info) {
+    static std::atomic<bool> once{false};
+    if (once.exchange(true))
+        return EXCEPTION_CONTINUE_SEARCH;
+    EXCEPTION_RECORD* r = info->ExceptionRecord;
+    HMODULE mod = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       static_cast<LPCWSTR>(r->ExceptionAddress), &mod);
+    char name[MAX_PATH] = "?";
+    if (mod)
+        GetModuleFileNameA(mod, name, MAX_PATH);
+    std::fprintf(stderr, "rift: fatal exception 0x%08lx at %s+0x%llx", r->ExceptionCode, name,
+                 static_cast<unsigned long long>(static_cast<u8*>(r->ExceptionAddress) - reinterpret_cast<u8*>(mod)));
+    if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2)
+        std::fprintf(stderr, " (%s 0x%llx)", r->ExceptionInformation[0] ? "write" : "read",
+                     static_cast<unsigned long long>(r->ExceptionInformation[1]));
+    std::fprintf(stderr, "\n");
+    HANDLE process = GetCurrentProcess();
+    SymSetOptions(SYMOPT_UNDNAME | SYMOPT_LOAD_LINES | SYMOPT_DEFERRED_LOADS);
+    if (SymInitialize(process, nullptr, TRUE)) {
+        CONTEXT ctx = *info->ContextRecord;
+        STACKFRAME64 sf{};
+        sf.AddrPC = {ctx.Rip, 0, AddrModeFlat};
+        sf.AddrFrame = {ctx.Rbp, 0, AddrModeFlat};
+        sf.AddrStack = {ctx.Rsp, 0, AddrModeFlat};
+        for (int i = 0; i < 24 && StackWalk64(IMAGE_FILE_MACHINE_AMD64, process, GetCurrentThread(), &sf, &ctx,
+                                               nullptr, SymFunctionTableAccess64, SymGetModuleBase64, nullptr);
+             ++i) {
+            alignas(SYMBOL_INFO) char buf[sizeof(SYMBOL_INFO) + 256];
+            auto* sym = reinterpret_cast<SYMBOL_INFO*>(buf);
+            sym->SizeOfStruct = sizeof(SYMBOL_INFO);
+            sym->MaxNameLen = 255;
+            DWORD64 disp = 0;
+            IMAGEHLP_LINE64 line{sizeof(IMAGEHLP_LINE64)};
+            DWORD lineDisp = 0;
+            bool hasSym = SymFromAddr(process, sf.AddrPC.Offset, &disp, sym);
+            bool hasLine = SymGetLineFromAddr64(process, sf.AddrPC.Offset, &lineDisp, &line);
+            std::fprintf(stderr, "  # %s", hasSym ? sym->Name : "?");
+            if (hasLine)
+                std::fprintf(stderr, " (%s:%lu)", line.FileName, line.LineNumber);
+            std::fprintf(stderr, "\n");
+        }
+    }
+    if (VmThread* t = CurrentThread) {
+        Vm& vm = *t->vm;
+        for (Frame* f = t->top; f; f = f->parent) {
+            JMethod* m = f->code->method;
+            std::fprintf(stderr, "  at %s.%s%s bci %u\n", std::string(vm.Sym().Str(m->owner->name)).c_str(),
+                         std::string(vm.Sym().Str(m->name)).c_str(), std::string(vm.Sym().Str(m->desc)).c_str(),
+                         f->code->insns[f->pc].bci);
+        }
+    }
+    std::fflush(stderr);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 } // namespace
 
 int Vm::Run(JClass* mainClass, const std::vector<std::string>& args) {
     m_args = args;
+    SetUnhandledExceptionFilter(CrashFilter);
     int exitCode = 0;
     auto body = [&] {
         m_lock.lock();
