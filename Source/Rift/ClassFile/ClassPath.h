@@ -8,6 +8,7 @@
 #include <functional>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace Rift {
 
@@ -30,6 +31,7 @@ public:
     SymbolTable& Symbols() { return m_symbols; }
     const std::string& LastError() const { return m_lastError; }
     usize ArenaBytes() const { return m_arena.BytesAllocated(); }
+    bool IsLibraryClass(Symbol name) const { return m_libraryClasses.contains(name.id); }
 
 private:
     const u8* Store(std::vector<u8>& bytes);
@@ -47,6 +49,7 @@ private:
     std::vector<Source<std::string>> m_directories;
     std::unordered_map<u32, const ClassFile*> m_loaded;
     std::string m_lastError;
+    std::unordered_set<u32> m_libraryClasses;
 };
 
 } // namespace Rift

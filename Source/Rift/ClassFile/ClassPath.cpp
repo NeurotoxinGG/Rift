@@ -87,19 +87,25 @@ const ClassFile* ClassPath::Load(Symbol name) {
     std::string file(m_symbols.Str(name));
     file += ".class";
     std::vector<u8> bytes;
-    bool found = false;
+    bool found = false, library = false;
     for (const auto& image : m_images)
-        if ((found = image.value->Read(file, bytes)))
+        if ((found = image.value->Read(file, bytes))) {
+            library = image.library;
             break;
+        }
     for (usize i = 0; !found && i < m_jars.size(); ++i) {
         const auto& jar = m_jars[i].value;
         if (const ZipEntry* e = jar->Find(file)) {
             found = jar->Extract(*e, bytes);
+            library = m_jars[i].library;
             break;
         }
     }
     for (usize i = 0; !found && i < m_directories.size(); ++i)
-        found = ReadFile(m_directories[i].value + "/" + file, bytes);
+        if ((found = ReadFile(m_directories[i].value + "/" + file, bytes)))
+            library = m_directories[i].library;
+    if (found && library)
+        m_libraryClasses.insert(name.id);
     const ClassFile* cf = nullptr;
     m_lastError.clear();
     if (found) {
