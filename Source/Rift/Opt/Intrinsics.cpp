@@ -483,6 +483,82 @@ std::optional<u64> FoldIntrinsic(Intrinsic id, std::span<const u64> a) {
     }
 }
 
+namespace {
+
+Type DescType(char c) {
+    switch (c) {
+    case 'I':
+        return Type::I32;
+    case 'J':
+        return Type::I64;
+    case 'B':
+        return Type::I8;
+    case 'S':
+        return Type::I16;
+    case 'C':
+        return Type::U16;
+    case 'Z':
+        return Type::Bool;
+    case 'F':
+        return Type::F32;
+    case 'D':
+        return Type::F64;
+    default:
+        return Type::Ref;
+    }
+}
+
+struct UnsafeAccess {
+    Op op;
+    Type type;
+};
+
+// jdk.internal.misc.Unsafe's plain, volatile, acquire/release, opaque and unaligned accessors and its
+// compare-and-set family. Java threads run one at a time under the VM lock, so every ordering is the plain one.
+std::optional<UnsafeAccess> MatchUnsafe(Universe& u, const JMethod* m) {
+    const auto& sym = u.Symbols();
+    if (sym.Str(m->owner->name) != "jdk/internal/misc/Unsafe" || m->IsStatic())
+        return std::nullopt;
+    std::string_view name = sym.Str(m->name), desc = sym.Str(m->desc);
+    static constexpr std::string_view Types[] = {"Int", "Long", "Byte", "Short", "Char", "Boolean", "Float", "Double",
+                                                 "Reference"};
+    static constexpr char Codes[] = {'I', 'J', 'B', 'S', 'C', 'Z', 'F', 'D', 'L'};
+    auto code = [](char c) { return c == 'L' ? std::string("Ljava/lang/Object;") : std::string(1, c); };
+    auto split = [&](std::string_view rest, std::initializer_list<std::string_view> suffixes) -> int {
+        for (u32 i = 0; i < 9; ++i) {
+            if (!rest.starts_with(Types[i]))
+                continue;
+            std::string_view tail = rest.substr(Types[i].size());
+            for (std::string_view s : suffixes)
+                if (tail == s)
+                    return int(i);
+        }
+        return -1;
+    };
+    if (name.starts_with("get")) {
+        int i = split(name.substr(3), {"", "Volatile", "Acquire", "Opaque", "Unaligned"});
+        if (i >= 0 && desc == "(Ljava/lang/Object;J)" + code(Codes[i]))
+            return UnsafeAccess{Op::RawLoad, DescType(Codes[i])};
+    } else if (name.starts_with("put")) {
+        int i = split(name.substr(3), {"", "Volatile", "Release", "Opaque", "Unaligned"});
+        if (i >= 0 && desc == "(Ljava/lang/Object;J" + code(Codes[i]) + ")V")
+            return UnsafeAccess{Op::RawStore, DescType(Codes[i])};
+    } else {
+        std::string_view rest = name.starts_with("compareAndSet")       ? name.substr(13)
+                                : name.starts_with("weakCompareAndSet") ? name.substr(17)
+                                                                         : std::string_view{};
+        int i = rest.empty() ? -1 : split(rest, {"", "Plain", "Acquire", "Release"});
+        if (i >= 0 && (Codes[i] == 'I' || Codes[i] == 'J' || Codes[i] == 'L') &&
+            desc == "(Ljava/lang/Object;J" + code(Codes[i]) + code(Codes[i]) + ")Z")
+            return UnsafeAccess{Op::RawCas, DescType(Codes[i])};
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
+bool IsUnsafeAccess(Universe& u, const JMethod* m) { return MatchUnsafe(u, m).has_value(); }
+
 IntrinsifyStats Intrinsify(Graph& g) {
     IntrinsifyStats stats;
     Universe& u = g.GetUniverse();
@@ -491,12 +567,29 @@ IntrinsifyStats Intrinsify(Graph& g) {
         if (g.B(b).dead)
             continue;
         g.ForEachValue(b, [&](ValueId v) {
-            if (g.V(v).op == Op::InvokeStatic)
+            Op op = g.V(v).op;
+            if (op == Op::InvokeStatic || op == Op::InvokeVirtual || op == Op::InvokeSpecial)
                 calls.push_back(v);
         });
     }
     std::vector<ValueId> ops;
     for (ValueId v : calls) {
+        if (g.V(v).op != Op::InvokeStatic) {
+            auto access = MatchUnsafe(u, g.V(v).Ptr<JMethod>());
+            if (!access)
+                continue;
+            ops.clear();
+            for (u32 i = 1; i < g.OperandCount(v); ++i)
+                ops.push_back(g.Operand(v, i));
+            Type t = access->op == Op::RawCas ? Type::Bool : access->op == Op::RawStore ? Type::Void : g.V(v).type;
+            ValueId r = g.InsertBefore(v, access->op, t, ops, u64(access->type));
+            g.V(r).bci = g.V(v).bci;
+            if (t != Type::Void)
+                g.ReplaceAllUses(v, r);
+            g.Remove(v);
+            ++stats.unsafe;
+            continue;
+        }
         auto id = FindIntrinsic(u, g.V(v).Ptr<JMethod>());
         if (!id)
             continue;

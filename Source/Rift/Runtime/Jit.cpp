@@ -225,12 +225,17 @@ u64 HFma32(u64 a, u64 b, u64 c) {
         std::fma(std::bit_cast<f32>(u32(a)), std::bit_cast<f32>(u32(b)), std::bit_cast<f32>(u32(c))));
 }
 
+u64 HMemMove(u64 dst, u64 src, u64 bytes) {
+    std::memmove(reinterpret_cast<void*>(dst), reinterpret_cast<const void*>(src), bytes);
+    return 0;
+}
+
 template <typename F> i64 Fn(F* f) { return i64(reinterpret_cast<uintptr_t>(f)); }
 
 #define RIFT_JIT_HELPERS(X)                                                                                            \
     X(HThrow) X(HLinkError) X(HInitClass) X(HNew) X(HNewArray) X(HNewMulti) X(HAssignable) X(HArrayStoreCheck)         \
     X(HInvoke) X(HInvokeVirtual) X(HInvokeHandle) X(HResolveConstant) X(HMonitorEnter) X(HMonitorExit) X(HYield)       \
-    X(HFRem32) X(HFRem64) X(HRound64) X(HRound32) X(HFma64) X(HFma32)
+    X(HFRem32) X(HFRem64) X(HRound64) X(HRound32) X(HFma64) X(HFma32) X(HMemMove)
 
 // Method handle forms are spun at run time and named by a counter, so an image cannot name them. Call site classes
 // are named by their site and spun again on demand.
@@ -482,6 +487,17 @@ private:
     std::vector<MV> EdgeArgs(H::BlockId hb, u32 succ);
     MV StoreArgs(H::ValueId v, u32 first);
     std::vector<MV> EntryArgs(MV target, H::ValueId v);
+    // Whether invoke v is System.arraycopy between primitive arrays of one element type; shift is its log2 size.
+    bool PrimitiveArrayCopy(H::ValueId v, JMethod* m, u32& shift) {
+        if (Str(m->owner->name) != "java/lang/System" || Str(m->name) != "arraycopy" || G.OperandCount(v) != 5)
+            return false;
+        JClass* a = G.StampOf(G.Operand(v, 0)).klass;
+        JClass* b = G.StampOf(G.Operand(v, 2)).klass;
+        if (!a || a != b || a->dimensions != 1 || a->elementType == BasicType::Object || !m_vm.Native().Find(m))
+            return false;
+        shift = m_vm.Class(a)->elemShift;
+        return true;
+    }
 
     bool LowerValue(H::ValueId v);
     MV LowerIntrinsic(H::ValueId v);
@@ -1145,6 +1161,31 @@ bool Lowering::LowerValue(H::ValueId v) {
         r = F.EmitN(m_cur, M::Op::Vec, ty, ops, i64(x.aux));
         break;
     }
+    case H::Op::RawLoad: {
+        H::Type mt = H::Type(x.aux);
+        r = Ld(LoadMem(mt), ty, op(0), 0, op(1), 1);
+        if (mt == H::Type::Bool)
+            r = E(M::Op::Bool, Ty::I32, {r});
+        break;
+    }
+    case H::Op::RawStore:
+        St(StoreMem(H::Type(x.aux)), op(0), 0, op(2), op(1), 1);
+        return true;
+    case H::Op::RawCas: {
+        H::Type mt = H::Type(x.aux);
+        MV base = op(0), off = op(1);
+        MB yes = NewBlock(), no = NewBlock(), join = NewBlock();
+        r = F.AddParam(join, Ty::I32);
+        MV cur = Ld(LoadMem(mt), MirTy(mt), base, 0, off, 1);
+        Branch(Cmp(M::Cond::Eq, cur, op(2)), yes, no);
+        m_cur = yes;
+        St(StoreMem(mt), base, 0, op(3), off, 1);
+        F.Jump(m_cur, join, {K(1, Ty::I32)});
+        m_cur = no;
+        F.Jump(m_cur, join, {K(0, Ty::I32)});
+        m_cur = join;
+        break;
+    }
     case H::Op::VecLoad:
     case H::Op::VecStore: {
         // aux: the element type, and in bits 8 and up the lane the vector starts at past the index.
@@ -1311,6 +1352,80 @@ bool Lowering::LowerValue(H::ValueId v) {
             Unrelocatable("method handle call");
             MV area = StoreArgs(v, 0);
             res = Call(Fn(&HInvokeHandle), Ty::I64, {m_thread, K(Ptr(m)), K(desc.id), area, n});
+        } else if (u32 shift; x.op == H::Op::InvokeStatic && PrimitiveArrayCopy(v, m, shift)) {
+            // System.arraycopy between primitive arrays of one type: checks inline, then a plain memmove; the
+            // native runs only to throw.
+            MV src = Get(G.Operand(v, 0)), sp = Get(G.Operand(v, 1)), dst = Get(G.Operand(v, 2));
+            MV dp = Get(G.Operand(v, 3)), len = Get(G.Operand(v, 4));
+            MB slow = NewBlock(true), c1 = NewBlock(), c2 = NewBlock(), c3 = NewBlock(), c4 = NewBlock();
+            MB fast = NewBlock(), join = NewBlock();
+            Branch(Cmp(M::Cond::Eq, src, K(0)), slow, c1);
+            m_cur = c1;
+            Branch(Cmp(M::Cond::Eq, dst, K(0)), slow, c2);
+            m_cur = c2;
+            MV any = E(M::Op::Or, Ty::I32, {E(M::Op::Or, Ty::I32, {sp, dp}), len});
+            Branch(Cmp(M::Cond::Lt, any, K(0, Ty::I32)), slow, c3);
+            m_cur = c3;
+            auto wide = [&](MV a) { return E(M::Op::ZExt32, Ty::I64, {a}); };
+            MV n = wide(len);
+            MV srcEnd = E(M::Op::Add, Ty::I64, {wide(sp), n});
+            Branch(Cmp(M::Cond::Above, srcEnd, wide(Ld(M::Mem::U32, Ty::I32, src, OffLength))), slow, c4);
+            m_cur = c4;
+            MV dstEnd = E(M::Op::Add, Ty::I64, {wide(dp), n});
+            Branch(Cmp(M::Cond::Above, dstEnd, wide(Ld(M::Mem::U32, Ty::I32, dst, OffLength))), slow, fast);
+            m_cur = fast;
+            auto at = [&](MV arr, MV index) {
+                MV off = E(M::Op::Shl, Ty::I64, {wide(index), K(shift)});
+                return E(M::Op::Add, Ty::I64, {E(M::Op::Add, Ty::I64, {arr, off}), K(ArrayHeaderSize)});
+            };
+            MV bytes = E(M::Op::Shl, Ty::I64, {n, K(shift)});
+            MV d = at(dst, dp), sa = at(src, sp);
+            // Up to 16 bytes inline: two overlapping loads from each end, both loaded before either is stored.
+            MB small = NewBlock(), big = NewBlock(true), w8 = NewBlock(), lt8 = NewBlock(), w4 = NewBlock();
+            MB lt4 = NewBlock(), w1 = NewBlock();
+            Branch(Cmp(M::Cond::Above, bytes, K(16)), big, small);
+            m_cur = big;
+            Call(Fn(&HMemMove), Ty::I64, {d, sa, bytes});
+            F.Jump(m_cur, join, {});
+            m_cur = small;
+            Branch(Cmp(M::Cond::AboveEq, bytes, K(8)), w8, lt8);
+            auto pair = [&](M::Mem mem, Ty t, i64 width) {
+                MV tailOff = E(M::Op::Sub, Ty::I64, {bytes, K(width)});
+                MV a0 = Ld(mem, t, sa, 0);
+                MV a1 = Ld(mem, t, sa, 0, tailOff, 1);
+                St(mem, d, 0, a0);
+                St(mem, d, 0, a1, tailOff, 1);
+                F.Jump(m_cur, join, {});
+            };
+            m_cur = w8;
+            pair(M::Mem::U64, Ty::I64, 8);
+            m_cur = lt8;
+            Branch(Cmp(M::Cond::AboveEq, bytes, K(4)), w4, lt4);
+            m_cur = w4;
+            pair(M::Mem::U32, Ty::I32, 4);
+            m_cur = lt4;
+            Branch(Cmp(M::Cond::Eq, bytes, K(0)), join, w1);
+            m_cur = w1;
+            {
+                // One to three bytes: the first, the middle and the last cover them all.
+                MV last = E(M::Op::Sub, Ty::I64, {bytes, K(1)});
+                MV mid = E(M::Op::Shr, Ty::I64, {bytes, K(1)});
+                MV b0 = Ld(M::Mem::U8, Ty::I32, sa, 0);
+                MV b1 = Ld(M::Mem::U8, Ty::I32, sa, 0, mid, 1);
+                MV b2 = Ld(M::Mem::U8, Ty::I32, sa, 0, last, 1);
+                St(M::Mem::U8, d, 0, b0);
+                St(M::Mem::U8, d, 0, b1, mid, 1);
+                St(M::Mem::U8, d, 0, b2, last, 1);
+                F.Jump(m_cur, join, {});
+            }
+            m_cur = slow;
+            MV area = StoreArgs(v, 0);
+            NativeFn fn = m_vm.Native().Find(m);
+            CallNamed(Fn(fn), "native:" + MethodKey(m), Ty::I64, {m_thread, area});
+            CheckException();
+            F.Jump(m_cur, join, {});
+            m_cur = join;
+            res = K(0);
         } else if (NativeFn fn = m_vm.Native().Find(m)) {
             MV area = StoreArgs(v, 0);
             res = CallNamed(Fn(fn), "native:" + MethodKey(m), Ty::I64, {m_thread, area});
@@ -1872,7 +1987,8 @@ std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot)
         if (aot)
             io.growthFactor = 2; // no profile says which code is hot, so code size stays proportional
         io.allow = [&](JMethod* callee) {
-            return !m_vm.Native().Find(callee) && !Opt::FindIntrinsic(m_vm.U(), callee);
+            return !m_vm.Native().Find(callee) && !Opt::FindIntrinsic(m_vm.U(), callee) &&
+                   !Opt::IsUnsafeAccess(m_vm.U(), callee);
         };
         io.dispatch = [&](JClass* receiver, JMethod* resolved) -> JMethod* {
             JMethod* target = m_vm.Dispatch(m_vm.Class(receiver), resolved);

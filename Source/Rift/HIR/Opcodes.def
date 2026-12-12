@@ -57,6 +57,11 @@ X(PutField, Effect)
 X(PutStatic, Effect)
 X(ArrayStore, Effect)
 X(VecStore, Effect)
+// Unsafe memory access at an object (or null) plus a byte offset; aux holds the memory type. RawCas stores its
+// last operand when the memory holds the one before it and yields whether it did.
+X(RawLoad, Read)
+X(RawStore, Effect)
+X(RawCas, Effect)
 
 X(New, Alloc)
 X(NewArray, Alloc)

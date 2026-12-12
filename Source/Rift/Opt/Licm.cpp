@@ -113,6 +113,8 @@ private:
                 case Op::TryJump:
                     s.exceptionEdges = true;
                     break;
+                case Op::RawStore:
+                case Op::RawCas:
                 case Op::ClassInit:
                 case Op::MonitorEnter:
                 case Op::MonitorExit:
