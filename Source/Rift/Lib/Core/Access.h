@@ -72,6 +72,12 @@ RIFT_INLINE u8 StrCoder(Object* s) { return Field<u8>(s, L().strCoder); }
 RIFT_INLINE i32 StrLength(Object* s) { return Len(StrValue(s)) >> StrCoder(s); }
 bool IsString(Object* o);
 
+// Class.getName() of a class: dotted, arrays in descriptor form.
+std::string ExternalName(const RClass* c);
+// The Java name of a primitive element type, e.g. "int".
+std::string_view PrimitiveName(BasicType t);
+bool IsAssignable(VmThread& t, RClass* from, RClass* to);
+
 // Allocation. Every allocation may collect: callers re-derive interior pointers from object references afterwards.
 
 Array* NewPrimitiveArray(VmThread& t, BasicType type, i32 length);

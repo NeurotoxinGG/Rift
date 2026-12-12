@@ -43,6 +43,30 @@ void InitLayout() {
 
 bool IsString(Object* o) { return o && o->klass == Runtime::CurrentThread->vm->wk.string; }
 
+std::string ExternalName(const RClass* c) {
+    std::string n(c->Name());
+    for (char& ch : n)
+        if (ch == '/')
+            ch = '.';
+    return n;
+}
+
+std::string_view PrimitiveName(BasicType t) {
+    switch (t) {
+    case BasicType::Boolean: return "boolean";
+    case BasicType::Byte: return "byte";
+    case BasicType::Char: return "char";
+    case BasicType::Short: return "short";
+    case BasicType::Int: return "int";
+    case BasicType::Long: return "long";
+    case BasicType::Float: return "float";
+    case BasicType::Double: return "double";
+    default: return "object";
+    }
+}
+
+bool IsAssignable(VmThread& t, RClass* from, RClass* to) { return from == to || t.vm->IsAssignable(from, to); }
+
 Array* NewPrimitiveArray(VmThread& t, BasicType type, i32 length) {
     Vm& vm = *t.vm;
     RClass* c = type == BasicType::Byte   ? vm.wk.byteArray

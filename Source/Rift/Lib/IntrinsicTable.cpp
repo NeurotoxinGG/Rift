@@ -9,7 +9,8 @@ namespace Rift::Lib {
 std::span<const LibIntrinsic> LibIntrinsics() {
     static const std::vector<LibIntrinsic> all = [] {
         std::vector<LibIntrinsic> v;
-        for (auto area : {StringIntrinsics, StringLatin1Intrinsics, StringUtf16Intrinsics}) {
+        for (auto area : {StringIntrinsics, StringLatin1Intrinsics, StringUtf16Intrinsics, SystemIntrinsics,
+                          ArraysIntrinsics, ArraysSupportIntrinsics}) {
             std::span<const LibIntrinsic> s = area();
             v.insert(v.end(), s.begin(), s.end());
         }
