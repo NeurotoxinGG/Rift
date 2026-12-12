@@ -326,7 +326,7 @@ struct InflateStream::Tables {
     HuffmanTable dist;
 };
 
-InflateStream::InflateStream(bool zlib) : zlibMode(zlib), m_state(zlib ? ZHeader : BlockHeader), m_tables(new Tables) {}
+InflateStream::InflateStream(bool zlib) : zlibMode(zlib), m_state(zlib ? ZHeader : BlockHeader), m_tables(nullptr) {}
 
 InflateStream::~InflateStream() { delete m_tables; }
 
@@ -470,6 +470,8 @@ void InflateStream::FastCodes() {
 usize InflateStream::Feed(std::span<const u8> in, Status& status) {
     m_next = in.data();
     m_avail = in.size();
+    if (!m_tables)
+        m_tables = new Tables;
     HuffmanTable& lit = m_tables->lit;
     HuffmanTable& dist = m_tables->dist;
     bool going = true;
@@ -706,7 +708,16 @@ usize InflateStream::Feed(std::span<const u8> in, Status& status) {
     return in.size() - m_avail;
 }
 
-void InflateStream::Take(usize n) { m_taken += n; }
+// A finished stream gives its window and tables back: Inflaters are often dropped without end().
+void InflateStream::Take(usize n) {
+    m_taken += n;
+    if (Finished()) {
+        std::vector<u8>().swap(m_win);
+        m_len = m_taken = 0;
+        delete m_tables;
+        m_tables = nullptr;
+    }
+}
 
 InflateResult Inflate(std::span<const u8> in, u8* out, usize outSize) {
     Decoder d(in, out, outSize);

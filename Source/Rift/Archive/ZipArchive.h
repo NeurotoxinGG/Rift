@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Rift/Support/MappedFile.h"
 #include "Rift/Support/Types.h"
 
 #include <span>
@@ -29,9 +30,12 @@ public:
     const std::string& Error() const { return m_error; }
 
 private:
+    bool Index();
     bool ParseDirectory();
 
-    std::vector<u8> m_data;
+    std::vector<u8> m_owned;
+    MappedFile m_file;
+    std::span<const u8> m_data;
     std::vector<ZipEntry> m_entries;
     std::string m_error;
 };

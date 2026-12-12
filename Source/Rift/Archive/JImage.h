@@ -1,7 +1,9 @@
 #pragma once
 
+#include "Rift/Support/MappedFile.h"
 #include "Rift/Support/Types.h"
 
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -30,7 +32,8 @@ private:
 
     std::string_view String(u32 offset) const;
 
-    std::vector<u8> m_data;
+    MappedFile m_file;
+    std::span<const u8> m_data;
     usize m_indexSize = 0;
     usize m_stringsOffset = 0;
     usize m_stringsSize = 0;

@@ -28,10 +28,11 @@ std::string_view JImage::String(u32 offset) const {
 }
 
 bool JImage::Open(const std::string& path) {
-    if (!ReadFile(path, m_data)) {
+    if (!m_file.Open(path)) {
         m_error = "cannot read " + path;
         return false;
     }
+    m_data = m_file.Bytes();
     if (m_data.size() < 28 || Le4(m_data.data()) != Magic) {
         m_error = "not a jimage: " + path;
         return false;

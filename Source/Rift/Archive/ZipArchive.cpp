@@ -48,16 +48,22 @@ u32 Crc32(const u8* p, usize n, u32 crc) {
 }
 
 bool ZipArchive::Open(const std::string& path) {
-    std::vector<u8> data;
-    if (!ReadFile(path, data)) {
+    if (!m_file.Open(path)) {
         m_error = "cannot read " + path;
         return false;
     }
-    return OpenMemory(std::move(data));
+    m_owned.clear();
+    m_data = m_file.Bytes();
+    return Index();
 }
 
 bool ZipArchive::OpenMemory(std::vector<u8> data) {
-    m_data = std::move(data);
+    m_owned = std::move(data);
+    m_data = m_owned;
+    return Index();
+}
+
+bool ZipArchive::Index() {
     m_entries.clear();
     if (!ParseDirectory())
         return false;
