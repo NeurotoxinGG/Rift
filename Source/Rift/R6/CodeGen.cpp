@@ -173,6 +173,30 @@ void Gen::Order() {
     for (BlockId b : post)
         if (!F.B(b).cold)
             m_order.push_back(b);
+    // Loop rotation: a header that ends in a branch moves after its last latch, so each iteration runs a single
+    // conditional branch at the bottom instead of a jump back to a test at the top.
+    std::vector<u32> pos(F.BlockCount(), ~0u);
+    for (u32 i = 0; i < m_order.size(); ++i)
+        pos[m_order[i]] = i;
+    std::vector<u8> moved(F.BlockCount(), 0);
+    for (u32 i = u32(m_order.size()); i-- > 0;) {
+        BlockId l = m_order[i];
+        ValueId term = F.Terminator(l);
+        if (term == None || F.I(term).op != Op::Jump)
+            continue;
+        BlockId h = F.B(l).succs[0].target;
+        if (h == 0 || pos[h] == ~0u || pos[h] >= pos[l] || moved[h])
+            continue;
+        ValueId ht = F.Terminator(h);
+        if (ht == None || F.I(ht).op != Op::Branch)
+            continue;
+        moved[h] = 1;
+        m_order.erase(m_order.begin() + pos[h]);
+        m_order.insert(m_order.begin() + pos[l], h); // l shifted down by one, so h lands right after it
+        for (u32 k = 0; k < m_order.size(); ++k)
+            pos[m_order[k]] = k;
+        i = pos[l];
+    }
     for (BlockId b : post)
         if (F.B(b).cold)
             m_order.push_back(b);
@@ -264,6 +288,12 @@ void Gen::Liveness() {
             for (u64 bits = liveOut[usize(b) * words + w]; bits; bits &= bits - 1) {
                 ValueId v = w * 64 + u32(std::countr_zero(bits));
                 m_end[v] = std::max(m_end[v], m_blockEnd[b] + 1);
+            }
+        // Blocks may be laid out before the definitions they use (rotated loops): cover them from their start.
+        for (u32 w = 0; w < words; ++w)
+            for (u64 bits = liveIn[usize(b) * words + w]; bits; bits &= bits - 1) {
+                ValueId v = w * 64 + u32(std::countr_zero(bits));
+                m_start[v] = std::min(m_start[v], m_blockStart[b]);
             }
         for (ValueId v : blk.insts)
             for (u32 i = 0; i < F.OperandCount(v); ++i) {
@@ -1043,29 +1073,38 @@ void Gen::EmitTerminator(BlockId b, ValueId v, BlockId next) {
             A.TestRI(false, GprOf(c, Scratch0), 1);
             cc = Cc::NE;
         }
-        const Succ& t = blk.succs[0];
-        const Succ& f = blk.succs[1];
-        Label tl = t.argCount ? A.NewLabel() : m_labels[t.target];
+        // Jump on the condition to one successor and fall into the other, preferring to fall into the next block.
+        u32 js = 0, fs = 1;
+        if (blk.succs[0].target == next && blk.succs[1].target != next) {
+            std::swap(js, fs);
+            if (feq || fne) {
+                std::swap(feq, fne);
+                cc = feq ? Cc::E : Cc::NE;
+            } else {
+                cc = Invert(cc);
+            }
+        }
+        const Succ& j = blk.succs[js];
+        const Succ& f = blk.succs[fs];
+        Label jl = j.argCount ? A.NewLabel() : m_labels[j.target];
         if (feq) {
-            Label fl = f.argCount ? A.NewLabel() : m_labels[f.target];
             Label skip = A.NewLabel();
             A.Jcc(Cc::P, skip);
-            A.Jcc(Cc::E, tl);
+            A.Jcc(Cc::E, jl);
             A.Bind(skip);
-            (void)fl;
         } else if (fne) {
-            A.Jcc(Cc::P, tl);
-            A.Jcc(Cc::NE, tl);
+            A.Jcc(Cc::P, jl);
+            A.Jcc(Cc::NE, jl);
         } else {
-            A.Jcc(cc, tl);
+            A.Jcc(cc, jl);
         }
-        EmitEdge(b, 1);
-        if (f.target != next || t.argCount)
+        EmitEdge(b, fs);
+        if (f.target != next || j.argCount)
             A.Jmp(m_labels[f.target]);
-        if (t.argCount) {
-            A.Bind(tl);
-            EmitEdge(b, 0);
-            A.Jmp(m_labels[t.target]);
+        if (j.argCount) {
+            A.Bind(jl);
+            EmitEdge(b, js);
+            A.Jmp(m_labels[j.target]);
         }
         break;
     }

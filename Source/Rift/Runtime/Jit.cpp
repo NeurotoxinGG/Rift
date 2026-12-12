@@ -1155,11 +1155,12 @@ bool Lowering::Run(std::string& error) {
     for (H::BlockId hb : rpo) {
         m_hb = hb;
         m_cur = m_head[hb];
-        bool header = false;
-        for (const H::PredEdge& p : G.B(hb).preds)
-            if (rpoIndex[p.block] != NoIndex && rpoIndex[p.block] >= rpoIndex[hb])
-                header = true;
-        if (header)
+        // Poll the lock at the top of every block with a back edge, before any compare its branch may fuse with.
+        bool latch = false;
+        for (const H::Edge& e : G.B(hb).succs)
+            if (rpoIndex[e.target] != NoIndex && rpoIndex[e.target] <= rpoIndex[hb])
+                latch = true;
+        if (latch)
             Poll();
         H::ValueId term = G.Terminator(hb);
         if (term == NoIndex) {
