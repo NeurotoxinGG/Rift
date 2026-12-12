@@ -30,7 +30,29 @@ struct Node {
 // Sets larger than this collapse to every instantiated subtype of the node's declared type.
 constexpr usize SaturationLimit = 40;
 
-enum class SiteKind : u8 { Virtual, ArrayLoad, ArrayStore, UnsafeLoad, UnsafeStore, ArrayCopy };
+enum class SiteKind : u8 {
+    Virtual,
+    ArrayLoad,
+    ArrayStore,
+    UnsafeLoad,
+    UnsafeStore,
+    ArrayCopy,
+    GetClass,
+    Reflect,
+    Group,
+    ConeArrays
+};
+
+// Class objects are tracked as abstract values: this bit marks the id of the class they mirror.
+constexpr u32 ClassObjectBit = 0x80000000u;
+
+enum class ReflectApi : u8 { Methods, PublicMethods, Constructors, NewInstance, Fields };
+
+bool IsInternalReflectionCaller(std::string_view owner) {
+    return owner == "java/lang/Class" || owner.starts_with("java/lang/reflect/") ||
+           owner.starts_with("jdk/internal/reflect/") || owner.starts_with("java/lang/invoke/") ||
+           owner.starts_with("sun/reflect/");
+}
 
 struct Site {
     SiteKind kind;
@@ -47,12 +69,20 @@ struct CallSite {
     ValueId value;
 };
 
+// Call sites whose receiver saturated to the same cone share one dispatch computation.
+struct DispatchGroup {
+    JMethod* resolved;
+    std::vector<u32> members;
+    std::vector<JMethod*> targets;
+};
+
 bool IsRefArray(const JClass* c) { return c->IsArray() && c->component && !c->component->isPrimitive; }
 
 } // namespace
 
 struct PointsTo::State {
     explicit State(Universe& universe) : u(universe), sym(universe.Symbols()) {
+        javaLangClass = u.Lookup(u.Names().javaLangClass);
         thrown = NewNode(u.Lookup("java/lang/Throwable"));
         unsafe = NewNode(nullptr, u.Object());
     }
@@ -80,12 +110,85 @@ struct PointsTo::State {
     std::vector<std::string> errors;
     std::unordered_map<u32, std::vector<u8>> assignable;
     u32 saturated = 0;
+    JClass* javaLangClass = nullptr;
+    std::vector<u32> classObjects;
+    std::unordered_set<u32> classObjectSet;
+    std::unordered_set<u64> reflected;
+    std::unordered_map<u64, JMethod*> dispatch;
+    std::vector<DispatchGroup> groups;
+    std::unordered_map<u64, u32> groupIndex;
+    std::unordered_map<u32, std::pair<u32, u32>> coneArrays;
+    u32 reflectiveRoots = 0;
+    u32 dynamicLoads = 0;
+    u32 openReflectionSites = 0;
     u32 thrown;
     u32 unsafe;
     u64 propagations = 0;
     u32 buildFailures = 0;
 
-    JClass* ClassOf(u32 id) const { return u.Classes()[id]; }
+    JClass* ClassOf(u32 id) const { return id & ClassObjectBit ? javaLangClass : u.Classes()[id]; }
+
+    // Feeds a new instantiated type (or class object) into the cones of all its supertypes.
+    void FeedCones(JClass* k, u32 id) {
+        std::vector<JClass*> stack{k};
+        std::unordered_set<u32> seen;
+        while (!stack.empty()) {
+            JClass* c = stack.back();
+            stack.pop_back();
+            if (!c || !seen.insert(c->id).second)
+                continue;
+            if (auto it = declaredIndex.find(c->id); it != declaredIndex.end())
+                Add(it->second, std::span<const u32>(&id, 1));
+            stack.push_back(c->super);
+            for (JClass* i : c->interfaces)
+                stack.push_back(i);
+            if (c->IsArray()) {
+                if (JClass* comp = c->component; comp && !comp->isPrimitive)
+                    for (JClass* sup : ArraySupers(comp))
+                        stack.push_back(sup);
+                if (JClass* o = u.Object())
+                    stack.push_back(o);
+                if (JClass* cl = u.Lookup(u.Names().javaLangCloneable))
+                    stack.push_back(cl);
+                if (JClass* se = u.Lookup(u.Names().javaIoSerializable))
+                    stack.push_back(se);
+            }
+        }
+    }
+
+    // Arrays of a component's supertypes, which an array of that component is assignable to.
+    std::vector<JClass*> ArraySupers(JClass* comp) {
+        std::vector<JClass*> out;
+        std::vector<JClass*> stack{comp};
+        std::unordered_set<u32> seen;
+        while (!stack.empty()) {
+            JClass* c = stack.back();
+            stack.pop_back();
+            if (!c || !seen.insert(c->id).second)
+                continue;
+            if (c != comp)
+                out.push_back(u.ArrayOf(c));
+            if (c->IsArray() && c->component && !c->component->isPrimitive)
+                for (JClass* sup : ArraySupers(c->component))
+                    out.push_back(u.ArrayOf(sup));
+            stack.push_back(c->super);
+            for (JClass* i : c->interfaces)
+                stack.push_back(i);
+        }
+        return out;
+    }
+
+    void AddClassObject(u32 n, JClass* mirrored) {
+        if (!mirrored || n == NoIndex)
+            return;
+        u32 id = mirrored->id | ClassObjectBit;
+        if (classObjectSet.insert(id).second) {
+            Instantiate(javaLangClass);
+            classObjects.push_back(id);
+            FeedCones(javaLangClass, id);
+        }
+        Add(n, std::span<const u32>(&id, 1));
+    }
 
     u32 NewNode(JClass* filter, JClass* declaredType = nullptr) {
         nodes.emplace_back();
@@ -127,6 +230,25 @@ struct PointsTo::State {
     void Add(u32 n, std::span<const u32> types) {
         if (n == NoIndex || types.empty() || nodes[n].cone != NoIndex)
             return;
+        if (types.size() == 1) {
+            Node& node = nodes[n];
+            u32 t = types[0];
+            auto pos = std::lower_bound(node.types.begin(), node.types.end(), t);
+            if (pos != node.types.end() && *pos == t)
+                return;
+            if (node.filter && !Assignable(ClassOf(t), node.filter))
+                return;
+            Node& nn = nodes[n];
+            nn.types.insert(std::lower_bound(nn.types.begin(), nn.types.end(), t), t);
+            nn.pending.insert(std::lower_bound(nn.pending.begin(), nn.pending.end(), t), t);
+            if (!nn.queued) {
+                nn.queued = true;
+                work.push_back(n);
+            }
+            if (nn.types.size() > SaturationLimit && !nn.isCone)
+                Saturate(n);
+            return;
+        }
         std::vector<u32> fresh;
         {
             const Node& node = nodes[n];
@@ -175,9 +297,77 @@ struct PointsTo::State {
         }
     }
 
+    void LinkMember(u32 call, JMethod* target) {
+        CallSite& cs = calls[call];
+        if (std::find(cs.targets.begin(), cs.targets.end(), target) != cs.targets.end())
+            return;
+        cs.targets.push_back(target);
+        std::vector<u32> args = cs.args;
+        u32 result = cs.result;
+        LinkDirect(target, args, result, false, nullptr);
+    }
+
+    std::pair<u32, u32> ConeArrays(u32 cone) {
+        auto it = coneArrays.find(cone);
+        if (it != coneArrays.end())
+            return it->second;
+        u32 load = NewNode(nullptr, u.Object()), store = NewNode(nullptr, u.Object());
+        coneArrays.emplace(cone, std::pair{load, store});
+        u32 site = NewSite(SiteKind::ConeArrays, load, store);
+        nodes[cone].observers.push_back(site);
+        std::vector<u32> copy = nodes[cone].types;
+        HandleSite(site, cone, copy);
+        return {load, store};
+    }
+
+    bool ObserveCone(u32 cone, u32 siteIndex) {
+        Site site = sites[siteIndex];
+        switch (site.kind) {
+        case SiteKind::Virtual: {
+            JMethod* resolved = calls[site.a].resolved;
+            u64 key = u64(cone) << 32 | resolved->id;
+            auto [it, inserted] = groupIndex.try_emplace(key, u32(groups.size()));
+            u32 g = it->second;
+            if (inserted) {
+                groups.push_back({resolved, {}, {}});
+                u32 gs = NewSite(SiteKind::Group, g);
+                nodes[cone].observers.push_back(gs);
+                std::vector<u32> copy = nodes[cone].types;
+                HandleSite(gs, cone, copy);
+            }
+            groups[g].members.push_back(site.a);
+            std::vector<JMethod*> targets = groups[g].targets;
+            for (JMethod* t : targets)
+                LinkMember(site.a, t);
+            return true;
+        }
+        case SiteKind::Reflect:
+            ++openReflectionSites;
+            return true;
+        case SiteKind::ArrayLoad:
+            AddEdge(ConeArrays(cone).first, site.a);
+            return true;
+        case SiteKind::ArrayStore:
+            AddEdge(site.a, ConeArrays(cone).second);
+            return true;
+        case SiteKind::UnsafeLoad:
+            AddEdge(ConeArrays(cone).first, site.a);
+            AddEdge(unsafe, site.a);
+            return true;
+        case SiteKind::UnsafeStore:
+            AddEdge(site.a, ConeArrays(cone).second);
+            AddEdge(site.a, unsafe);
+            return true;
+        default:
+            return false;
+        }
+    }
+
     void Observe(u32 node, u32 site) {
         node = Rep(node);
         if (node == NoIndex)
+            return;
+        if (nodes[node].isCone && ObserveCone(node, site))
             return;
         nodes[node].observers.push_back(site);
         if (!nodes[node].types.empty()) {
@@ -225,6 +415,8 @@ struct PointsTo::State {
         for (JClass* k : instantiatedList)
             if (Assignable(k, c))
                 types.push_back(k->id);
+        if (javaLangClass && Assignable(javaLangClass, c))
+            types.insert(types.end(), classObjects.begin(), classObjects.end());
         std::sort(types.begin(), types.end());
         Add(n, types);
         return n;
@@ -253,9 +445,7 @@ struct PointsTo::State {
         instantiated[c->id] = 1;
         instantiatedList.push_back(c);
         Initialize(c);
-        for (auto [d, n] : std::vector(declared))
-            if (Assignable(c, d))
-                AddOne(n, c);
+        FeedCones(c, c->id);
         if (!c->IsArray() && c != u.Object()) {
             JMethod* base = u.Object()->DeclaredMethod(sym.Intern("finalize"), sym.Intern("()V"));
             JMethod* fin = base ? u.LookupVirtual(c, base) : nullptr;
@@ -311,7 +501,10 @@ struct PointsTo::State {
             JClass* k = ClassOf(t);
             switch (site.kind) {
             case SiteKind::Virtual: {
-                JMethod* target = u.LookupVirtual(k, calls[site.a].resolved);
+                JMethod* resolved = calls[site.a].resolved;
+                if (!(t & ClassObjectBit) && !resolved->owner->IsInterface() && !Assignable(k, resolved->owner))
+                    break;
+                JMethod* target = Dispatch(k, resolved);
                 if (!target || target->IsAbstract())
                     break;
                 CallSite& cs = calls[site.a];
@@ -335,6 +528,33 @@ struct PointsTo::State {
             case SiteKind::UnsafeStore:
                 AddEdge(site.a, IsRefArray(k) ? ElemNode(k) : unsafe);
                 break;
+            case SiteKind::Group: {
+                DispatchGroup& grp = groups[site.a];
+                if (!(t & ClassObjectBit) && !grp.resolved->owner->IsInterface() && !Assignable(k, grp.resolved->owner))
+                    break;
+                JMethod* target = Dispatch(k, grp.resolved);
+                if (!target || target->IsAbstract() ||
+                    std::find(grp.targets.begin(), grp.targets.end(), target) != grp.targets.end())
+                    break;
+                groups[site.a].targets.push_back(target);
+                std::vector<u32> members = groups[site.a].members;
+                for (u32 c : members)
+                    LinkMember(c, target);
+                break;
+            }
+            case SiteKind::ConeArrays:
+                if (IsRefArray(k)) {
+                    AddEdge(ElemNode(k), site.a);
+                    AddEdge(site.b, ElemNode(k));
+                }
+                break;
+            case SiteKind::GetClass:
+                AddClassObject(site.a, t & ClassObjectBit ? javaLangClass : k);
+                break;
+            case SiteKind::Reflect:
+                if (t & ClassObjectBit)
+                    Reflect(u.Classes()[t & ~ClassObjectBit], ReflectApi(site.a), Symbol{site.b});
+                break;
             case SiteKind::ArrayCopy: {
                 if (!IsRefArray(k))
                     break;
@@ -351,10 +571,123 @@ struct PointsTo::State {
         }
     }
 
+    JMethod* Dispatch(JClass* k, JMethod* resolved) {
+        auto [it, inserted] = dispatch.try_emplace(u64(k->id) << 32 | resolved->id, nullptr);
+        if (inserted)
+            it->second = u.LookupVirtual(k, resolved);
+        return it->second;
+    }
+
+    void ReflectiveRoot(JMethod* m) {
+        if (m->IsAbstract())
+            return;
+        ++reflectiveRoots;
+        ReachableMethod* rm = Reach(m);
+        usize i = 0;
+        if (!m->IsStatic())
+            AddEdge(Declared(m->owner), rm->params[i++]);
+        MethodDescIterator it(sym.Str(m->desc));
+        TypeDesc t;
+        for (; it.Next(t); ++i)
+            if (IsReference(t.type))
+                AddEdge(Declared(u.FromDescriptor(t.text)), rm->params[i]);
+    }
+
+    void Reflect(JClass* c, ReflectApi api, Symbol name) {
+        if (!c || c->IsArray() || c->isPrimitive)
+            return;
+        if (!reflected.insert(u64(c->id) << 32 | u64(name.id) << 3 | u64(api)).second)
+            return;
+        Symbol init = u.Names().init;
+        switch (api) {
+        case ReflectApi::NewInstance:
+        case ReflectApi::Constructors:
+            if (!c->IsAbstract() && !c->IsInterface())
+                Instantiate(c);
+            for (JMethod& m : c->methods)
+                if (m.name == init && (api == ReflectApi::Constructors || m.desc == sym.Intern("()V")))
+                    ReflectiveRoot(&m);
+            break;
+        case ReflectApi::Methods:
+        case ReflectApi::PublicMethods:
+            for (JClass* k = c; k; k = api == ReflectApi::PublicMethods ? k->super : nullptr) {
+                for (JMethod& m : k->methods)
+                    if ((!name.id || m.name == name) && m.name != init && m.name != u.Names().clinit)
+                        ReflectiveRoot(&m);
+                if (api == ReflectApi::PublicMethods)
+                    for (JClass* i : k->interfaces)
+                        Reflect(i, api, name);
+            }
+            Initialize(c);
+            break;
+        case ReflectApi::Fields:
+            for (JClass* k = c; k; k = k->super)
+                for (JField& f : k->fields)
+                    if (!name.id || f.name == name)
+                        if (unsafeFields.insert(f.id).second) {
+                            u32 n = FieldNode(&f);
+                            AddEdge(n, unsafe);
+                            AddEdge(unsafe, n);
+                        }
+            Initialize(c);
+            break;
+        }
+    }
+
+    void ReflectionCall(JMethod* target, const Graph& G, ValueId v, const std::vector<u32>& args, u32 result,
+                        JMethod* caller) {
+        if (target->owner != javaLangClass || IsInternalReflectionCaller(sym.Str(caller->owner->name)))
+            return;
+        std::string_view name = sym.Str(target->name);
+        auto constString = [&](u32 operand) -> Symbol {
+            if (operand >= G.V(v).operandCount)
+                return {};
+            const Value& a = G.V(G.Operand(v, operand));
+            return a.op == Op::ConstString ? Symbol{u32(a.aux)} : Symbol{};
+        };
+        if (name == "forName") {
+            Symbol cls = constString(0);
+            if (!cls.id) {
+                ++dynamicLoads;
+                return;
+            }
+            std::string internal(sym.Str(cls));
+            std::replace(internal.begin(), internal.end(), '.', '/');
+            if (JClass* c = u.Lookup(internal)) {
+                Initialize(c);
+                AddClassObject(result, c);
+            }
+            return;
+        }
+        ReflectApi api;
+        Symbol member{};
+        if (name == "getMethod" || name == "getMethods")
+            api = ReflectApi::PublicMethods, member = name == "getMethod" ? constString(1) : Symbol{};
+        else if (name == "getDeclaredMethod" || name == "getDeclaredMethods")
+            api = ReflectApi::Methods, member = name == "getDeclaredMethod" ? constString(1) : Symbol{};
+        else if (name == "getConstructor" || name == "getDeclaredConstructor" || name == "getConstructors" ||
+                 name == "getDeclaredConstructors")
+            api = ReflectApi::Constructors;
+        else if (name == "newInstance")
+            api = ReflectApi::NewInstance;
+        else if (name == "getField" || name == "getDeclaredField")
+            api = ReflectApi::Fields, member = constString(1);
+        else if (name == "getFields" || name == "getDeclaredFields")
+            api = ReflectApi::Fields;
+        else
+            return;
+        if (!args.empty())
+            Observe(args[0], NewSite(SiteKind::Reflect, u32(api), member.id));
+    }
+
     void ApplyNative(JMethod* m, const std::vector<u32>& args, u32 result) {
         if (nativeSet.insert(m).second)
             natives.push_back(m);
         std::string_view owner = sym.Str(m->owner->name), name = sym.Str(m->name), desc = sym.Str(m->desc);
+        if (name == "getClass" && owner == "java/lang/Object") {
+            Observe(args[0], NewSite(SiteKind::GetClass, result));
+            return;
+        }
         if (name == "clone" && owner == "java/lang/Object") {
             AddEdge(args[0], result);
             return;
@@ -491,10 +824,7 @@ void PointsTo::State::Process(ReachableMethod& rm) {
                 }
                 break;
             case Op::ConstClass:
-                if (JClass* c = u.Lookup(u.Names().javaLangClass)) {
-                    Instantiate(c);
-                    AddOne(n, c);
-                }
+                AddClassObject(n, x.Ptr<JClass>());
                 break;
             case Op::ConstMethodType:
                 AddEdge(Declared(u.Lookup("java/lang/invoke/MethodType")), n);
@@ -569,6 +899,7 @@ void PointsTo::State::Process(ReachableMethod& rm) {
                     if (cls && field.id)
                         MarkUnsafeField(cls, field);
                 }
+                ReflectionCall(target, G, v, args, result, m);
                 if (x.op == Op::InvokeHandle) {
                     bool varHandle = target->owner->name == u.Names().javaLangInvokeVarHandle;
                     u32 obj = NoIndex;
@@ -644,7 +975,8 @@ void PointsTo::State::Run(const std::function<void(const PointsToStats&)>& progr
             for (usize i = 0; i < nodes[n].observers.size(); ++i)
                 HandleSite(nodes[n].observers[i], n, delta);
         }
-        if (progress && (++tick & 4095) == 0)
+        ++tick;
+        if (progress && (tick & 4095) == 0)
             progress(Stats());
     }
 }
@@ -663,6 +995,10 @@ PointsToStats PointsTo::State::Stats() const {
         s.typeEntries += n.types.size();
     s.propagations = propagations;
     s.saturated = saturated;
+    s.reflectiveRoots = reflectiveRoots;
+    s.dynamicLoads = dynamicLoads;
+    s.openReflectionSites = openReflectionSites;
+    s.classObjects = u32(classObjects.size());
     for (const CallSite& c : calls) {
         ++s.virtualSites;
         usize t = c.targets.size();

@@ -35,6 +35,10 @@ struct PointsToStats {
     u64 typeEntries = 0;
     u64 propagations = 0;
     u32 saturated = 0;
+    u32 classObjects = 0;
+    u32 reflectiveRoots = 0;
+    u32 dynamicLoads = 0;
+    u32 openReflectionSites = 0;
     u32 virtualSites = 0;
     u32 deadSites = 0;
     u32 monomorphic = 0;
