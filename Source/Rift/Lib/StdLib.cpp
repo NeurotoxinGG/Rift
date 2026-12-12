@@ -7,12 +7,15 @@
 
 namespace Rift::Lib {
 
-// RIFT_STDLIB=0 leaves every method to its Java implementation, for comparisons.
+// RIFT_STDLIB=0 leaves every method to its Java implementation, for comparisons; RIFT_STDLIB=all also registers
+// the table-only entries, to test them against the JDK.
 void RegisterStdLib(Runtime::Natives& n) {
-    if (const char* e = std::getenv("RIFT_STDLIB"); e && std::string_view(e) == "0")
+    const char* env = std::getenv("RIFT_STDLIB");
+    std::string_view mode = env ? env : "";
+    if (mode == "0")
         return;
     for (const LibIntrinsic& e : LibIntrinsics())
-        if (!(e.flags & TableOnly))
+        if (!(e.flags & TableOnly) || mode == "all")
             n.Register(e.owner, e.name, e.desc, e.native);
 }
 
