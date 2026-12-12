@@ -5,6 +5,7 @@
 #include "Rift/Opt/Inline.h"
 #include "Rift/Opt/Pipeline.h"
 #include "Rift/R6/CodeGen.h"
+#include "Rift/Runtime/Heap.h"
 #include "Rift/Runtime/Interpreter.h"
 #include "Rift/Runtime/Natives.h"
 
@@ -15,6 +16,7 @@
 #include <cstdlib>
 #include <deque>
 #include <format>
+#include <functional>
 #include <unordered_map>
 
 #define WIN32_LEAN_AND_MEAN
@@ -360,6 +362,7 @@ private:
     bool Intrinsic(H::ValueId v, JMethod* m, MV& r);
     bool LowerTerminator(H::BlockId hb, H::ValueId v);
     void Poll();
+    MV Allocate(MV bytes, RClass* klass, MV length, const std::function<MV()>& slow);
 
     Vm& m_vm;
     VmThread& m_t;
@@ -502,6 +505,40 @@ M::ValueId Lowering::StoreArgs(H::ValueId v, u32 first) {
         St(M::Mem::U64, m_argArea, 8 * i64(i - first), To64(G.V(o).type, Get(o)));
     }
     return m_argArea;
+}
+
+// Bump-allocates bytes (an I64, a multiple of 8) inline, falling back to slow() for refills and collections.
+M::ValueId Lowering::Allocate(MV bytes, RClass* klass, MV length, const std::function<MV()>& slow) {
+    Heap::InlineState h = m_vm.GetHeap().Inline();
+    MB join = NewBlock(), fits = NewBlock(), fast = NewBlock(), slowB = NewBlock(true);
+    MV r = F.AddParam(join, Ty::I64);
+    MV top = Ld(M::Mem::U64, Ty::I64, K(Ptr(h.top)), 0);
+    MV newTop = E(M::Op::Add, Ty::I64, {top, bytes});
+    Branch(Cmp(M::Cond::Above, newTop, Ld(M::Mem::U64, Ty::I64, K(Ptr(h.end)), 0)), slowB, fits);
+    m_cur = fits;
+    MV used = E(M::Op::Add, Ty::I64, {Ld(M::Mem::U64, Ty::I64, K(Ptr(h.used)), 0), bytes});
+    Branch(Cmp(M::Cond::AboveEq, used, Ld(M::Mem::U64, Ty::I64, K(Ptr(h.nextCollection)), 0)), slowB, fast);
+    m_cur = fast;
+    St(M::Mem::U64, K(Ptr(h.top)), 0, newTop);
+    St(M::Mem::U64, K(Ptr(h.used)), 0, used);
+    MV chunk = Ld(M::Mem::U64, Ty::I64, K(Ptr(h.current)), 0);
+    MV base = Ld(M::Mem::U64, Ty::I64, chunk, Heap::ChunkBaseOffset);
+    MV starts = Ld(M::Mem::U64, Ty::I64, chunk, Heap::ChunkStartsOffset);
+    MV bit = E(M::Op::Shr, Ty::I64, {E(M::Op::Sub, Ty::I64, {top, base}), K(3)});
+    MV word = E(M::Op::Shr, Ty::I64, {bit, K(6)});
+    MV mask = E(M::Op::Shl, Ty::I64, {K(1), bit});
+    MV old = Ld(M::Mem::U64, Ty::I64, starts, 0, word, 8);
+    St(M::Mem::U64, starts, 0, E(M::Op::Or, Ty::I64, {old, mask}), word, 8);
+    St(M::Mem::U64, top, OffKlass, K(Ptr(klass)));
+    if (length != M::None)
+        St(M::Mem::U32, top, OffLength, length);
+    F.Jump(m_cur, join, {top});
+    m_cur = slowB;
+    MV s = slow();
+    CheckException();
+    F.Jump(m_cur, join, {s});
+    m_cur = join;
+    return r;
 }
 
 void Lowering::Poll() {
@@ -863,15 +900,33 @@ bool Lowering::LowerValue(H::ValueId v) {
             r = K(0);
             break;
         }
-        r = Call(Fn(&HNew), Ty::I64, {m_thread, K(Ptr(c))});
-        CheckException();
+        u32 size = (c->instanceSize + 7) & ~7u;
+        if (size >= Heap::LargeObjectSize) {
+            r = Call(Fn(&HNew), Ty::I64, {m_thread, K(Ptr(c))});
+            CheckException();
+            break;
+        }
+        r = Allocate(K(size), c, M::None, [&] { return Call(Fn(&HNew), Ty::I64, {m_thread, K(Ptr(c))}); });
         break;
     }
     case H::Op::NewArray: {
         RClass* c = m_vm.Class(x.Ptr<JClass>());
         SetSite(x.bci);
-        r = Call(Fn(&HNewArray), Ty::I64, {m_thread, K(Ptr(c)), E(M::Op::SExt32, Ty::I64, {op(0)})});
+        MV len = op(0);
+        auto slow = [&] { return Call(Fn(&HNewArray), Ty::I64, {m_thread, K(Ptr(c)), E(M::Op::SExt32, Ty::I64, {len})}); };
+        u32 maxLen = u32((Heap::LargeObjectSize - ArrayHeaderSize - 8) >> c->elemShift);
+        MB small = NewBlock(), big = NewBlock(true), done = NewBlock();
+        r = F.AddParam(done, Ty::I64);
+        Branch(Cmp(M::Cond::Above, len, K(maxLen, Ty::I32)), big, small);
+        m_cur = big;
+        MV rb = slow();
         CheckException();
+        F.Jump(m_cur, done, {rb});
+        m_cur = small;
+        MV bytes = E(M::Op::Shl, Ty::I64, {E(M::Op::ZExt32, Ty::I64, {len}), K(c->elemShift)});
+        bytes = E(M::Op::And, Ty::I64, {E(M::Op::Add, Ty::I64, {bytes, K(ArrayHeaderSize + 7)}), K(-8)});
+        F.Jump(m_cur, done, {Allocate(bytes, c, len, slow)});
+        m_cur = done;
         break;
     }
     case H::Op::NewMultiArray: {

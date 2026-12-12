@@ -19,7 +19,7 @@ namespace {
 
 constexpr usize ChunkSize = usize(8) << 20;
 constexpr usize StartWords = ChunkSize / 8 / 64;
-constexpr usize LargeObject = usize(256) << 10;
+constexpr usize LargeObject = Heap::LargeObjectSize;
 usize MinCollection = usize(64) << 20;
 
 } // namespace
@@ -85,7 +85,10 @@ Heap::Chunk* Heap::ChunkOf(const void* p) const {
     return static_cast<const u8*>(p) < c->base + ChunkSize ? c : nullptr;
 }
 
+static_assert(sizeof(void*) == 8);
+
 void Heap::SetStart(Chunk& c, const u8* p) const {
+    static_assert(offsetof(Chunk, base) == ChunkBaseOffset && offsetof(Chunk, starts) == ChunkStartsOffset);
     usize bit = usize(p - c.base) >> 3;
     c.starts[bit >> 6] |= u64(1) << (bit & 63);
 }

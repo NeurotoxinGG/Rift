@@ -19,6 +19,23 @@ void InitThreadStack(VmThread& t);
 // an object-start bitmap per chunk lets the collector walk chunks and validate conservative roots.
 class Heap {
 public:
+    static constexpr usize LargeObjectSize = usize(256) << 10;
+
+    // Addresses of the bump-allocation state, for compiled code that allocates inline. Memory between top and end
+    // is zeroed; an allocation must stay below the next collection, set its start bit and add to used.
+    struct InlineState {
+        u8** top;
+        u8** end;
+        usize* used;
+        const usize* nextCollection;
+        void** current; // Chunk*: base pointer at ChunkBaseOffset, start bitmap pointer at ChunkStartsOffset
+    };
+    static constexpr usize ChunkBaseOffset = 0;
+    static constexpr usize ChunkStartsOffset = 8;
+    InlineState Inline() {
+        return {&m_top, &m_end, &m_used, &m_nextCollection, reinterpret_cast<void**>(&m_current)};
+    }
+
     explicit Heap(Vm& vm);
     ~Heap();
 
