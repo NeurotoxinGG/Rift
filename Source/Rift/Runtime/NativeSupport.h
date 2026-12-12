@@ -26,7 +26,11 @@ inline u32 Off(VmThread& t, std::string_view cls, std::string_view field) {
         return it->second;
     Vm& vm = V(t);
     JField* f = vm.FindField(vm.U().Lookup(cls), field);
-    u32 off = f ? vm.FieldOffset(f) : 0;
+    if (!f) {
+        std::fprintf(stderr, "rift: native support needs missing field %s\n", key.c_str());
+        std::abort();
+    }
+    u32 off = vm.FieldOffset(f);
     cache.emplace(std::move(key), off);
     return off;
 }

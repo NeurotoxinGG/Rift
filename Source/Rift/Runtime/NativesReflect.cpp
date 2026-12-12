@@ -182,7 +182,7 @@ u64 GetConstantPool(VmThread& t, const u64* a) {
         return 0;
     Object* o = vm.New(t, cp);
     if (o)
-        o->At<Object*>(Off(t, "jdk/internal/reflect/ConstantPool", "constantPoolOop")) = ArgRef(a, 0);
+        o->At<RClass*>(vm.PoolSlot()) = Of(t, ArgRef(a, 0));
     return Ret(o);
 }
 
@@ -371,29 +371,53 @@ u64 ForName0(VmThread& t, const u64* a) {
 
 // jdk.internal.reflect.ConstantPool
 
-const ConstantPool* PoolOf(VmThread& t, Object* oop) {
-    RClass* c = Of(t, oop);
-    return c && c->jc->file ? &c->jc->file->pool : nullptr;
+const ConstantPool& PoolOf(VmThread& t, const u64* a) {
+    static const ConstantPool empty{};
+    RClass* c = ArgRef(a, 0)->At<RClass*>(VM(t).PoolSlot());
+    return c && c->jc && c->jc->file ? c->jc->file->pool : empty;
 }
 
-u64 CpGetSize(VmThread& t, const u64* a) { return RetInt(PoolOf(t, ArgRef(a, 1))->Count()); }
+u64 CpGetSize(VmThread& t, const u64* a) { return RetInt(PoolOf(t, a).Count()); }
 u64 CpGetUtf8At(VmThread& t, const u64* a) {
-    return Ret(Str(t, VM(t).Sym().Str(PoolOf(t, ArgRef(a, 1))->Utf8(u16(a[2])))));
+    const ConstantPool& p = PoolOf(t, a);
+    if (!p.Is(u16(a[1]), CpTag::Utf8))
+        return Throw(t, "java/lang/IllegalArgumentException", "Wrong type at constant pool index");
+    return Ret(Str(t, VM(t).Sym().Str(p.Utf8(u16(a[1])))));
 }
-u64 CpGetIntAt(VmThread& t, const u64* a) { return RetInt(PoolOf(t, ArgRef(a, 1))->Int(u16(a[2]))); }
-u64 CpGetLongAt(VmThread& t, const u64* a) { return RetLong(PoolOf(t, ArgRef(a, 1))->Long(u16(a[2]))); }
-u64 CpGetFloatAt(VmThread& t, const u64* a) {
-    return u64(std::bit_cast<u32>(PoolOf(t, ArgRef(a, 1))->Float(u16(a[2]))));
-}
-u64 CpGetDoubleAt(VmThread& t, const u64* a) { return std::bit_cast<u64>(PoolOf(t, ArgRef(a, 1))->Double(u16(a[2]))); }
+u64 CpGetIntAt(VmThread& t, const u64* a) { return RetInt(PoolOf(t, a).Int(u16(a[1]))); }
+u64 CpGetLongAt(VmThread& t, const u64* a) { return RetLong(PoolOf(t, a).Long(u16(a[1]))); }
+u64 CpGetFloatAt(VmThread& t, const u64* a) { return u64(std::bit_cast<u32>(PoolOf(t, a).Float(u16(a[1])))); }
+u64 CpGetDoubleAt(VmThread& t, const u64* a) { return std::bit_cast<u64>(PoolOf(t, a).Double(u16(a[1]))); }
 u64 CpGetStringAt(VmThread& t, const u64* a) {
-    return Ret(Str(t, VM(t).Sym().Str(PoolOf(t, ArgRef(a, 1))->String(u16(a[2])))));
+    return Ret(VM(t).Intern(t, Str(t, VM(t).Sym().Str(PoolOf(t, a).String(u16(a[1]))))));
 }
 u64 CpGetClassAt(VmThread& t, const u64* a) {
-    JClass* c = VM(t).U().Lookup(PoolOf(t, ArgRef(a, 1))->ClassName(u16(a[2])));
-    return c ? Ret(MirrorOf(t, c)) : Throw(t, "java/lang/NoClassDefFoundError");
+    Symbol name = PoolOf(t, a).ClassName(u16(a[1]));
+    std::string_view n = VM(t).Sym().Str(name);
+    RClass* c = n.starts_with('[') ? VM(t).Class(n) : nullptr;
+    if (!c)
+        if (JClass* jc = VM(t).U().Lookup(name))
+            c = VM(t).Class(jc);
+    return c ? Ret(VM(t).Mirror(t, c)) : Throw(t, "java/lang/NoClassDefFoundError", std::string(n));
 }
-u64 CpGetTagAt(VmThread& t, const u64* a) { return RetInt(i32(PoolOf(t, ArgRef(a, 1))->Tag(u16(a[2])))); }
+u64 CpGetTagAt(VmThread& t, const u64* a) { return RetInt(i32(PoolOf(t, a).Tag(u16(a[1])))); }
+u64 CpGetClassRefIndexAt(VmThread& t, const u64* a) { return RetInt(PoolOf(t, a).Lo(u16(a[1]))); }
+u64 CpGetNameAndTypeRefIndexAt(VmThread& t, const u64* a) { return RetInt(PoolOf(t, a).Hi(u16(a[1]))); }
+u64 CpGetMemberRefInfoAt(VmThread& t, const u64* a) {
+    MemberRef ref;
+    if (!PoolOf(t, a).Member(u16(a[1]), ref))
+        return Throw(t, "java/lang/IllegalArgumentException", "Wrong type at constant pool index");
+    auto& sym = VM(t).Sym();
+    return Ret(StringArray(t, {std::string(sym.Str(ref.owner)), std::string(sym.Str(ref.name)),
+                               std::string(sym.Str(ref.desc))}));
+}
+u64 CpGetNameAndTypeRefInfoAt(VmThread& t, const u64* a) {
+    Symbol name, desc;
+    if (!PoolOf(t, a).NameAndType(u16(a[1]), name, desc))
+        return Throw(t, "java/lang/IllegalArgumentException", "Wrong type at constant pool index");
+    auto& sym = VM(t).Sym();
+    return Ret(StringArray(t, {std::string(sym.Str(name)), std::string(sym.Str(desc))}));
+}
 
 // Boxing
 
@@ -834,15 +858,20 @@ void RegisterReflectNatives(Natives& n) {
     n.Register(C, "getClassAccessFlagsRaw0", "()I", GetClassAccessFlagsRaw0);
 
     constexpr std::string_view P = "jdk/internal/reflect/ConstantPool";
-    n.Register(P, "getSize0", "(Ljava/lang/Object;)I", CpGetSize);
-    n.Register(P, "getUTF8At0", "(Ljava/lang/Object;I)Ljava/lang/String;", CpGetUtf8At);
-    n.Register(P, "getIntAt0", "(Ljava/lang/Object;I)I", CpGetIntAt);
-    n.Register(P, "getLongAt0", "(Ljava/lang/Object;I)J", CpGetLongAt);
-    n.Register(P, "getFloatAt0", "(Ljava/lang/Object;I)F", CpGetFloatAt);
-    n.Register(P, "getDoubleAt0", "(Ljava/lang/Object;I)D", CpGetDoubleAt);
-    n.Register(P, "getStringAt0", "(Ljava/lang/Object;I)Ljava/lang/String;", CpGetStringAt);
-    n.Register(P, "getClassAt0", "(Ljava/lang/Object;I)Ljava/lang/Class;", CpGetClassAt);
-    n.Register(P, "getTagAt0", "(Ljava/lang/Object;I)B", CpGetTagAt);
+    n.Register(P, "getSize0", "()I", CpGetSize);
+    n.Register(P, "getUTF8At0", "(I)Ljava/lang/String;", CpGetUtf8At);
+    n.Register(P, "getIntAt0", "(I)I", CpGetIntAt);
+    n.Register(P, "getLongAt0", "(I)J", CpGetLongAt);
+    n.Register(P, "getFloatAt0", "(I)F", CpGetFloatAt);
+    n.Register(P, "getDoubleAt0", "(I)D", CpGetDoubleAt);
+    n.Register(P, "getStringAt0", "(I)Ljava/lang/String;", CpGetStringAt);
+    n.Register(P, "getClassAt0", "(I)Ljava/lang/Class;", CpGetClassAt);
+    n.Register(P, "getClassAtIfLoaded0", "(I)Ljava/lang/Class;", CpGetClassAt);
+    n.Register(P, "getTagAt0", "(I)B", CpGetTagAt);
+    n.Register(P, "getClassRefIndexAt0", "(I)I", CpGetClassRefIndexAt);
+    n.Register(P, "getNameAndTypeRefIndexAt0", "(I)I", CpGetNameAndTypeRefIndexAt);
+    n.Register(P, "getMemberRefInfoAt0", "(I)[Ljava/lang/String;", CpGetMemberRefInfoAt);
+    n.Register(P, "getNameAndTypeRefInfoAt0", "(I)[Ljava/lang/String;", CpGetNameAndTypeRefInfoAt);
 
     constexpr std::string_view A = "java/lang/reflect/Array";
     n.Register(A, "getLength", "(Ljava/lang/Object;)I", ArrayGetLength);

@@ -178,6 +178,8 @@ public:
 
     Object* Mirror(VmThread& t, RClass* c);
     RClass* FromMirror(Object* mirror);
+    // Hidden slot of jdk.internal.reflect.ConstantPool holding the RClass whose pool it exposes.
+    u32 PoolSlot() const { return m_poolSlot; }
 
     // Creates and records an exception of the named class; false is returned for convenience.
     bool Throw(VmThread& t, std::string_view className, std::string_view message = {});
@@ -263,6 +265,7 @@ private:
     std::condition_variable_any m_threadsCv;
     Object* m_systemLoader = nullptr;
     u32 m_mirrorSlot = 0;
+    u32 m_poolSlot = 0;
     u32 m_hashSeed = 0x9e3779b9;
     bool m_booted = false;
     bool m_trace = false;
