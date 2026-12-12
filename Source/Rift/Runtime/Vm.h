@@ -53,6 +53,12 @@ struct RClass {
     Object* mirror = nullptr;
     std::unordered_map<const JMethod*, JMethod*> dispatch;
     std::unordered_map<const RClass*, bool> assignable;
+    // Subtype checks: display[d] is the superclass at depth d (Object is at 0) for depths below DisplayDepth, so a
+    // class target needs one compare; lastSuper caches the last interface, array or deep class found a supertype.
+    static constexpr u32 DisplayDepth = 8;
+    u32 depth = 0;
+    RClass* display[DisplayDepth] = {};
+    RClass* lastSuper = nullptr;
 
     std::string_view Name() const;
 };
@@ -214,6 +220,11 @@ public:
     bool Initialize(VmThread& t, RClass* c);
     bool IsInstance(Object* o, RClass* c);
     bool IsAssignable(RClass* from, RClass* to);
+    // Whether subtype checks against to compare one display entry: classes that are neither arrays nor interfaces,
+    // and shallow enough.
+    static bool UsesDisplay(const RClass* to) {
+        return !to->isArray && !to->isPrimitive && to->depth < RClass::DisplayDepth && !to->jc->IsInterface();
+    }
     u32 FieldOffset(JField* f);
     u8* StaticAddress(JField* f);
     JField* FindField(JClass* c, std::string_view name, std::string_view desc = {});
@@ -314,6 +325,7 @@ private:
     friend class Natives;
     bool Boot(VmThread& t);
     bool Link(RClass* rc);
+    void SetDisplay(RClass* rc);
     void InitStatics(RClass* rc);
 
     Universe& m_u;

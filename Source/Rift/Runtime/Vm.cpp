@@ -138,6 +138,15 @@ RClass* Vm::ArrayClass(RClass* component) { return Class(m_u.ArrayOf(component->
 
 RClass* Vm::PrimitiveClass(BasicType t) { return Class(m_u.Primitive(t)); }
 
+void Vm::SetDisplay(RClass* rc) {
+    if (RClass* s = rc->super) {
+        rc->depth = s->depth + 1;
+        std::copy(std::begin(s->display), std::end(s->display), std::begin(rc->display));
+    }
+    if (rc->depth < RClass::DisplayDepth)
+        rc->display[rc->depth] = rc;
+}
+
 bool Vm::Link(RClass* rc) {
     JClass* c = rc->jc;
     if (c->isPrimitive) {
@@ -153,9 +162,11 @@ bool Vm::Link(RClass* rc) {
         rc->elemShift = ElementShift(rc->elemType);
         rc->super = Class(m_u.Object());
         rc->init = InitState::Initialized;
+        SetDisplay(rc);
         return true;
     }
     rc->super = c->super ? Class(c->super) : nullptr;
+    SetDisplay(rc);
     u32 size = rc->super ? rc->super->instanceSize : ObjectHeaderSize;
     if (rc->super)
         rc->refOffsets = rc->super->refOffsets;
@@ -304,13 +315,20 @@ bool Vm::Initialize(VmThread& t, RClass* c) {
 }
 
 bool Vm::IsAssignable(RClass* from, RClass* to) {
-    if (from == to || to == wk.object)
+    if (from == to || to == wk.object || from->lastSuper == to)
         return true;
+    if (UsesDisplay(to))
+        return from->display[to->depth] == to;
     auto it = from->assignable.find(to);
-    if (it != from->assignable.end())
-        return it->second;
-    bool r = m_u.IsAssignable(from->jc, to->jc);
-    from->assignable.emplace(to, r);
+    bool r;
+    if (it != from->assignable.end()) {
+        r = it->second;
+    } else {
+        r = m_u.IsAssignable(from->jc, to->jc);
+        from->assignable.emplace(to, r);
+    }
+    if (r)
+        from->lastSuper = to;
     return r;
 }
 

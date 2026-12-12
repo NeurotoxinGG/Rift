@@ -266,6 +266,8 @@ constexpr i64 OffKlass = offsetof(Object, klass);
 constexpr i64 OffLength = offsetof(Array, length);
 constexpr i64 OffInit = offsetof(RClass, init);
 constexpr i64 OffComponent = offsetof(RClass, component);
+constexpr i64 OffDisplay = offsetof(RClass, display);
+constexpr i64 OffLastSuper = offsetof(RClass, lastSuper);
 
 Symbol CallSiteDescriptor(JMethod* m, u32 bci) {
     const Code* c = m->info ? m->info->code : nullptr;
@@ -985,11 +987,23 @@ bool Lowering::LowerValue(H::ValueId v) {
     case H::Op::CheckCast: {
         r = op(0);
         RClass* target = m_vm.Class(x.Ptr<JClass>());
-        MB done = NewBlock(), check = NewBlock(), slow = NewBlock();
+        MB done = NewBlock(), check = NewBlock();
         Branch(Cmp(M::Cond::Eq, r, K(0)), done, check);
         m_cur = check;
         MV k = Ld(M::Mem::U64, Ty::I64, r, OffKlass);
-        Branch(Cmp(M::Cond::Eq, k, KClass(target)), done, slow);
+        if (Vm::UsesDisplay(target)) {
+            // The display entry at the target's depth is the target exactly when the cast succeeds.
+            Check("depth:" + std::string(target->Name()), target->depth);
+            MV entry = Ld(M::Mem::U64, Ty::I64, k, OffDisplay + i64(target->depth) * 8);
+            Branch(Cmp(M::Cond::Ne, entry, KClass(target)), ThrowBlock(ThrowKind::ClassCast, r, KClass(target), x.bci),
+                   done);
+            m_cur = done;
+            break;
+        }
+        MB cached = NewBlock(), slow = NewBlock();
+        Branch(Cmp(M::Cond::Eq, k, KClass(target)), done, cached);
+        m_cur = cached;
+        Branch(Cmp(M::Cond::Eq, Ld(M::Mem::U64, Ty::I64, k, OffLastSuper), KClass(target)), done, slow);
         m_cur = slow;
         MV ok = Call(Fn(&HAssignable), Ty::I64, {m_thread, k, KClass(target)});
         MV bad = Cmp(M::Cond::Eq, E(M::Op::Trunc, Ty::I32, {ok}), K(0, Ty::I32));
@@ -1038,13 +1052,24 @@ bool Lowering::LowerValue(H::ValueId v) {
     case H::Op::InstanceOf: {
         MV o = op(0);
         RClass* target = m_vm.Class(x.Ptr<JClass>());
-        MB join = NewBlock(), check = NewBlock(), slow = NewBlock();
+        MB join = NewBlock(), check = NewBlock();
         r = F.AddParam(join, Ty::I32);
         MV zero = K(0, Ty::I32), one = K(1, Ty::I32);
         F.Branch(m_cur, Cmp(M::Cond::Eq, o, K(0)), join, check, {zero}, {});
         m_cur = check;
         MV k = Ld(M::Mem::U64, Ty::I64, o, OffKlass);
-        F.Branch(m_cur, Cmp(M::Cond::Eq, k, KClass(target)), join, slow, {one}, {});
+        if (Vm::UsesDisplay(target)) {
+            Check("depth:" + std::string(target->Name()), target->depth);
+            MV entry = Ld(M::Mem::U64, Ty::I64, k, OffDisplay + i64(target->depth) * 8);
+            F.Jump(m_cur, join, {Cmp(M::Cond::Eq, entry, KClass(target))});
+            m_cur = join;
+            break;
+        }
+        MB cached = NewBlock(), slow = NewBlock();
+        F.Branch(m_cur, Cmp(M::Cond::Eq, k, KClass(target)), join, cached, {one}, {});
+        m_cur = cached;
+        F.Branch(m_cur, Cmp(M::Cond::Eq, Ld(M::Mem::U64, Ty::I64, k, OffLastSuper), KClass(target)), join, slow,
+                 {one}, {});
         m_cur = slow;
         MV res = Call(Fn(&HAssignable), Ty::I64, {m_thread, k, KClass(target)});
         F.Jump(m_cur, join, {E(M::Op::Bool, Ty::I32, {E(M::Op::Trunc, Ty::I32, {res})})});
@@ -2075,6 +2100,9 @@ bool Jit::Install(VmThread& t, const ImageMethod& im, std::string& err) {
         } else if (k.starts_with("size:")) {
             RClass* c = m_vm.Class(k.substr(5));
             actual = c ? c->instanceSize : ~0ull;
+        } else if (k.starts_with("depth:")) {
+            RClass* c = m_vm.Class(k.substr(6));
+            actual = c ? c->depth : ~0ull;
         }
         if (actual != value) {
             err = std::format("{}: layout changed for {}", im.key, key);
