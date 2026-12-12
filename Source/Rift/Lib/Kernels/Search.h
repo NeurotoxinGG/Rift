@@ -25,6 +25,9 @@ usize CountPositives(const u8* p, usize n);
 usize FirstNonLatin1(const u16* p, usize n);
 usize FirstNonAscii16(const u16* p, usize n);
 
+// Repeats the size-byte element (size 1, 2, 4 or 8) n times.
+void FillPattern(void* dst, usize n, const void* elem, usize size);
+
 // Latin-1 to UTF-16 and back. Compress stops at the first unit above 0xff and returns how many it narrowed.
 void Inflate(const u8* src, u16* dst, usize n);
 usize Compress(const u16* src, u8* dst, usize n);

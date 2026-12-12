@@ -1,5 +1,6 @@
 #include "Rift/Lib/Kernels/Search.h"
 
+#include "Rift/Lib/Kernels/SearchAvx2.h"
 #include "Rift/Lib/Platform/Simd.h"
 
 #include <cstring>
@@ -8,7 +9,22 @@ namespace Rift::Lib::Kernels {
 
 using namespace Simd;
 
+namespace {
+
+#if defined(RIFT_X64)
+const bool HasAvx2 = Cpu().avx2;
+#define RIFT_WIDE(n, bytes) ((n) >= (bytes) && HasAvx2)
+#else
+#define RIFT_WIDE(n, bytes) false
+#endif
+
+} // namespace
+
 i64 FindU8(const u8* p, usize n, u8 c) {
+#if defined(RIFT_X64)
+    if (RIFT_WIDE(n, 64))
+        return Avx2::FindU8(p, n, c);
+#endif
     if (n < 16) {
         for (usize i = 0; i < n; ++i)
             if (p[i] == c)
@@ -32,6 +48,10 @@ i64 FindU8(const u8* p, usize n, u8 c) {
 }
 
 i64 FindU16(const u16* p, usize n, u16 c) {
+#if defined(RIFT_X64)
+    if (RIFT_WIDE(n, 32))
+        return Avx2::FindU16(p, n, c);
+#endif
     if (n < 8) {
         for (usize i = 0; i < n; ++i)
             if (p[i] == c)
@@ -166,6 +186,10 @@ i64 Search16x8(const u16* hay, usize n, const u8* needle, usize m) {
 usize MismatchBytes(const void* av, const void* bv, usize n) {
     auto* a = static_cast<const u8*>(av);
     auto* b = static_cast<const u8*>(bv);
+#if defined(RIFT_X64)
+    if (RIFT_WIDE(n, 64))
+        return Avx2::MismatchBytes(a, b, n);
+#endif
     if (n >= 16) {
         usize i = 0;
         for (; i + 32 <= n; i += 32) {
@@ -250,6 +274,35 @@ usize FirstNonAscii16(const u16* p, usize n) {
         if (p[i] > 0x7f)
             return i;
     return n;
+}
+
+void FillPattern(void* dst, usize n, const void* elem, usize size) {
+    auto* d = static_cast<u8*>(dst);
+    usize bytes = n * size;
+    if (size == 1) {
+        std::memset(d, *static_cast<const u8*>(elem), bytes);
+        return;
+    }
+    if (bytes >= 16) {
+        u8 pattern[16];
+        for (usize i = 0; i < 16; i += size)
+            std::memcpy(pattern + i, elem, size);
+        V v = Load(pattern);
+        usize i = 0;
+        for (; i + 64 <= bytes; i += 64) {
+            Store(d + i, v);
+            Store(d + i + 16, v);
+            Store(d + i + 32, v);
+            Store(d + i + 48, v);
+        }
+        for (; i + 16 <= bytes; i += 16)
+            Store(d + i, v);
+        if (i < bytes)
+            Store(d + bytes - 16, v);
+        return;
+    }
+    for (usize i = 0; i < bytes; i += size)
+        std::memcpy(d + i, elem, size);
 }
 
 void Inflate(const u8* src, u16* dst, usize n) {
