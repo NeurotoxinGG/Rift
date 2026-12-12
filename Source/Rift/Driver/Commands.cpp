@@ -411,7 +411,8 @@ void RegisterCommands(App& app) {
              .run = Analyze});
     app.Add({.name = "run",
              .summary = "Run a program on the Rift runtime",
-             .options = WithClassPath({}),
+             .options = WithClassPath({{.name = "define", .shortName = 'D', .kind = Cli::OptionKind::List,
+                                        .valueName = "key=value", .help = "Set a system property"}}),
              .positionals = {{.name = "main", .help = "Main class"}},
              .examples = {"rift run -cp Out/Smoke Hello",
                           "rift run @Out/mc.args net.minecraft.client.main.Main -- --version 1.8.9"},

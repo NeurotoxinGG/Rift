@@ -31,6 +31,10 @@ int Run(const Args& args) {
     }
     std::vector<std::string> programArgs(args.Rest().begin(), args.Rest().end());
     Runtime::Vm vm(universe, cp, entries);
+    for (const std::string& d : args.List("define")) {
+        usize eq = d.find('=');
+        vm.SetProperty(d.substr(0, eq), eq == std::string::npos ? "" : d.substr(eq + 1));
+    }
     return vm.Run(mainClass, programArgs);
 }
 

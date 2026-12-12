@@ -358,6 +358,10 @@ u64 VmProperties(VmThread& t, const u64*) {
         "jdk.module.illegal.native.access", "allow",
         "jdk.reflect.useNativeAccessorOnly", "true",
     };
+    for (const auto& [k, v] : vm.Properties()) {
+        kv.push_back(k);
+        kv.push_back(v);
+    }
     return Ret(StringArray(t, kv));
 }
 

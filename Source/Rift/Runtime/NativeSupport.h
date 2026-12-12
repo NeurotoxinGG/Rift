@@ -46,6 +46,18 @@ inline Array* StringArray(VmThread& t, const std::vector<std::string>& items, co
     return a;
 }
 
+inline Object* NewDirectBuffer(VmThread& t, void* address, i64 capacity) {
+    Vm& vm = V(t);
+    RClass* c = vm.Class("java/nio/DirectByteBuffer");
+    if (!vm.Initialize(t, c))
+        return nullptr;
+    RootScope roots(t);
+    Object* b = roots(vm.New(t, c));
+    vm.Call(t, vm.Method("java/nio/DirectByteBuffer", "<init>", "(JJ)V"),
+            {reinterpret_cast<u64>(b), reinterpret_cast<u64>(address), u64(capacity)});
+    return t.exception ? nullptr : b;
+}
+
 inline u64 Throw(VmThread& t, std::string_view cls, std::string_view msg = {}) {
     V(t).Throw(t, cls, msg);
     return 0;

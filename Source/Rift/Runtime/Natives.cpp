@@ -92,6 +92,10 @@ void Natives::ForEachRoot(const std::function<void(Object*&)>& f) {
         f(m_bootUnnamed);
 }
 
+void PurgeMembers(const std::function<bool(Object*)>& isLive);
+
+void Natives::AfterMark(const std::function<bool(Object*)>& isLive) { PurgeMembers(isLive); }
+
 namespace {
 
 std::string_view PackageOf(std::string_view name) {

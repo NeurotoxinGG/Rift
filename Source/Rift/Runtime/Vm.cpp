@@ -655,6 +655,7 @@ unsigned __stdcall ThreadMain(void* arg) {
     VmThread* t = start->thread;
     delete start;
     vm.Lock().lock();
+    InitThreadStack(*t);
     CurrentThread = t;
     JMethod* run = vm.Method("java/lang/Thread", "run", "()V");
     JMethod* target = vm.Dispatch(t->javaThread->klass, run);
@@ -726,6 +727,11 @@ void Vm::ForEachRoot(const std::function<void(Object*&)>& f) {
     if (m_systemLoader)
         f(m_systemLoader);
     m_natives->ForEachRoot(f);
+}
+
+void Vm::AfterMark(const std::function<bool(Object*)>& isLive) {
+    std::erase_if(m_monitors, [&](const auto& e) { return !isLive(e.first) && !e.second->owner; });
+    m_natives->AfterMark(isLive);
 }
 
 void Vm::Exit(int code) {
@@ -836,6 +842,7 @@ int Vm::Run(JClass* mainClass, const std::vector<std::string>& args) {
         m_lock.lock();
         VmThread& t = *NewThread();
         t.stack.resize(usize(4) << 20);
+        InitThreadStack(t);
         CurrentThread = &t;
         if (!Boot(t)) {
             std::fprintf(stderr, "rift: VM bootstrap failed\n");

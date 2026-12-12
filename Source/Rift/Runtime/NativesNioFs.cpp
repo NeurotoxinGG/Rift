@@ -357,6 +357,31 @@ u64 ChDuplicateHandle(VmThread& t, const u64* a) {
     return FromHandle(out);
 }
 
+u64 GetNativeMap(VmThread& t, const u64* a) {
+    static std::unordered_map<std::string, std::pair<void*, i64>> maps;
+    std::string path = Utf8(t, ArgRef(a, 0));
+    auto it = maps.find(path);
+    if (it == maps.end()) {
+        std::u16string w = Utf8ToUtf16(path);
+        HANDLE f = CreateFileW(reinterpret_cast<const wchar_t*>(w.c_str()), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f == INVALID_HANDLE_VALUE)
+            return 0;
+        LARGE_INTEGER size;
+        GetFileSizeEx(f, &size);
+        HANDLE m = CreateFileMappingW(f, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        CloseHandle(f);
+        if (!m)
+            return 0;
+        void* view = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
+        CloseHandle(m);
+        if (!view)
+            return 0;
+        it = maps.emplace(path, std::make_pair(view, i64(size.QuadPart))).first;
+    }
+    return Ret(NewDirectBuffer(t, it->second.first, it->second.second));
+}
+
 u64 ChLock0(VmThread&, const u64*) { return RetInt(0); }
 u64 ChRelease0(VmThread&, const u64*) { return 0; }
 
@@ -399,6 +424,8 @@ void RegisterNioFsNatives(Natives& n) {
     n.Register(D, "CreateHardLink0", "", CreateHardLink0);
     n.Register(D, "DeviceIoControlGetReparsePoint", "", GetReparsePoint);
     n.Register(D, "DeviceIoControlSetSparse", "", SetSparse);
+
+    n.Register("jdk/internal/jimage/NativeImageBuffer", "getNativeMap", "", GetNativeMap);
 
     constexpr std::string_view F = "sun/nio/ch/FileDispatcherImpl";
     n.Register(F, "read0", "", ChRead0);

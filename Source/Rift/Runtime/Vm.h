@@ -70,6 +70,10 @@ struct VmThread {
     u32 nativeDepth = 0;
     bool parkPermit = false;
     std::condition_variable_any parkCv;
+    // Native state captured when the thread releases the VM lock, scanned conservatively by the collector.
+    u64 savedRegs[15] = {};
+    u64 savedRsp = 0;
+    u64 stackHigh = 0;
 };
 
 // Keeps objects referenced from C++ locals alive across allocations.
@@ -87,6 +91,8 @@ private:
     usize m_mark;
 };
 
+void CaptureCurrentThread();
+
 // Global VM lock: a fair ticket lock so threads yielding at safepoints hand over in order.
 class GlobalLock {
 public:
@@ -98,6 +104,7 @@ public:
         m_queued.fetch_sub(1, std::memory_order_relaxed);
     }
     void unlock() {
+        CaptureCurrentThread();
         {
             std::lock_guard l(m_mutex);
             ++m_serving;
@@ -205,9 +212,13 @@ public:
                 f(*c);
     }
     void ForEachRoot(const std::function<void(Object*&)>& f);
+    // Drops side-table entries of objects the collector found dead.
+    void AfterMark(const std::function<bool(Object*)>& isLive);
 
     const std::vector<std::string>& ClassPathEntries() const { return m_classPath; }
     const std::vector<std::string>& Arguments() const { return m_args; }
+    void SetProperty(std::string key, std::string value) { m_properties.emplace_back(std::move(key), std::move(value)); }
+    const std::vector<std::pair<std::string, std::string>>& Properties() const { return m_properties; }
     ClassPath& GetClassPath() { return m_cp; }
     Object* SystemLoader() const { return m_systemLoader; }
     void SetSystemLoader(Object* l) { m_systemLoader = l; }
@@ -237,6 +248,7 @@ private:
     ClassPath& m_cp;
     std::vector<std::string> m_classPath;
     std::vector<std::string> m_args;
+    std::vector<std::pair<std::string, std::string>> m_properties;
     std::unique_ptr<Interpreter> m_interp;
     std::unique_ptr<Natives> m_natives;
     std::unique_ptr<Heap> m_heap;

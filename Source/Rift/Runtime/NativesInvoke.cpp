@@ -157,6 +157,11 @@ u64 Expand(VmThread&, const u64*) { return 0; }
 
 } // namespace
 
+void PurgeMembers(const std::function<bool(Object*)>& isLive) {
+    std::erase_if(FieldMembers(), [&](const auto& e) { return !isLive(e.first); });
+    std::erase_if(MethodMembers(), [&](const auto& e) { return !isLive(e.first); });
+}
+
 JMethod* ResolvedMember(Object* memberName) {
     auto it = MethodMembers().find(memberName);
     return it == MethodMembers().end() ? nullptr : it->second;

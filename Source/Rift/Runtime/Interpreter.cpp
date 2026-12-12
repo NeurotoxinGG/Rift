@@ -420,8 +420,6 @@ u64 Interpreter::Execute(VmThread& t, MethodCode& code, const u64* args, u32 arg
         if (next <= ip) {
             if (m_vm.Lock().Contended())
                 m_vm.YieldLock(t);
-            if (m_vm.GetHeap().ShouldCollect())
-                m_vm.GetHeap().Collect();
         }
         ip = next;
     };
