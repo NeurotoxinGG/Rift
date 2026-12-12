@@ -1,0 +1,6 @@
+/Build/
+/Out/
+*.class
+!/Tests/**/*.class
+.idea/
+.vs/
