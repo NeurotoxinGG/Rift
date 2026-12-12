@@ -159,39 +159,74 @@ u64 ThrowSocket(VmThread& t, int err, std::string_view what) {
     return Throw(t, cls, text.empty() ? std::format("{} failed: {}", what, err) : text);
 }
 
-bool ToSockaddr(VmThread& t, Object* inet, i32 port, sockaddr_in& sa) {
+// Fills ss for a socket of the given family: IPv4 addresses become v4-mapped on IPv6 sockets.
+bool ToSockaddr(VmThread& t, Object* inet, i32 port, bool v6, sockaddr_storage& ss, int& len) {
     Vm& vm = V(t);
-    std::memset(&sa, 0, sizeof(sa));
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons(u16(port));
+    std::memset(&ss, 0, sizeof(ss));
     auto* bytes = reinterpret_cast<Array*>(vm.Call(t, AddressGetter(vm, inet), {Ret(inet)}));
     if (t.exception || !bytes)
         return false;
     const u8* b = bytes->Elements<u8>();
+    static constexpr u8 Mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    if (v6) {
+        auto& sa = reinterpret_cast<sockaddr_in6&>(ss);
+        sa.sin6_family = AF_INET6;
+        sa.sin6_port = htons(u16(port));
+        if (bytes->length == 4) {
+            std::memcpy(sa.sin6_addr.s6_addr, Mapped, 12);
+            std::memcpy(sa.sin6_addr.s6_addr + 12, b, 4);
+        } else {
+            std::memcpy(sa.sin6_addr.s6_addr, b, 16);
+        }
+        len = sizeof(sockaddr_in6);
+        return true;
+    }
+    auto& sa = reinterpret_cast<sockaddr_in&>(ss);
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(u16(port));
+    len = sizeof(sockaddr_in);
     if (bytes->length == 4) {
         std::memcpy(&sa.sin_addr, b, 4);
         return true;
     }
-    static constexpr u8 Mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
-    static constexpr u8 Loopback6[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
     if (bytes->length == 16 && std::memcmp(b, Mapped, 12) == 0) {
         std::memcpy(&sa.sin_addr, b + 12, 4);
         return true;
     }
-    if (bytes->length == 16 && std::memcmp(b, Loopback6, 16) == 0) {
-        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        return true;
-    }
-    Throw(t, "java/net/SocketException", "IPv6 is not available");
+    Throw(t, "java/net/SocketException", "Protocol family unavailable");
     return false;
+}
+
+// Converts a socket address to an InetAddress, turning v4-mapped IPv6 addresses back into IPv4 ones.
+Object* AddressOf(VmThread& t, const sockaddr_storage& ss) {
+    if (ss.ss_family == AF_INET6) {
+        const auto& sa6 = reinterpret_cast<const sockaddr_in6&>(ss);
+        if (IN6_IS_ADDR_V4MAPPED(&sa6.sin6_addr)) {
+            sockaddr_in sa{};
+            sa.sin_family = AF_INET;
+            sa.sin_port = sa6.sin6_port;
+            std::memcpy(&sa.sin_addr, sa6.sin6_addr.s6_addr + 12, 4);
+            return NewAddress(t, nullptr, reinterpret_cast<const sockaddr*>(&sa));
+        }
+    }
+    return NewAddress(t, nullptr, reinterpret_cast<const sockaddr*>(&ss));
+}
+
+u16 PortOf(const sockaddr_storage& ss) {
+    return ntohs(ss.ss_family == AF_INET6 ? reinterpret_cast<const sockaddr_in6&>(ss).sin6_port
+                                          : reinterpret_cast<const sockaddr_in&>(ss).sin_port);
 }
 
 u64 NetSocket(VmThread& t, const u64* a) {
     StartWinsock();
-    bool stream = a[1] & 1, reuse = a[2] & 1;
-    SOCKET s = WSASocketW(AF_INET, stream ? SOCK_STREAM : SOCK_DGRAM, 0, nullptr, 0, WSA_FLAG_NO_HANDLE_INHERIT);
+    bool v6 = a[0] & 1, stream = a[1] & 1, reuse = a[2] & 1;
+    SOCKET s = WSASocketW(v6 ? AF_INET6 : AF_INET, stream ? SOCK_STREAM : SOCK_DGRAM, 0, nullptr, 0, WSA_FLAG_NO_HANDLE_INHERIT);
     if (s == INVALID_SOCKET)
         return ThrowSocket(t, WSAGetLastError(), "socket");
+    if (v6) {
+        DWORD off = 0;
+        setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&off), sizeof(off));
+    }
     if (reuse) {
         BOOL on = TRUE;
         setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&on), sizeof(on));
@@ -201,11 +236,11 @@ u64 NetSocket(VmThread& t, const u64* a) {
 
 u64 NetBind(VmThread& t, const u64* a) {
     SOCKET s = SockOf(t, ArgRef(a, 0));
-    sockaddr_in sa;
-    if (!ToSockaddr(t, ArgRef(a, 3), ArgInt(a, 4), sa))
+    sockaddr_storage sa;
+    int len;
+    if (!ToSockaddr(t, ArgRef(a, 3), ArgInt(a, 4), a[1] & 1, sa, len))
         return 0;
-
-    if (bind(s, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) != 0) {
+    if (bind(s, reinterpret_cast<sockaddr*>(&sa), len) != 0) {
         return ThrowSocket(t, WSAGetLastError(), "bind");
     }
     return 0;
@@ -219,13 +254,14 @@ u64 NetListen(VmThread& t, const u64* a) {
 
 u64 NetConnect(VmThread& t, const u64* a) {
     SOCKET s = SockOf(t, ArgRef(a, 1));
-    sockaddr_in sa;
-    if (!ToSockaddr(t, ArgRef(a, 2), ArgInt(a, 3), sa))
+    sockaddr_storage sa;
+    int len;
+    if (!ToSockaddr(t, ArgRef(a, 2), ArgInt(a, 3), a[0] & 1, sa, len))
         return 0;
     int r, err = 0;
     {
         Blocking b(V(t).Lock());
-        r = connect(s, reinterpret_cast<sockaddr*>(&sa), sizeof(sa));
+        r = connect(s, reinterpret_cast<sockaddr*>(&sa), len);
         if (r != 0)
             err = WSAGetLastError();
     }
@@ -236,10 +272,10 @@ u64 NetConnect(VmThread& t, const u64* a) {
     return ThrowSocket(t, err, "connect");
 }
 
-Object* NewSocketAddress(VmThread& t, const sockaddr_in& sa) {
+Object* NewSocketAddress(VmThread& t, const sockaddr_storage& sa) {
     Vm& vm = V(t);
     RootScope roots(t);
-    Object* inet = roots(NewAddress(t, nullptr, reinterpret_cast<const sockaddr*>(&sa)));
+    Object* inet = roots(AddressOf(t, sa));
     if (!inet)
         return nullptr;
     RClass* c = vm.Class("java/net/InetSocketAddress");
@@ -249,13 +285,13 @@ Object* NewSocketAddress(VmThread& t, const sockaddr_in& sa) {
     if (!o)
         return nullptr;
     vm.Call(t, vm.Method("java/net/InetSocketAddress", "<init>", "(Ljava/net/InetAddress;I)V"),
-            {Ret(o), Ret(inet), u64(ntohs(sa.sin_port))});
+            {Ret(o), Ret(inet), u64(PortOf(sa))});
     return t.exception ? nullptr : o;
 }
 
 u64 NetAccept(VmThread& t, const u64* a) {
     SOCKET s = SockOf(t, ArgRef(a, 0));
-    sockaddr_in sa{};
+    sockaddr_storage sa{};
     int len = sizeof(sa);
     SOCKET c;
     int err = 0;
@@ -282,7 +318,7 @@ u64 NetShutdown(VmThread& t, const u64* a) {
     return 0;
 }
 
-bool SockName(VmThread& t, const u64* a, bool peer, sockaddr_in& sa) {
+bool SockName(VmThread& t, const u64* a, bool peer, sockaddr_storage& sa) {
     int len = sizeof(sa);
     SOCKET s = SockOf(t, ArgRef(a, 0));
     int r = peer ? getpeername(s, reinterpret_cast<sockaddr*>(&sa), &len)
@@ -295,20 +331,20 @@ bool SockName(VmThread& t, const u64* a, bool peer, sockaddr_in& sa) {
 }
 
 u64 NetLocalPort(VmThread& t, const u64* a) {
-    sockaddr_in sa{};
-    return SockName(t, a, false, sa) ? RetInt(ntohs(sa.sin_port)) : 0;
+    sockaddr_storage sa{};
+    return SockName(t, a, false, sa) ? RetInt(PortOf(sa)) : 0;
 }
 u64 NetRemotePort(VmThread& t, const u64* a) {
-    sockaddr_in sa{};
-    return SockName(t, a, true, sa) ? RetInt(ntohs(sa.sin_port)) : 0;
+    sockaddr_storage sa{};
+    return SockName(t, a, true, sa) ? RetInt(PortOf(sa)) : 0;
 }
 u64 NetLocalAddress(VmThread& t, const u64* a) {
-    sockaddr_in sa{};
-    return SockName(t, a, false, sa) ? Ret(NewAddress(t, nullptr, reinterpret_cast<sockaddr*>(&sa))) : 0;
+    sockaddr_storage sa{};
+    return SockName(t, a, false, sa) ? Ret(AddressOf(t, sa)) : 0;
 }
 u64 NetRemoteAddress(VmThread& t, const u64* a) {
-    sockaddr_in sa{};
-    return SockName(t, a, true, sa) ? Ret(NewAddress(t, nullptr, reinterpret_cast<sockaddr*>(&sa))) : 0;
+    sockaddr_storage sa{};
+    return SockName(t, a, true, sa) ? Ret(AddressOf(t, sa)) : 0;
 }
 
 u64 NetGetOption(VmThread& t, const u64* a) {
@@ -815,11 +851,11 @@ void RegisterNetNatives(Natives& n) {
     }
     n.Register("java/net/Inet4AddressImpl", "lookupAllHostAddr", "", Lookup4);
     constexpr std::string_view Ch = "sun/nio/ch/Net";
-    n.Register(Ch, "isIPv6Available0", "()Z", False);
+    n.Register(Ch, "isIPv6Available0", "()Z", True);
     n.Register(Ch, "isReusePortAvailable0", "()Z", False);
     n.Register(Ch, "isExclusiveBindAvailable", "()I", MinusOne);
     n.Register(Ch, "shouldShutdownWriteBeforeClose0", "()Z", False);
-    n.Register(Ch, "shouldSetBothIPv4AndIPv6Options0", "()Z", False);
+    n.Register(Ch, "shouldSetBothIPv4AndIPv6Options0", "()Z", True);
     n.Register(Ch, "canIPv6SocketJoinIPv4Group0", "()Z", False);
     n.Register(Ch, "canJoin6WithIPv4Group0", "()Z", False);
     n.Register(Ch, "canUseIPv6OptionsWithIPv4LocalAddress0", "()Z", False);
