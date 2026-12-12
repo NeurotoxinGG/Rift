@@ -1,0 +1,266 @@
+#include "Rift/Opt/RangeChecks.h"
+
+#include "Rift/Analysis/Dominators.h"
+#include "Rift/HIR/Graph.h"
+#include "Rift/Universe/Universe.h"
+
+#include <algorithm>
+#include <map>
+#include <tuple>
+
+namespace Rift::Opt {
+
+using namespace HIR;
+
+namespace {
+
+class MemoryOptimizer {
+public:
+    explicit MemoryOptimizer(Graph& g) : G(g), m_dom(g), m_loops(g, m_dom) {}
+
+    MemoryStats Run();
+
+private:
+    ValueId Strip(ValueId v) const {
+        while (G.V(v).op == Op::NullCheck || G.V(v).op == Op::BoundsCheck)
+            v = G.Operand(v, G.V(v).op == Op::NullCheck ? 0 : 1);
+        return v;
+    }
+    bool ConstI32(ValueId v, i32& out) const {
+        if (G.V(v).op != Op::Const || G.V(v).type != Type::I32)
+            return false;
+        out = i32(u32(G.V(v).aux));
+        return true;
+    }
+    bool NonNegative(ValueId v) const;
+    bool WithinLength(ValueId bound, ValueId arr) const;
+    bool CountsUpFromNonNegative(ValueId p) const;
+    bool InLoop(const Analysis::Loop& loop, BlockId b) const {
+        return std::find(loop.blocks.begin(), loop.blocks.end(), b) != loop.blocks.end();
+    }
+    bool Guarded(ValueId idx, BlockId at, ValueId arr, bool needNonNegative) const;
+    void EliminateBoundsChecks();
+    void ForwardLoads(BlockId b);
+
+    Graph& G;
+    Analysis::Dominators m_dom;
+    Analysis::LoopInfo m_loops;
+    MemoryStats m_stats;
+};
+
+bool MemoryOptimizer::NonNegative(ValueId v) const {
+    i32 c;
+    if (ConstI32(v, c))
+        return c >= 0;
+    switch (G.V(v).op) {
+    case Op::ArrayLength:
+    case Op::BoundsCheck:
+        return true;
+    case Op::And:
+        return (ConstI32(G.Operand(v, 1), c) && c >= 0) || (ConstI32(G.Operand(v, 0), c) && c >= 0);
+    case Op::UShr:
+        return ConstI32(G.Operand(v, 1), c) && (c & 31) != 0;
+    default:
+        return false;
+    }
+}
+
+// True when bound <= arr.length.
+bool MemoryOptimizer::WithinLength(ValueId bound, ValueId arr) const {
+    arr = Strip(arr);
+    if (G.V(bound).op == Op::ArrayLength && Strip(G.Operand(bound, 0)) == arr)
+        return true;
+    if (G.V(arr).op == Op::NewArray) {
+        ValueId len = G.Operand(arr, 0);
+        if (len == bound)
+            return true;
+        i32 a, b;
+        if (ConstI32(len, a) && ConstI32(bound, b))
+            return b <= a;
+    }
+    return false;
+}
+
+// A loop header parameter that enters non-negative and only ever grows by one.
+bool MemoryOptimizer::CountsUpFromNonNegative(ValueId p) const {
+    if (G.V(p).op != Op::Param || G.V(p).type != Type::I32)
+        return false;
+    BlockId h = G.V(p).block;
+    if (!m_loops.IsHeader(h))
+        return false;
+    const Analysis::Loop& loop = m_loops.Loops()[m_loops.LoopOf(h)];
+    u32 index = u32(G.V(p).aux);
+    std::vector<ValueId> scratch;
+    for (const PredEdge& pe : G.B(h).preds) {
+        if (!m_dom.Reachable(pe.block))
+            continue;
+        ValueId arg = G.EdgeArgs(pe.block, pe.succIndex, scratch)[index];
+        if (InLoop(loop, pe.block)) {
+            const Value& x = G.V(arg);
+            i32 c;
+            bool step = x.op == Op::Add && ((G.Operand(arg, 0) == p && ConstI32(G.Operand(arg, 1), c) && c == 1) ||
+                                            (G.Operand(arg, 1) == p && ConstI32(G.Operand(arg, 0), c) && c == 1));
+            if (!step && arg != p)
+                return false;
+        } else if (!NonNegative(arg)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether a dominating branch proves idx < arr.length (and, with an unsigned compare, idx >= 0) at block 'at'.
+bool MemoryOptimizer::Guarded(ValueId idx, BlockId at, ValueId arr, bool needNonNegative) const {
+    for (BlockId d = at; d != NoIndex && d != G.Entry();) {
+        BlockId idom = m_dom.Idom(d);
+        const Block& blk = G.B(d);
+        if (blk.preds.size() == 1) {
+            const PredEdge& pe = blk.preds[0];
+            ValueId term = G.Terminator(pe.block);
+            if (term != NoIndex && G.V(term).op == Op::Branch) {
+                ValueId cond = G.Operand(term, 0);
+                const Value& c = G.V(cond);
+                if (c.op == Op::Compare && !(c.aux & CompareUnordered) && G.V(G.Operand(cond, 0)).type == Type::I32) {
+                    Cond k = CompareCond(c.aux);
+                    if (pe.succIndex != 0)
+                        k = Negate(k);
+                    ValueId a = G.Operand(cond, 0), b = G.Operand(cond, 1);
+                    if (b == idx && a != idx) {
+                        std::swap(a, b);
+                        k = Swap(k);
+                    }
+                    if (a == idx) {
+                        if (k == Cond::Below && WithinLength(b, arr))
+                            return true;
+                        if (k == Cond::Lt && !needNonNegative && WithinLength(b, arr))
+                            return true;
+                    }
+                }
+            }
+        }
+        if (idom == d)
+            break;
+        d = idom;
+    }
+    return false;
+}
+
+void MemoryOptimizer::EliminateBoundsChecks() {
+    std::vector<ValueId> checks;
+    for (BlockId b : m_dom.ReversePostOrder())
+        G.ForEachValue(b, [&](ValueId v) {
+            if (G.V(v).op == Op::BoundsCheck)
+                checks.push_back(v);
+        });
+    for (ValueId v : checks) {
+        ValueId arr = G.Operand(v, 0), idx = G.Operand(v, 1);
+        BlockId b = G.V(v).block;
+        bool safe = Guarded(idx, b, arr, true);
+        if (!safe) {
+            i32 c;
+            bool nonNeg = NonNegative(idx) || CountsUpFromNonNegative(idx) || (ConstI32(idx, c) && c >= 0);
+            safe = nonNeg && Guarded(idx, b, arr, false);
+            if (!safe && ConstI32(idx, c) && c >= 0 && G.V(Strip(arr)).op == Op::NewArray) {
+                i32 len;
+                safe = ConstI32(G.Operand(Strip(arr), 0), len) && c < len;
+            }
+        }
+        if (!safe)
+            continue;
+        G.ReplaceAllUses(v, idx);
+        G.Remove(v);
+        ++m_stats.boundsChecksRemoved;
+    }
+}
+
+void MemoryOptimizer::ForwardLoads(BlockId b) {
+    // Key: (kind, base, index or field). Kinds: 0 array element, 1 instance field, 2 static field.
+    using Key = std::tuple<u8, ValueId, u64>;
+    std::map<Key, ValueId> known;
+    auto clearKind = [&](u8 kind, u64 field) {
+        for (auto it = known.begin(); it != known.end();)
+            if (std::get<0>(it->first) == kind && (kind == 0 || std::get<2>(it->first) == field))
+                it = known.erase(it);
+            else
+                ++it;
+    };
+    auto forward = [&](ValueId load, ValueId value) {
+        if (G.V(value).type != G.V(load).type) {
+            if (!IsSubInt(G.V(load).type))
+                return false;
+            value = G.InsertBefore(load, Op::Narrow, G.V(load).type, std::span<const ValueId>(&value, 1));
+        }
+        G.ReplaceAllUses(load, value);
+        ++m_stats.loadsForwarded;
+        return true;
+    };
+    std::vector<ValueId> dead;
+    for (ValueId v = G.B(b).first; v != NoIndex; v = G.V(v).next) {
+        const Value& x = G.V(v);
+        switch (x.op) {
+        case Op::ArrayLoad:
+        case Op::GetField:
+        case Op::GetStatic: {
+            if ((x.op != Op::ArrayLoad) && x.Ptr<JField>()->IsVolatile()) {
+                known.clear();
+                break;
+            }
+            Key k = x.op == Op::ArrayLoad   ? Key{0, Strip(G.Operand(v, 0)), Strip(G.Operand(v, 1))}
+                    : x.op == Op::GetField ? Key{1, Strip(G.Operand(v, 0)), x.aux}
+                                           : Key{2, NoIndex, x.aux};
+            if (auto it = known.find(k); it != known.end() && forward(v, it->second))
+                dead.push_back(v);
+            else
+                known[k] = v;
+            break;
+        }
+        case Op::ArrayStore:
+            clearKind(0, 0);
+            known[Key{0, Strip(G.Operand(v, 0)), Strip(G.Operand(v, 1))}] = G.Operand(v, 2);
+            break;
+        case Op::PutField:
+            if (x.Ptr<JField>()->IsVolatile()) {
+                known.clear();
+                break;
+            }
+            clearKind(1, x.aux);
+            known[Key{1, Strip(G.Operand(v, 0)), x.aux}] = G.Operand(v, 1);
+            break;
+        case Op::PutStatic:
+            if (x.Ptr<JField>()->IsVolatile()) {
+                known.clear();
+                break;
+            }
+            clearKind(2, x.aux);
+            known[Key{2, NoIndex, x.aux}] = G.Operand(v, 0);
+            break;
+        case Op::New:
+        case Op::NewArray:
+        case Op::NewMultiArray:
+            break;
+        default:
+            if (HasEffect(x.op))
+                known.clear();
+            break;
+        }
+    }
+    for (ValueId v : dead)
+        G.Remove(v);
+}
+
+MemoryStats MemoryOptimizer::Run() {
+    if (!m_loops.HasIrreducible())
+        EliminateBoundsChecks();
+    for (BlockId b : m_dom.ReversePostOrder())
+        ForwardLoads(b);
+    return m_stats;
+}
+
+} // namespace
+
+MemoryStats OptimizeMemory(Graph& g) {
+    MemoryOptimizer m(g);
+    return m.Run();
+}
+
+} // namespace Rift::Opt
