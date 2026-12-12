@@ -226,6 +226,12 @@ template <typename F> i64 Fn(F* f) { return i64(reinterpret_cast<uintptr_t>(f));
     X(HInvoke) X(HInvokeVirtual) X(HInvokeHandle) X(HResolveConstant) X(HMonitorEnter) X(HMonitorExit) X(HYield)       \
     X(HFRem32) X(HFRem64) X(HRound64) X(HRound32) X(HFma64) X(HFma32)
 
+// Classes spun at run time (lambdas, method handle forms) are named by a counter, so an image cannot name them.
+bool Generated(std::string_view name) {
+    return name.find("$$Lambda") != std::string_view::npos || name.find("$$Indy$") != std::string_view::npos ||
+           name.find("LambdaForm$") != std::string_view::npos;
+}
+
 struct HelperInfo {
     const char* name;
     i64 address;
@@ -390,6 +396,8 @@ private:
         return v;
     }
     MV CallNamed(i64 fn, std::string_view sym, Ty ty, const std::vector<MV>& args) {
+        if (m_aot && Generated(sym))
+            Unrelocatable(sym);
         MV v = F.EmitN(m_cur, M::Op::Call, ty, args, fn);
         if (m_aot)
             F.I(v).sym = F.Symbol(sym);
@@ -399,6 +407,8 @@ private:
     MV KS(const void* p, std::string_view sym) {
         if (!m_aot)
             return K(Ptr(p));
+        if (Generated(sym))
+            Unrelocatable(sym);
         MV v = F.Emit(m_cur, M::Op::Sym, Ty::I64, {}, Ptr(p));
         F.I(v).sym = F.Symbol(sym);
         return v;
@@ -1790,6 +1800,10 @@ JitEntry Jit::Compile(VmThread& t, JMethod* m) {
 }
 
 bool Jit::CompileForImage(VmThread& t, JMethod* m, ImageMethod& out, std::string& err) {
+    if (Generated(m_vm.Sym().Str(m->owner->name))) {
+        err = "generated class";
+        return false;
+    }
     auto g = Optimized(m, err, true);
     if (!g)
         return false;
@@ -1851,6 +1865,8 @@ bool Jit::Resolve(VmThread& t, std::string_view sym, MethodCode* frame, u64& out
                 return out = u64(h.address), true;
         return fail();
     }
+    if (Generated(sym))
+        return fail();
     if (kind == "class") {
         RClass* c = m_vm.Class(name);
         return c ? (out = u64(Ptr(c)), true) : fail();

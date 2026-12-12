@@ -1,5 +1,9 @@
 #include "Rift/Runtime/Interpreter.h"
 
+#include <cstdio>
+
+#include <unordered_map>
+
 #include "Rift/Opt/Intrinsics.h"
 
 #include "Rift/HIR/GraphBuilder.h"
@@ -197,7 +201,9 @@ JitEntry Interpreter::Tier(VmThread& t, JMethod* m) {
     if (m->id >= Jit::TableSize)
         return nullptr;
     if (JitEntry e = m_jit->Table()[m->id])
-        return e;
+        return e; // compiled by the JIT or installed from an image
+    if (m_threshold == ~0u)
+        return nullptr;
     if (m_hotness.size() <= m->id)
         m_hotness.resize(usize(m->id) + 4096, 0);
     u32& h = m_hotness[m->id];
@@ -395,13 +401,14 @@ u64 Interpreter::Invoke(VmThread& t, JMethod* m, const u64* args, u32 argc) {
                    std::format("{}.{}", m_vm.Sym().Str(m->owner->name), m_vm.Sym().Str(m->name)));
         return 0;
     }
-    if (m_threshold != ~0u)
-        if (JitEntry e = Tier(t, m))
-            return e(&t, args);
+    if (JitEntry e = Tier(t, m))
+        return e(&t, args);
     MethodCode* code = Code(t, m);
     if (!code) {
         if (!t.exception)
-            m_vm.Throw(t, "java/lang/LinkageError", "cannot compile method");
+            m_vm.Throw(t, "java/lang/LinkageError",
+                       std::format("cannot compile {}.{}{}", m_vm.Sym().Str(m->owner->name), m_vm.Sym().Str(m->name),
+                                   m_vm.Sym().Str(m->desc)));
         return 0;
     }
     return Execute(t, *code, args, argc);
@@ -414,7 +421,49 @@ void Interpreter::ForEachFrameRoot(VmThread& t, const std::function<void(Object*
                 f(*reinterpret_cast<Object**>(&fr->slots[i]));
 }
 
+namespace {
+
+// RIFT_INTERP_PROFILE: invocation counts of interpreted methods, printed at exit.
+struct InterpProfile {
+    std::unordered_map<JMethod*, u64> counts;
+    Vm* vm = nullptr;
+    static InterpProfile* Get() {
+        static InterpProfile* p = [] {
+            if (!std::getenv("RIFT_INTERP_PROFILE"))
+                return static_cast<InterpProfile*>(nullptr);
+            auto* q = new InterpProfile();
+            std::atexit([] { Get()->Dump(); });
+            return q;
+        }();
+        return p;
+    }
+    u64 total = 0;
+    void Dump() {
+        FILE* out = std::fopen(std::getenv("RIFT_INTERP_PROFILE"), "w");
+        if (!out)
+            return;
+        std::vector<std::pair<u64, JMethod*>> top;
+        for (auto& [m, n] : counts)
+            top.push_back({n, m});
+        std::sort(top.rbegin(), top.rend());
+        for (usize i = 0; i < top.size() && i < 40; ++i)
+            std::fprintf(out, "%12llu %s.%s%s\n", (unsigned long long)top[i].first,
+                         std::string(vm->Sym().Str(top[i].second->owner->name)).c_str(),
+                         std::string(vm->Sym().Str(top[i].second->name)).c_str(),
+                         std::string(vm->Sym().Str(top[i].second->desc)).c_str());
+        std::fclose(out);
+    }
+};
+
+} // namespace
+
 u64 Interpreter::Execute(VmThread& t, MethodCode& code, const u64* args, u32 argc) {
+    if (InterpProfile* p = InterpProfile::Get()) {
+        p->vm = &m_vm;
+        ++p->counts[code.method];
+        if ((++p->total & ((1u << 22) - 1)) == 0)
+            p->Dump();
+    }
     usize base = t.sp;
     if (base + code.slotCount + 64 > t.stack.size() || ++t.nativeDepth > 4000) {
         --t.nativeDepth;
