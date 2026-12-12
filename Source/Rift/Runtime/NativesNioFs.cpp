@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "Rift/Runtime/NativeSupport.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -323,6 +324,27 @@ u64 ChSize0(VmThread& t, const u64* a) {
     return RetLong(size.QuadPart);
 }
 
+u64 ChAvailable0(VmThread& t, const u64* a) {
+    HANDLE h = FdHandle(t, ArgRef(a, 0));
+    switch (GetFileType(h)) {
+    case FILE_TYPE_DISK: {
+        LARGE_INTEGER size, pos, zero{};
+        if (!GetFileSizeEx(h, &size) || !SetFilePointerEx(h, zero, &pos, FILE_CURRENT))
+            return Throw(t, "java/io/IOException", "Available failed");
+        i64 left = size.QuadPart - pos.QuadPart;
+        return RetInt(i32(std::clamp<i64>(left, 0, INT32_MAX)));
+    }
+    case FILE_TYPE_PIPE: {
+        DWORD n = 0;
+        if (!PeekNamedPipe(h, nullptr, 0, nullptr, &n, nullptr))
+            return RetInt(0);
+        return RetInt(i32(std::min<DWORD>(n, INT32_MAX)));
+    }
+    default:
+        return RetInt(0);
+    }
+}
+
 u64 ChTruncate0(VmThread& t, const u64* a) {
     HANDLE h = FdHandle(t, ArgRef(a, 0));
     LARGE_INTEGER pos;
@@ -434,6 +456,7 @@ void RegisterNioFsNatives(Natives& n) {
     n.Register(F, "pwrite0", "", ChPwrite0);
     n.Register(F, "seek0", "", ChSeek0);
     n.Register(F, "size0", "", ChSize0);
+    n.Register(F, "available0", "", ChAvailable0);
     n.Register(F, "truncate0", "", ChTruncate0);
     n.Register(F, "force0", "", ChForce0);
     n.Register(F, "allocationGranularity0", "", ChAllocationGranularity);
