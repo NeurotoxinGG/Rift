@@ -321,6 +321,393 @@ InflateResult Decoder::Run() {
 
 } // namespace
 
+struct InflateStream::Tables {
+    HuffmanTable lit;
+    HuffmanTable dist;
+};
+
+InflateStream::InflateStream(bool zlib) : zlibMode(zlib), m_state(zlib ? ZHeader : BlockHeader), m_tables(new Tables) {}
+
+InflateStream::~InflateStream() { delete m_tables; }
+
+bool InflateStream::Pull() {
+    if (!m_avail)
+        return false;
+    m_hold |= u64(*m_next++) << m_bits;
+    m_bits += 8;
+    --m_avail;
+    return true;
+}
+
+bool InflateStream::Need(u32 n) {
+    while (m_bits < n)
+        if (!Pull())
+            return false;
+    return true;
+}
+
+u32 InflateStream::Bits(u32 n) {
+    u32 v = u32(m_hold & ((u64(1) << n) - 1));
+    m_hold >>= n;
+    m_bits -= n;
+    return v;
+}
+
+bool InflateStream::DecodeSym(const void* table, u32& sym) {
+    const auto& t = *static_cast<const HuffmanTable*>(table);
+    for (;;) {
+        u32 e = t.entries[m_hold & ((1u << t.primaryBits) - 1)];
+        if (e & SubtableFlag) {
+            u32 sub = (e >> 16) & 0xf;
+            e = t.entries[(e & 0xffff) + ((m_hold >> t.primaryBits) & ((1u << sub) - 1))];
+        }
+        u32 len = e >> 16;
+        if (len && len <= m_bits) {
+            Bits(len);
+            sym = e & 0xffff;
+            return true;
+        }
+        if (!len && m_bits >= 15) {
+            m_state = Bad;
+            return false;
+        }
+        if (!Pull())
+            return false;
+    }
+}
+
+void InflateStream::Reserve(usize n) {
+    if (m_len + n <= m_win.size())
+        return;
+    usize keep = std::min<usize>(m_taken, m_len > 32768 ? m_len - 32768 : 0);
+    if (keep >= (64u << 10)) {
+        std::memmove(m_win.data(), m_win.data() + keep, m_len - keep);
+        m_len -= keep;
+        m_taken -= keep;
+        if (m_len + n <= m_win.size())
+            return;
+    }
+    m_win.resize(std::max<usize>({m_win.size() * 2, m_len + n, 128u << 10}));
+}
+
+bool InflateStream::Copy(u32 dist, u32 len) {
+    if (dist > m_len) {
+        m_state = Bad;
+        return false;
+    }
+    Reserve(len + 8);
+    u8* dst = m_win.data() + m_len;
+    const u8* src = dst - dist;
+    if (dist >= 8) {
+        for (u32 i = 0; i < len; i += 8)
+            std::memcpy(dst + i, src + i, 8);
+    } else {
+        for (u32 i = 0; i < len; ++i)
+            dst[i] = src[i];
+    }
+    m_len += len;
+    return true;
+}
+
+// Decodes whole symbols while 16 input bytes remain, then hands the whole bytes it did not use back to the input.
+void InflateStream::FastCodes() {
+    const HuffmanTable& lit = m_tables->lit;
+    const HuffmanTable& dist = m_tables->dist;
+    auto refill = [&] {
+        u64 w;
+        std::memcpy(&w, m_next, 8);
+        m_hold |= w << m_bits;
+        u32 n = (63 - m_bits) >> 3;
+        m_next += n;
+        m_avail -= n;
+        m_bits += n * 8;
+    };
+    auto decode = [&](const HuffmanTable& t) {
+        u32 e = t.entries[m_hold & ((1u << t.primaryBits) - 1)];
+        if (e & SubtableFlag) [[unlikely]] {
+            u32 sub = (e >> 16) & 0xf;
+            e = t.entries[(e & 0xffff) + ((m_hold >> t.primaryBits) & ((1u << sub) - 1))];
+        }
+        u32 len = e >> 16;
+        m_hold >>= len;
+        m_bits -= len;
+        return len ? e & 0xffff : 0xffffu;
+    };
+    while (m_avail >= 16 && !OutputFull()) {
+        refill();
+        u32 sym = decode(lit);
+        if (sym < 256) {
+            Reserve(1);
+            m_win[m_len++] = u8(sym);
+            continue;
+        }
+        if (sym == 256) {
+            m_state = m_final ? (zlibMode ? Trailer : Done) : BlockHeader;
+            break;
+        }
+        sym -= 257;
+        if (sym >= 29) {
+            m_state = Bad;
+            break;
+        }
+        u32 length = LengthBase[sym] + Bits(LengthExtra[sym]);
+        u32 dsym = decode(dist);
+        if (dsym >= 30) {
+            m_state = Bad;
+            break;
+        }
+        refill();
+        if (!Copy(DistBase[dsym] + Bits(DistExtra[dsym]), length))
+            break;
+    }
+    u32 back = m_bits >> 3;
+    m_next -= back;
+    m_avail += back;
+    m_bits &= 7;
+    m_hold &= (u64(1) << m_bits) - 1;
+}
+
+usize InflateStream::Feed(std::span<const u8> in, Status& status) {
+    m_next = in.data();
+    m_avail = in.size();
+    HuffmanTable& lit = m_tables->lit;
+    HuffmanTable& dist = m_tables->dist;
+    bool going = true;
+    while (going && !OutputFull()) {
+        switch (m_state) {
+        case ZHeader: {
+            if (!Need(16)) {
+                going = false;
+                break;
+            }
+            u32 h = Bits(8) << 8;
+            h |= Bits(8);
+            if ((h >> 8 & 0x0f) != 8 || h % 31) {
+                m_state = Bad;
+                break;
+            }
+            if (h & 0x20) {
+                status = Status::NeedDictionary;
+                return in.size() - m_avail;
+            }
+            m_state = BlockHeader;
+            break;
+        }
+        case BlockHeader: {
+            if (!Need(3)) {
+                going = false;
+                break;
+            }
+            m_final = Bits(1);
+            u32 type = Bits(2);
+            if (type == 0) {
+                Bits(m_bits & 7);
+                m_state = StoredLen;
+            } else if (type == 1) {
+                u8 lengths[288 + 32];
+                std::memset(lengths, 8, 144);
+                std::memset(lengths + 144, 9, 112);
+                std::memset(lengths + 256, 7, 24);
+                std::memset(lengths + 280, 8, 8);
+                std::memset(lengths + 288, 5, 32);
+                lit.Build(lengths, 288, LitPrimaryBits);
+                dist.Build(lengths + 288, 32, DistPrimaryBits);
+                m_state = Lit;
+            } else if (type == 2) {
+                m_state = TableCounts;
+            } else {
+                m_state = Bad;
+            }
+            break;
+        }
+        case StoredLen: {
+            if (!Need(32)) {
+                going = false;
+                break;
+            }
+            u32 len = Bits(16);
+            u32 nlen = Bits(16);
+            if (len != (~nlen & 0xffff)) {
+                m_state = Bad;
+                break;
+            }
+            m_stored = len;
+            m_state = m_stored ? StoredCopy : (m_final ? (zlibMode ? Trailer : Done) : BlockHeader);
+            break;
+        }
+        case StoredCopy: {
+            usize n = std::min<usize>(m_stored, m_avail);
+            if (!n) {
+                going = false;
+                break;
+            }
+            n = std::min<usize>(n, 64u << 10);
+            Reserve(n);
+            std::memcpy(m_win.data() + m_len, m_next, n);
+            m_len += n;
+            m_next += n;
+            m_avail -= n;
+            m_stored -= u32(n);
+            if (!m_stored)
+                m_state = m_final ? (zlibMode ? Trailer : Done) : BlockHeader;
+            break;
+        }
+        case TableCounts: {
+            if (!Need(14)) {
+                going = false;
+                break;
+            }
+            m_hlit = Bits(5) + 257;
+            m_hdist = Bits(5) + 1;
+            m_hclen = Bits(4) + 4;
+            if (m_hlit > 286 || m_hdist > 30) {
+                m_state = Bad;
+                break;
+            }
+            std::memset(m_lens, 0, 19);
+            m_index = 0;
+            m_state = TableCl;
+            break;
+        }
+        case TableCl: {
+            while (m_index < m_hclen && Need(3))
+                m_lens[CodeLengthOrder[m_index++]] = u8(Bits(3));
+            if (m_index < m_hclen) {
+                going = false;
+                break;
+            }
+            if (!dist.Build(m_lens, 19, 7)) {
+                m_state = Bad;
+                break;
+            }
+            m_index = 0;
+            m_state = TableLens;
+            break;
+        }
+        case TableLens: {
+            u32 total = m_hlit + m_hdist;
+            while (m_index < total) {
+                // m_extra holds a repeat code whose extra bits have not arrived yet.
+                u32 sym = m_extra;
+                if (!sym) {
+                    if (!DecodeSym(&dist, sym))
+                        break;
+                    if (sym < 16) {
+                        m_lens[m_index++] = u8(sym);
+                        continue;
+                    }
+                }
+                u32 extra = sym == 16 ? 2 : sym == 17 ? 3 : 7;
+                if (!Need(extra)) {
+                    m_extra = sym;
+                    break;
+                }
+                m_extra = 0;
+                u32 repeat = (sym == 18 ? 11 : 3) + Bits(extra);
+                if ((sym == 16 && !m_index) || m_index + repeat > total) {
+                    m_state = Bad;
+                    break;
+                }
+                std::memset(m_lens + m_index, sym == 16 ? m_lens[m_index - 1] : 0, repeat);
+                m_index += repeat;
+            }
+            if (m_state == Bad)
+                break;
+            if (m_index < total) {
+                going = false;
+                break;
+            }
+            if (!m_lens[256] || !lit.Build(m_lens, m_hlit, LitPrimaryBits) ||
+                !dist.Build(m_lens + m_hlit, m_hdist, DistPrimaryBits)) {
+                m_state = Bad;
+                break;
+            }
+            m_state = Lit;
+            break;
+        }
+        case Lit: {
+            FastCodes();
+            if (m_state != Lit || OutputFull())
+                break;
+            u32 sym;
+            if (!DecodeSym(&lit, sym)) {
+                going = m_state == Bad;
+                break;
+            }
+            if (sym < 256) {
+                Reserve(1);
+                m_win[m_len++] = u8(sym);
+            } else if (sym == 256) {
+                m_state = m_final ? (zlibMode ? Trailer : Done) : BlockHeader;
+            } else if (sym - 257 >= 29) {
+                m_state = Bad;
+            } else {
+                m_sym = sym - 257;
+                m_state = LenBits;
+            }
+            break;
+        }
+        case LenBits:
+            if (!Need(LengthExtra[m_sym])) {
+                going = false;
+                break;
+            }
+            m_length = LengthBase[m_sym] + Bits(LengthExtra[m_sym]);
+            m_state = Dist;
+            break;
+        case Dist: {
+            u32 sym;
+            if (!DecodeSym(&dist, sym)) {
+                going = m_state == Bad;
+                break;
+            }
+            if (sym >= 30) {
+                m_state = Bad;
+                break;
+            }
+            m_sym = sym;
+            m_state = DistBits;
+            break;
+        }
+        case DistBits:
+            if (!Need(DistExtra[m_sym])) {
+                going = false;
+                break;
+            }
+            if (Copy(DistBase[m_sym] + Bits(DistExtra[m_sym]), m_length))
+                m_state = Lit;
+            break;
+        case Trailer:
+            Bits(m_bits & 7);
+            if (!Need(32)) {
+                going = false;
+                break;
+            }
+            m_adler = 0;
+            for (int i = 0; i < 4; ++i)
+                m_adler = m_adler << 8 | Bits(8);
+            m_state = Done;
+            break;
+        case Done:
+        case Bad:
+            going = false;
+            break;
+        }
+    }
+    // Whole bytes still held belong to the caller's input: hand them back.
+    if (m_state == Done) {
+        u32 back = m_bits >> 3;
+        m_next -= back;
+        m_avail += back;
+        m_bits = 0;
+        m_hold = 0;
+    }
+    status = m_state == Bad ? Status::Error : m_state == Done ? Status::Done : Status::Progress;
+    return in.size() - m_avail;
+}
+
+void InflateStream::Take(usize n) { m_taken += n; }
+
 InflateResult Inflate(std::span<const u8> in, u8* out, usize outSize) {
     Decoder d(in, out, outSize);
     return d.Run();

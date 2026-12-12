@@ -1,3 +1,4 @@
+#include "Rift/Archive/Deflate.h"
 #include "Rift/Archive/Inflate.h"
 #include "Rift/Runtime/NativeSupport.h"
 
@@ -6,11 +7,8 @@ namespace Rift::Runtime {
 namespace {
 
 struct InflaterState {
-    bool nowrap;
-    bool done = false;
-    std::vector<u8> in;
-    std::vector<u8> out;
-    usize outPos = 0;
+    InflateStream stream;
+    bool failed = false;
 };
 
 u32 CrcTable[256];
@@ -71,12 +69,12 @@ u64 AdlerUpdateBuffer(VmThread&, const u64* a) {
     return RetInt(i32(Adler(u32(a[0]), reinterpret_cast<const u8*>(a[1]) + ArgInt(a, 2), usize(ArgInt(a, 3)))));
 }
 
-u64 InflaterInit(VmThread&, const u64* a) { return Ret(new InflaterState{a[0] & 1 ? true : false}); }
+u64 InflaterInit(VmThread&, const u64* a) { return Ret(new InflaterState{InflateStream(!(a[0] & 1))}); }
 
 u64 InflaterReset(VmThread&, const u64* a) {
     auto* s = reinterpret_cast<InflaterState*>(a[0]);
-    bool nowrap = s->nowrap;
-    *s = InflaterState{nowrap};
+    std::destroy_at(&s->stream);
+    std::construct_at(&s->stream, s->stream.zlibMode);
     return 0;
 }
 
@@ -85,55 +83,33 @@ u64 InflaterEnd(VmThread&, const u64* a) {
     return 0;
 }
 
+// Result packing as Inflater expects: input read in bits 0-30, output written in 31-61, finished in 62.
 u64 Inflate(VmThread& t, InflaterState* s, const u8* input, i32 inputLen, u8* output, i32 outputLen) {
-    u64 inputUsed = 0;
-    if (!s->done && inputLen > 0) {
-        usize before = s->in.size();
-        s->in.insert(s->in.end(), input, input + inputLen);
-        inputUsed = u64(inputLen);
-        std::span<const u8> data(s->in);
-        usize header = 0;
-        if (!s->nowrap) {
-            if (data.size() < 2)
-                goto copy;
-            if ((data[0] & 0x0f) != 8 || ((data[0] << 8) | data[1]) % 31) {
-                Throw(t, "java/util/zip/DataFormatException", "incorrect header check");
-                return 0;
-            }
-            header = 2;
+    u64 read = 0;
+    usize written = 0;
+    for (;;) {
+        auto pending = s->stream.Pending();
+        usize n = std::min<usize>(pending.size(), usize(outputLen) - written);
+        std::memcpy(output + written, pending.data(), n);
+        s->stream.Take(n);
+        written += n;
+        if (written == usize(outputLen) || s->stream.Finished())
+            break;
+        InflateStream::Status status;
+        usize used = s->stream.Feed({input + read, usize(inputLen) - read}, status);
+        read += used;
+        if (status == InflateStream::Status::Error) {
+            Throw(t, "java/util/zip/DataFormatException", "invalid deflate stream");
+            return 0;
         }
-        {
-            usize consumed = 0;
-            InflateResult r = Rift::Inflate(data.subspan(header), s->out, consumed);
-            if (r == InflateResult::Ok) {
-                s->done = true;
-                usize end = header + consumed + (s->nowrap ? 0 : 4);
-                usize leftover = s->in.size() > end ? s->in.size() - end : 0;
-                usize fromThisCall = s->in.size() - before;
-                inputUsed = leftover >= fromThisCall ? 0 : fromThisCall - leftover;
-                s->in.clear();
-                s->in.shrink_to_fit();
-            } else if (r == InflateResult::BadData) {
-                Throw(t, "java/util/zip/DataFormatException", "invalid stored block lengths");
-                return 0;
-            } else {
-                s->out.clear();
-            }
+        if (status == InflateStream::Status::NeedDictionary) {
+            Throw(t, "java/util/zip/DataFormatException", "preset dictionaries are not supported");
+            return 0;
         }
+        if (!used && s->stream.Pending().empty())
+            break;
     }
-copy:
-    usize avail = s->done ? s->out.size() - s->outPos : 0;
-    usize n = std::min<usize>(avail, usize(outputLen));
-    if (n)
-        std::memcpy(output, s->out.data() + s->outPos, n);
-    s->outPos += n;
-    bool finished = s->done && s->outPos == s->out.size();
-    if (finished) {
-        s->out.clear();
-        s->out.shrink_to_fit();
-        s->outPos = 0;
-    }
-    return inputUsed | (u64(n) << 31) | (u64(finished) << 62);
+    return read | (u64(written) << 31) | (u64(s->stream.Finished()) << 62);
 }
 
 u64 InflateBytesBytes(VmThread& t, const u64* a) {
@@ -162,6 +138,133 @@ u64 InflateBufferBuffer(VmThread& t, const u64* a) {
 
 u64 GetAdler(VmThread&, const u64*) { return RetInt(1); }
 
+// java.util.zip.Deflater: compressed bytes are buffered until the Java side has room for them.
+struct DeflaterState {
+    DeflateEncoder enc;
+    bool nowrap;
+    bool headerDone = false;
+    bool finishing = false;
+    bool dirty = false;
+    u32 adler = 1;
+    u32 dictId = 0;
+    bool hasDict = false;
+    int level;
+    std::vector<u8> pending;
+    usize pendingPos = 0;
+};
+
+constexpr int FlushSync = 2, FlushFull = 3, FlushFinish = 4;
+
+u64 DeflaterInit(VmThread&, const u64* a) {
+    auto* s = new DeflaterState{DeflateEncoder(ArgInt(a, 0), ArgInt(a, 1)), (a[2] & 1) != 0};
+    s->level = ArgInt(a, 0);
+    return u64(s);
+}
+
+void SetDictionary(DeflaterState* s, const u8* p, i32 n) {
+    s->enc.SetDictionary({p, usize(n)});
+    s->adler = s->dictId = Adler(1, p, usize(n));
+    s->hasDict = true;
+}
+
+u64 DeflaterSetDictionary(VmThread&, const u64* a) {
+    auto* arr = static_cast<Array*>(ArgRef(a, 1));
+    SetDictionary(reinterpret_cast<DeflaterState*>(a[0]), arr->Data() + ArgInt(a, 2), ArgInt(a, 3));
+    return 0;
+}
+
+u64 DeflaterSetDictionaryBuffer(VmThread&, const u64* a) {
+    SetDictionary(reinterpret_cast<DeflaterState*>(a[0]), reinterpret_cast<const u8*>(a[1]), ArgInt(a, 2));
+    return 0;
+}
+
+u64 DeflaterGetAdler(VmThread&, const u64* a) { return RetInt(i32(reinterpret_cast<DeflaterState*>(a[0])->adler)); }
+
+u64 DeflaterReset(VmThread&, const u64* a) {
+    auto* s = reinterpret_cast<DeflaterState*>(a[0]);
+    s->enc.Reset();
+    s->headerDone = s->finishing = s->dirty = s->hasDict = false;
+    s->adler = 1;
+    s->pending.clear();
+    s->pendingPos = 0;
+    return 0;
+}
+
+u64 DeflaterEnd(VmThread&, const u64* a) {
+    delete reinterpret_cast<DeflaterState*>(a[0]);
+    return 0;
+}
+
+u64 Deflate(DeflaterState* s, const u8* in, i32 inLen, u8* out, i32 outLen, int flush, int params) {
+    if (params & 1) {
+        s->level = params >> 3;
+        s->enc.SetParams(s->level, (params >> 1) & 3);
+    }
+    if (s->pendingPos == s->pending.size()) {
+        s->pending.clear();
+        s->pendingPos = 0;
+    }
+    if (!s->nowrap && !s->headerDone) {
+        int lv = s->level < 0 ? 6 : s->level;
+        u32 header = 0x7800 | u32(lv < 2 ? 0 : lv < 6 ? 1 : lv == 6 ? 2 : 3) << 6 | (s->hasDict ? 0x20 : 0);
+        header += 31 - header % 31;
+        s->pending.push_back(u8(header >> 8));
+        s->pending.push_back(u8(header));
+        if (s->hasDict)
+            for (int i = 3; i >= 0; --i)
+                s->pending.push_back(u8(s->dictId >> (8 * i)));
+    }
+    s->headerDone = true;
+    i32 read = 0;
+    if (!s->finishing) {
+        if (inLen > 0) {
+            s->enc.Write({in, usize(inLen)}, s->pending);
+            s->adler = Adler(s->adler, in, usize(inLen));
+            s->dirty = true;
+            read = inLen;
+        }
+        if (flush == FlushFinish) {
+            s->enc.Finish(s->pending);
+            if (!s->nowrap)
+                for (int i = 3; i >= 0; --i)
+                    s->pending.push_back(u8(s->adler >> (8 * i)));
+            s->finishing = true;
+        } else if ((flush == FlushSync || flush == FlushFull) && s->dirty) {
+            s->enc.Flush(flush == FlushFull, s->pending);
+            s->dirty = false;
+        }
+    }
+    usize n = std::min<usize>(usize(outLen), s->pending.size() - s->pendingPos);
+    std::memcpy(out, s->pending.data() + s->pendingPos, n);
+    s->pendingPos += n;
+    bool finished = s->finishing && s->pendingPos == s->pending.size();
+    return u64(read) | (u64(n) << 31) | (u64(finished) << 62);
+}
+
+u64 DeflateBytesBytes(VmThread&, const u64* a) {
+    auto* in = static_cast<Array*>(ArgRef(a, 2));
+    auto* out = static_cast<Array*>(ArgRef(a, 5));
+    return Deflate(reinterpret_cast<DeflaterState*>(a[1]), in->Data() + ArgInt(a, 3), ArgInt(a, 4),
+                   out->Data() + ArgInt(a, 6), ArgInt(a, 7), ArgInt(a, 8), ArgInt(a, 9));
+}
+
+u64 DeflateBytesBuffer(VmThread&, const u64* a) {
+    auto* in = static_cast<Array*>(ArgRef(a, 2));
+    return Deflate(reinterpret_cast<DeflaterState*>(a[1]), in->Data() + ArgInt(a, 3), ArgInt(a, 4),
+                   reinterpret_cast<u8*>(a[5]), ArgInt(a, 6), ArgInt(a, 7), ArgInt(a, 8));
+}
+
+u64 DeflateBufferBytes(VmThread&, const u64* a) {
+    auto* out = static_cast<Array*>(ArgRef(a, 4));
+    return Deflate(reinterpret_cast<DeflaterState*>(a[1]), reinterpret_cast<const u8*>(a[2]), ArgInt(a, 3),
+                   out->Data() + ArgInt(a, 5), ArgInt(a, 6), ArgInt(a, 7), ArgInt(a, 8));
+}
+
+u64 DeflateBufferBuffer(VmThread&, const u64* a) {
+    return Deflate(reinterpret_cast<DeflaterState*>(a[1]), reinterpret_cast<const u8*>(a[2]), ArgInt(a, 3),
+                   reinterpret_cast<u8*>(a[4]), ArgInt(a, 5), ArgInt(a, 6), ArgInt(a, 7));
+}
+
 } // namespace
 
 void RegisterZipNatives(Natives& n) {
@@ -182,6 +285,17 @@ void RegisterZipNatives(Natives& n) {
     n.Register(I, "inflateBytesBuffer", "(J[BIIJI)J", InflateBytesBuffer);
     n.Register(I, "inflateBufferBytes", "(JJI[BII)J", InflateBufferBytes);
     n.Register(I, "inflateBufferBuffer", "(JJIJI)J", InflateBufferBuffer);
+    constexpr std::string_view D = "java/util/zip/Deflater";
+    n.Register(D, "init", "(IIZ)J", DeflaterInit);
+    n.Register(D, "setDictionary", "(J[BII)V", DeflaterSetDictionary);
+    n.Register(D, "setDictionaryBuffer", "(JJI)V", DeflaterSetDictionaryBuffer);
+    n.Register(D, "getAdler", "(J)I", DeflaterGetAdler);
+    n.Register(D, "reset", "(J)V", DeflaterReset);
+    n.Register(D, "end", "(J)V", DeflaterEnd);
+    n.Register(D, "deflateBytesBytes", "(J[BII[BIIII)J", DeflateBytesBytes);
+    n.Register(D, "deflateBytesBuffer", "(J[BIIJIII)J", DeflateBytesBuffer);
+    n.Register(D, "deflateBufferBytes", "(JJI[BIIII)J", DeflateBufferBytes);
+    n.Register(D, "deflateBufferBuffer", "(JJIJIII)J", DeflateBufferBuffer);
 }
 
 } // namespace Rift::Runtime
