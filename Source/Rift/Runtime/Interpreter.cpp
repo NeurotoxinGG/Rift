@@ -1,0 +1,815 @@
+#include "Rift/Runtime/Interpreter.h"
+
+#include "Rift/HIR/GraphBuilder.h"
+#include "Rift/Opt/Pipeline.h"
+#include "Rift/Runtime/Heap.h"
+#include "Rift/Runtime/Natives.h"
+
+#include <bit>
+#include <cmath>
+#include <cstdlib>
+#include <format>
+#include <limits>
+
+namespace Rift::Runtime {
+
+using namespace HIR;
+
+namespace {
+
+inline i32 I32(u64 v) { return i32(u32(v)); }
+inline i64 I64(u64 v) { return i64(v); }
+inline f32 F32(u64 v) { return std::bit_cast<f32>(u32(v)); }
+inline f64 F64(u64 v) { return std::bit_cast<f64>(v); }
+inline u64 OfI32(i32 v) { return u64(i64(v)); }
+inline u64 OfF32(f32 v) { return u64(std::bit_cast<u32>(v)); }
+inline u64 OfF64(f64 v) { return std::bit_cast<u64>(v); }
+inline Object* Ref(u64 v) { return reinterpret_cast<Object*>(v); }
+inline u64 OfRef(const void* p) { return reinterpret_cast<u64>(p); }
+
+// Reads a value of type t as a canonical (sign- or zero-extended) slot value.
+inline u64 Canon(Type t, u64 v) {
+    switch (t) {
+    case Type::Bool:
+        return v & 1;
+    case Type::I8:
+        return u64(i64(i8(v)));
+    case Type::U16:
+        return u64(u16(v));
+    case Type::I16:
+        return u64(i64(i16(v)));
+    case Type::I32:
+        return u64(i64(i32(v)));
+    case Type::F32:
+        return u64(u32(v));
+    default:
+        return v;
+    }
+}
+
+template <typename To, typename From> To FloatToInt(From f) {
+    if (std::isnan(f))
+        return 0;
+    if (f >= From(std::numeric_limits<To>::max()))
+        return std::numeric_limits<To>::max();
+    if (f <= From(std::numeric_limits<To>::min()))
+        return std::numeric_limits<To>::min();
+    return To(f);
+}
+
+u64 Load(Type t, const u8* p) {
+    switch (t) {
+    case Type::Bool:
+        return *p & 1;
+    case Type::I8:
+        return u64(i64(*reinterpret_cast<const i8*>(p)));
+    case Type::U16:
+        return *reinterpret_cast<const u16*>(p);
+    case Type::I16:
+        return u64(i64(*reinterpret_cast<const i16*>(p)));
+    case Type::I32:
+        return OfI32(*reinterpret_cast<const i32*>(p));
+    case Type::F32:
+        return *reinterpret_cast<const u32*>(p);
+    default:
+        return *reinterpret_cast<const u64*>(p);
+    }
+}
+
+void Store(Type t, u8* p, u64 v) {
+    switch (t) {
+    case Type::Bool:
+    case Type::I8:
+        *p = u8(v);
+        break;
+    case Type::U16:
+    case Type::I16:
+        *reinterpret_cast<u16*>(p) = u16(v);
+        break;
+    case Type::I32:
+    case Type::F32:
+        *reinterpret_cast<u32*>(p) = u32(v);
+        break;
+    default:
+        *reinterpret_cast<u64*>(p) = v;
+        break;
+    }
+}
+
+u32 TypeShift(Type t) {
+    switch (t) {
+    case Type::Bool:
+    case Type::I8:
+        return 0;
+    case Type::U16:
+    case Type::I16:
+        return 1;
+    case Type::I32:
+    case Type::F32:
+        return 2;
+    default:
+        return 3;
+    }
+}
+
+bool CompareInt(Cond c, Type t, u64 x, u64 y) {
+    bool wide = t == Type::I64;
+    i64 a = wide ? I64(x) : I64(Canon(t, x)), b = wide ? I64(y) : I64(Canon(t, y));
+    u64 ua = wide ? x : u64(u32(x)), ub = wide ? y : u64(u32(y));
+    switch (c) {
+    case Cond::Eq:
+        return a == b;
+    case Cond::Ne:
+        return a != b;
+    case Cond::Lt:
+        return a < b;
+    case Cond::Ge:
+        return a >= b;
+    case Cond::Gt:
+        return a > b;
+    case Cond::Le:
+        return a <= b;
+    case Cond::Below:
+        return ua < ub;
+    case Cond::AboveEq:
+        return ua >= ub;
+    case Cond::Above:
+        return ua > ub;
+    case Cond::BelowEq:
+        return ua <= ub;
+    }
+    return false;
+}
+
+bool CompareFloat(u64 aux, f64 a, f64 b) {
+    if (std::isnan(a) || std::isnan(b))
+        return (aux & CompareUnordered) || CompareCond(aux) == Cond::Ne;
+    switch (CompareCond(aux)) {
+    case Cond::Eq:
+        return a == b;
+    case Cond::Ne:
+        return a != b;
+    case Cond::Lt:
+        return a < b;
+    case Cond::Ge:
+        return a >= b;
+    case Cond::Gt:
+        return a > b;
+    case Cond::Le:
+        return a <= b;
+    default:
+        return false;
+    }
+}
+
+Symbol CallSiteDescriptor(JMethod* m, u32 bci) {
+    const Code* c = m->info ? m->info->code : nullptr;
+    if (!c || bci + 2 >= c->bytecode.size())
+        return m->desc;
+    u16 index = u16(c->bytecode[bci + 1] << 8 | c->bytecode[bci + 2]);
+    MemberRef ref;
+    if (!m->owner->file->pool.Member(index, ref))
+        return m->desc;
+    return ref.desc;
+}
+
+} // namespace
+
+MethodCode* Interpreter::Code(VmThread& t, JMethod* m) {
+    if (m_codes.size() <= m->id) {
+        m_codes.resize(usize(m->id) + 1, nullptr);
+        m_failed.resize(usize(m->id) + 1, 0);
+    }
+    if (MethodCode* c = m_codes[m->id])
+        return c;
+    if (m_failed[m->id])
+        return nullptr;
+    MethodCode* c = Compile(t, m);
+    if (!c)
+        m_failed[m->id] = 1;
+    else
+        m_codes[m->id] = c;
+    return c;
+}
+
+MethodCode* Interpreter::Compile(VmThread& t, JMethod* m) {
+    std::string err;
+    auto g = BuildGraph(m_vm.U(), m, {}, err);
+    if (!g) {
+        m_vm.Throw(t, "java/lang/LinkageError", err);
+        return nullptr;
+    }
+    static const bool optimize = !std::getenv("RIFT_NO_OPT");
+    if (optimize) {
+        Opt::PipelineStats st;
+        Opt::Optimize(*g, st);
+    }
+    Graph& G = *g;
+    auto* code = new MethodCode();
+    code->method = m;
+    code->slotCount = G.ValueCount();
+    code->refSlots.assign(code->slotCount, 0);
+    for (ValueId v = 0; v < G.ValueCount(); ++v)
+        code->refSlots[v] = G.V(v).type == Type::Ref;
+    code->params.assign(G.B(G.Entry()).params.begin(), G.B(G.Entry()).params.end());
+    std::vector<u32> blockStart(G.BlockCount(), NoIndex);
+    std::vector<BlockId> edgeBlocks;
+    std::vector<ValueId> scratch;
+    auto makeEdge = [&](BlockId b, u32 succ) {
+        const Edge& e = G.B(b).succs[succ];
+        EdgeInfo info{e.target, u32(code->moves.size()), 0};
+        auto args = G.EdgeArgs(b, succ, scratch);
+        const auto& params = G.B(e.target).params;
+        for (u32 i = 0; i < args.size(); ++i) {
+            if (args[i] == params[i])
+                continue;
+            code->moves.push_back(args[i]);
+            code->moves.push_back(params[i]);
+            ++info.moveCount;
+        }
+        code->edges.push_back(info);
+        edgeBlocks.push_back(e.target);
+        return u32(code->edges.size() - 1);
+    };
+    bool ok = true;
+    for (BlockId b : G.ReversePostOrder()) {
+        blockStart[b] = u32(code->insns.size());
+        ValueId term = G.Terminator(b);
+        bool tryBlock = term != NoIndex && G.V(term).op == Op::TryJump;
+        u32 handler = tryBlock ? makeEdge(b, 1) : NoIndex;
+        for (ValueId v = G.B(b).first; v != NoIndex && ok; v = G.V(v).next) {
+            const Value& x = G.V(v);
+            Insn in{};
+            in.op = x.op;
+            in.type = x.type;
+            in.dst = v;
+            in.handler = NoIndex;
+            in.bci = x.bci;
+            in.aux = x.aux;
+            in.a = x.operandCount > 0 ? G.Operand(v, 0) : NoIndex;
+            in.b = x.operandCount > 1 ? G.Operand(v, 1) : NoIndex;
+            in.c = x.operandCount > 2 ? G.Operand(v, 2) : NoIndex;
+            in.sub = x.operandCount > 0 ? G.V(G.Operand(v, 0)).type : Type::Void;
+            if (MayThrow(x.op) && tryBlock && v != term)
+                in.handler = handler;
+            switch (x.op) {
+            case Op::Const:
+                in.aux = Canon(x.type, x.aux);
+                break;
+            case Op::GetField:
+            case Op::PutField:
+                in.c = m_vm.FieldOffset(x.Ptr<JField>());
+                if (x.op == Op::PutField)
+                    in.sub = G.V(G.Operand(v, 1)).type;
+                break;
+            case Op::GetStatic:
+            case Op::PutStatic:
+                in.aux = OfRef(m_vm.StaticAddress(x.Ptr<JField>()));
+                break;
+            case Op::New:
+            case Op::NewArray:
+            case Op::NewMultiArray:
+            case Op::CheckCast:
+            case Op::InstanceOf:
+            case Op::ClassInit:
+                in.aux = OfRef(m_vm.Class(x.Ptr<JClass>()));
+                if (x.op == Op::NewMultiArray) {
+                    in.a = u32(code->operands.size());
+                    in.b = x.operandCount;
+                    for (u32 i = 0; i < x.operandCount; ++i)
+                        code->operands.push_back(G.Operand(v, i));
+                }
+                break;
+            case Op::ConstString:
+                in.aux = OfRef(m_vm.ConstantString(t, Symbol{u32(x.aux)}));
+                break;
+            case Op::ConstClass:
+                in.aux = OfRef(m_vm.Mirror(t, m_vm.Class(x.Ptr<JClass>())));
+                break;
+            case Op::InvokeStatic:
+            case Op::InvokeSpecial:
+            case Op::InvokeVirtual:
+            case Op::InvokeInterface:
+            case Op::InvokeHandle:
+            case Op::InvokeDynamic:
+                in.a = u32(code->operands.size());
+                in.b = x.operandCount;
+                for (u32 i = 0; i < x.operandCount; ++i)
+                    code->operands.push_back(G.Operand(v, i));
+                if (x.op == Op::InvokeVirtual || x.op == Op::InvokeInterface) {
+                    in.c = u32(code->caches.size());
+                    code->caches.push_back({nullptr, nullptr});
+                }
+                if (x.op == Op::InvokeHandle)
+                    in.c = CallSiteDescriptor(m, x.bci).id;
+                break;
+            case Op::Jump:
+            case Op::TryJump:
+                in.op = Op::Jump;
+                in.a = makeEdge(b, 0);
+                break;
+            case Op::Branch:
+                in.b = makeEdge(b, 0);
+                in.c = makeEdge(b, 1);
+                break;
+            case Op::Switch: {
+                auto* table = x.Ptr<SwitchTable>();
+                in.aux = code->switchKeys.size();
+                in.c = table->count;
+                code->switchKeys.insert(code->switchKeys.end(), table->keys, table->keys + table->count);
+                in.b = u32(code->edges.size());
+                for (u32 i = 0; i < G.B(b).succs.size(); ++i)
+                    makeEdge(b, i);
+                break;
+            }
+            case Op::Throw:
+                in.handler = G.B(b).succs.empty() ? NoIndex : makeEdge(b, 0);
+                break;
+            case Op::Return:
+                if (!x.operandCount)
+                    in.a = NoIndex;
+                break;
+            default:
+                break;
+            }
+            if (t.exception) {
+                ok = false;
+                break;
+            }
+            code->insns.push_back(in);
+        }
+        if (!ok)
+            break;
+    }
+    if (!ok) {
+        delete code;
+        return nullptr;
+    }
+    for (usize i = 0; i < code->edges.size(); ++i)
+        code->edges[i].target = blockStart[edgeBlocks[i]];
+    return code;
+}
+
+u64 Interpreter::Invoke(VmThread& t, JMethod* m, const u64* args, u32 argc) {
+    if (NativeFn fn = m_vm.Native().Find(m))
+        return fn(t, args);
+    if (m->IsNative())
+        return m_vm.Native().CallUnbound(t, m, args, argc);
+    if (m->IsAbstract()) {
+        m_vm.Throw(t, "java/lang/AbstractMethodError",
+                   std::format("{}.{}", m_vm.Sym().Str(m->owner->name), m_vm.Sym().Str(m->name)));
+        return 0;
+    }
+    MethodCode* code = Code(t, m);
+    if (!code) {
+        if (!t.exception)
+            m_vm.Throw(t, "java/lang/LinkageError", "cannot compile method");
+        return 0;
+    }
+    return Execute(t, *code, args, argc);
+}
+
+void Interpreter::ForEachFrameRoot(VmThread& t, const std::function<void(Object*&)>& f) {
+    for (Frame* fr = t.top; fr; fr = fr->parent)
+        for (u32 i = 0; i < fr->code->slotCount; ++i)
+            if (fr->code->refSlots[i] && fr->slots[i])
+                f(*reinterpret_cast<Object**>(&fr->slots[i]));
+}
+
+u64 Interpreter::Execute(VmThread& t, MethodCode& code, const u64* args, u32 argc) {
+    usize base = t.sp;
+    if (base + code.slotCount + 64 > t.stack.size() || ++t.nativeDepth > 4000) {
+        --t.nativeDepth;
+        m_vm.Throw(t, "java/lang/StackOverflowError");
+        return 0;
+    }
+    u64* s = t.stack.data() + base;
+    std::memset(s, 0, code.slotCount * sizeof(u64));
+    t.sp += code.slotCount;
+    Frame frame{t.top, &code, s, 0};
+    t.top = &frame;
+    for (u32 i = 0; i < code.params.size() && i < argc; ++i)
+        s[code.params[i]] = args[i];
+    const Insn* insns = code.insns.data();
+    const Insn* ip = insns;
+    u64 result = 0;
+    u64 argv[32];
+    std::vector<u64> bigArgs;
+    auto takeEdge = [&](u32 e) {
+        const EdgeInfo& E = code.edges[e];
+        const u32* mv = code.moves.data() + E.moveBegin;
+        if (E.moveCount == 1) {
+            s[mv[1]] = s[mv[0]];
+        } else if (E.moveCount) {
+            u64 tmp[64];
+            std::vector<u64> big;
+            u64* buf = E.moveCount <= 64 ? tmp : (big.resize(E.moveCount), big.data());
+            for (u32 i = 0; i < E.moveCount; ++i)
+                buf[i] = s[mv[2 * i]];
+            for (u32 i = 0; i < E.moveCount; ++i)
+                s[mv[2 * i + 1]] = buf[i];
+        }
+        const Insn* next = insns + E.target;
+        if (next <= ip) {
+            if (m_vm.Lock().Contended())
+                m_vm.YieldLock(t);
+            if (m_vm.GetHeap().ShouldCollect())
+                m_vm.GetHeap().Collect();
+        }
+        ip = next;
+    };
+#define THROW_CHECK                                                                                                    \
+    if (t.exception) {                                                                                                 \
+        if (in.handler != NoIndex) {                                                                                   \
+            takeEdge(in.handler);                                                                                      \
+            continue;                                                                                                  \
+        }                                                                                                              \
+        goto unwind;                                                                                                   \
+    }
+#define THROW_NEW(cls, msg)                                                                                            \
+    {                                                                                                                  \
+        m_vm.Throw(t, cls, msg);                                                                                       \
+        THROW_CHECK                                                                                                    \
+    }
+    for (;;) {
+        const Insn& in = *ip;
+        frame.pc = u32(ip - insns);
+        ++ip;
+        u64* d = &s[in.dst];
+        switch (in.op) {
+        case Op::Nop:
+        case Op::Param:
+            break;
+        case Op::Const:
+            *d = in.aux;
+            break;
+        case Op::ConstNull:
+            *d = 0;
+            break;
+        case Op::ConstString:
+        case Op::ConstClass:
+            *d = in.aux;
+            break;
+        case Op::ConstMethodType:
+        case Op::ConstMethodHandle:
+            *d = m_vm.Native().ResolveConstant(t, code.method, in.op, in.aux);
+            THROW_CHECK
+            break;
+        case Op::ExceptionObject:
+            *d = OfRef(t.exception);
+            t.exception = nullptr;
+            break;
+        case Op::Add:
+        case Op::Sub:
+        case Op::Mul:
+        case Op::Div:
+        case Op::Rem:
+        case Op::And:
+        case Op::Or:
+        case Op::Xor:
+        case Op::Shl:
+        case Op::Shr:
+        case Op::UShr: {
+            u64 x = s[in.a], y = s[in.b];
+            switch (in.type) {
+            case Type::I32: {
+                i32 a = I32(x), b = I32(y);
+                i32 r;
+                switch (in.op) {
+                case Op::Add: r = i32(u32(a) + u32(b)); break;
+                case Op::Sub: r = i32(u32(a) - u32(b)); break;
+                case Op::Mul: r = i32(u32(a) * u32(b)); break;
+                case Op::Div: r = b == -1 ? i32(0u - u32(a)) : b ? a / b : 0; break;
+                case Op::Rem: r = b == -1 || !b ? 0 : a % b; break;
+                case Op::And: r = a & b; break;
+                case Op::Or: r = a | b; break;
+                case Op::Xor: r = a ^ b; break;
+                case Op::Shl: r = i32(u32(a) << (b & 31)); break;
+                case Op::Shr: r = a >> (b & 31); break;
+                default: r = i32(u32(a) >> (b & 31)); break;
+                }
+                *d = OfI32(r);
+                break;
+            }
+            case Type::I64: {
+                i64 a = I64(x), b = I64(y);
+                i64 r;
+                switch (in.op) {
+                case Op::Add: r = i64(u64(a) + u64(b)); break;
+                case Op::Sub: r = i64(u64(a) - u64(b)); break;
+                case Op::Mul: r = i64(u64(a) * u64(b)); break;
+                case Op::Div: r = b == -1 ? i64(0 - u64(a)) : b ? a / b : 0; break;
+                case Op::Rem: r = b == -1 || !b ? 0 : a % b; break;
+                case Op::And: r = a & b; break;
+                case Op::Or: r = a | b; break;
+                case Op::Xor: r = a ^ b; break;
+                case Op::Shl: r = i64(u64(a) << (y & 63)); break;
+                case Op::Shr: r = a >> (y & 63); break;
+                default: r = i64(u64(a) >> (y & 63)); break;
+                }
+                *d = u64(r);
+                break;
+            }
+            case Type::F32: {
+                f32 a = F32(x), b = F32(y), r;
+                switch (in.op) {
+                case Op::Add: r = a + b; break;
+                case Op::Sub: r = a - b; break;
+                case Op::Mul: r = a * b; break;
+                case Op::Div: r = a / b; break;
+                default: r = std::fmod(a, b); break;
+                }
+                *d = OfF32(r);
+                break;
+            }
+            case Type::F64: {
+                f64 a = F64(x), b = F64(y), r;
+                switch (in.op) {
+                case Op::Add: r = a + b; break;
+                case Op::Sub: r = a - b; break;
+                case Op::Mul: r = a * b; break;
+                case Op::Div: r = a / b; break;
+                default: r = std::fmod(a, b); break;
+                }
+                *d = OfF64(r);
+                break;
+            }
+            default: {
+                u64 r;
+                switch (in.op) {
+                case Op::And: r = x & y; break;
+                case Op::Or: r = x | y; break;
+                case Op::Xor: r = x ^ y; break;
+                default: r = x + y; break;
+                }
+                *d = Canon(in.type, r);
+                break;
+            }
+            }
+            break;
+        }
+        case Op::Neg:
+            switch (in.type) {
+            case Type::I32: *d = OfI32(i32(0u - u32(s[in.a]))); break;
+            case Type::I64: *d = 0 - s[in.a]; break;
+            case Type::F32: *d = OfF32(-F32(s[in.a])); break;
+            default: *d = OfF64(-F64(s[in.a])); break;
+            }
+            break;
+        case Op::LCmp: {
+            i64 a = I64(s[in.a]), b = I64(s[in.b]);
+            *d = OfI32(a < b ? -1 : a > b);
+            break;
+        }
+        case Op::FCmpL:
+        case Op::FCmpG: {
+            f64 a = in.sub == Type::F32 ? F32(s[in.a]) : F64(s[in.a]);
+            f64 b = in.sub == Type::F32 ? F32(s[in.b]) : F64(s[in.b]);
+            *d = OfI32(std::isnan(a) || std::isnan(b) ? (in.op == Op::FCmpL ? -1 : 1) : a < b ? -1 : a > b);
+            break;
+        }
+        case Op::Compare:
+        case Op::RefCompare: {
+            bool r;
+            if (in.sub == Type::F32)
+                r = CompareFloat(in.aux, F32(s[in.a]), F32(s[in.b]));
+            else if (in.sub == Type::F64)
+                r = CompareFloat(in.aux, F64(s[in.a]), F64(s[in.b]));
+            else if (in.sub == Type::Ref)
+                r = (s[in.a] == s[in.b]) == (CompareCond(in.aux) == Cond::Eq);
+            else
+                r = CompareInt(CompareCond(in.aux), in.sub, s[in.a], s[in.b]);
+            *d = r;
+            break;
+        }
+        case Op::Convert: {
+            u64 x = s[in.a];
+            Type from = in.sub, to = in.type;
+            if (IsInt(from) && IsInt(to)) {
+                *d = Canon(to, from == Type::I64 ? x : Canon(from, x));
+            } else if (IsInt(from)) {
+                i64 v = from == Type::I64 ? I64(x) : I64(Canon(from, x));
+                *d = to == Type::F32 ? OfF32(f32(v)) : OfF64(f64(v));
+            } else {
+                f64 f = from == Type::F32 ? F32(x) : F64(x);
+                if (to == Type::I32)
+                    *d = OfI32(from == Type::F32 ? FloatToInt<i32>(F32(x)) : FloatToInt<i32>(f));
+                else if (to == Type::I64)
+                    *d = u64(from == Type::F32 ? FloatToInt<i64>(F32(x)) : FloatToInt<i64>(f));
+                else if (to == Type::F32)
+                    *d = OfF32(f32(f));
+                else
+                    *d = OfF64(f);
+            }
+            break;
+        }
+        case Op::Extend:
+            *d = Canon(in.sub, s[in.a]);
+            break;
+        case Op::Narrow:
+            *d = Canon(in.type, s[in.a]);
+            break;
+        case Op::Select:
+            *d = (s[in.a] & 1) ? s[in.b] : s[in.c];
+            break;
+        case Op::NullCheck:
+            if (!s[in.a])
+                THROW_NEW("java/lang/NullPointerException", {})
+            *d = s[in.a];
+            break;
+        case Op::BoundsCheck: {
+            auto* arr = static_cast<Array*>(Ref(s[in.a]));
+            i32 idx = I32(s[in.b]);
+            if (u32(idx) >= u32(arr->length))
+                THROW_NEW("java/lang/ArrayIndexOutOfBoundsException",
+                          std::format("Index {} out of bounds for length {}", idx, arr->length))
+            *d = OfI32(idx);
+            break;
+        }
+        case Op::DivZeroCheck:
+            if ((in.sub == Type::I64 ? s[in.a] : u64(u32(s[in.a]))) == 0)
+                THROW_NEW("java/lang/ArithmeticException", "/ by zero")
+            *d = s[in.a];
+            break;
+        case Op::NegativeSizeCheck:
+            if (I32(s[in.a]) < 0)
+                THROW_NEW("java/lang/NegativeArraySizeException", std::to_string(I32(s[in.a])))
+            *d = s[in.a];
+            break;
+        case Op::CheckCast: {
+            Object* o = Ref(s[in.a]);
+            auto* target = reinterpret_cast<RClass*>(in.aux);
+            if (o && !m_vm.IsAssignable(o->klass, target))
+                THROW_NEW("java/lang/ClassCastException",
+                          std::format("class {} cannot be cast to class {}", o->klass->Name(), target->Name()))
+            *d = s[in.a];
+            break;
+        }
+        case Op::ArrayStoreCheck: {
+            auto* arr = static_cast<Array*>(Ref(s[in.a]));
+            Object* v = Ref(s[in.b]);
+            if (v && !m_vm.IsAssignable(v->klass, arr->klass->component))
+                THROW_NEW("java/lang/ArrayStoreException", std::string(v->klass->Name()))
+            break;
+        }
+        case Op::ClassInit: {
+            auto* c = reinterpret_cast<RClass*>(in.aux);
+            if (c->init != InitState::Initialized) {
+                m_vm.Initialize(t, c);
+                THROW_CHECK
+            }
+            break;
+        }
+        case Op::InstanceOf: {
+            Object* o = Ref(s[in.a]);
+            *d = o && m_vm.IsAssignable(o->klass, reinterpret_cast<RClass*>(in.aux));
+            break;
+        }
+        case Op::ArrayLength:
+            *d = OfI32(static_cast<Array*>(Ref(s[in.a]))->length);
+            break;
+        case Op::GetField:
+            *d = Load(in.type, reinterpret_cast<u8*>(Ref(s[in.a])) + in.c);
+            break;
+        case Op::PutField:
+            Store(in.sub, reinterpret_cast<u8*>(Ref(s[in.a])) + in.c, s[in.b]);
+            break;
+        case Op::GetStatic:
+            *d = Load(in.type, reinterpret_cast<u8*>(in.aux));
+            break;
+        case Op::PutStatic:
+            Store(in.sub, reinterpret_cast<u8*>(in.aux), s[in.a]);
+            break;
+        case Op::ArrayLoad: {
+            auto* arr = static_cast<Array*>(Ref(s[in.a]));
+            *d = Load(in.type, arr->Data() + (u64(u32(s[in.b])) << TypeShift(in.type)));
+            break;
+        }
+        case Op::ArrayStore: {
+            auto* arr = static_cast<Array*>(Ref(s[in.a]));
+            Type et = Type(in.aux);
+            Store(et, arr->Data() + (u64(u32(s[in.b])) << TypeShift(et)), s[in.c]);
+            break;
+        }
+        case Op::New: {
+            auto* c = reinterpret_cast<RClass*>(in.aux);
+            if (c->jc->IsAbstract() || c->jc->IsInterface())
+                THROW_NEW("java/lang/InstantiationError", std::string(c->Name()))
+            *d = OfRef(m_vm.New(t, c));
+            THROW_CHECK
+            break;
+        }
+        case Op::NewArray:
+            *d = OfRef(m_vm.NewArray(t, reinterpret_cast<RClass*>(in.aux), I32(s[in.a])));
+            THROW_CHECK
+            break;
+        case Op::NewMultiArray: {
+            std::vector<i32> dims;
+            for (u32 i = 0; i < in.b; ++i)
+                dims.push_back(I32(s[code.operands[in.a + i]]));
+            *d = OfRef(m_vm.Native().NewMultiArray(t, reinterpret_cast<RClass*>(in.aux), dims));
+            THROW_CHECK
+            break;
+        }
+        case Op::InvokeStatic:
+        case Op::InvokeSpecial:
+        case Op::InvokeVirtual:
+        case Op::InvokeInterface:
+        case Op::InvokeHandle:
+        case Op::InvokeDynamic: {
+            u64* av = argv;
+            if (in.b > 32) {
+                bigArgs.resize(in.b);
+                av = bigArgs.data();
+            }
+            for (u32 i = 0; i < in.b; ++i)
+                av[i] = s[code.operands[in.a + i]];
+            auto* m = reinterpret_cast<JMethod*>(in.aux);
+            u64 r;
+            if (in.op == Op::InvokeVirtual || in.op == Op::InvokeInterface) {
+                Object* recv = Ref(av[0]);
+                if (!recv)
+                    THROW_NEW("java/lang/NullPointerException", {})
+                auto& cache = code.caches[in.c];
+                JMethod* target;
+                if (cache.first == recv->klass) {
+                    target = cache.second;
+                } else {
+                    target = m_vm.Dispatch(recv->klass, m);
+                    if (!target)
+                        THROW_NEW("java/lang/AbstractMethodError",
+                                  std::format("{}.{}", recv->klass->Name(), m_vm.Sym().Str(m->name)))
+                    cache = {recv->klass, target};
+                }
+                r = Invoke(t, target, av, in.b);
+            } else if (in.op == Op::InvokeHandle) {
+                r = m_vm.Native().InvokeHandle(t, m, Symbol{in.c}, av, in.b);
+            } else {
+                r = Invoke(t, m, av, in.b);
+            }
+            THROW_CHECK
+            *d = in.type == Type::Void ? 0 : Canon(in.type, r);
+            break;
+        }
+        case Op::MonitorEnter:
+            if (!s[in.a])
+                THROW_NEW("java/lang/NullPointerException", {})
+            m_vm.MonitorEnter(t, Ref(s[in.a]));
+            break;
+        case Op::MonitorExit:
+            if (!m_vm.MonitorExit(t, Ref(s[in.a])))
+                THROW_NEW("java/lang/IllegalMonitorStateException", {})
+            break;
+        case Op::Jump:
+            takeEdge(in.a);
+            break;
+        case Op::Branch:
+            takeEdge((s[in.a] & 1) ? in.b : in.c);
+            break;
+        case Op::Switch: {
+            const i32* keys = code.switchKeys.data() + in.aux;
+            i32 key = I32(s[in.a]);
+            u32 succ = 0;
+            for (u32 i = 0; i < in.c; ++i)
+                if (keys[i] == key) {
+                    succ = i + 1;
+                    break;
+                }
+            takeEdge(in.b + succ);
+            break;
+        }
+        case Op::Return:
+            result = in.a == NoIndex ? 0 : s[in.a];
+            goto done;
+        case Op::Throw: {
+            Object* e = Ref(s[in.a]);
+            if (!e)
+                m_vm.Throw(t, "java/lang/NullPointerException");
+            else
+                t.exception = e;
+            if (in.handler != NoIndex) {
+                takeEdge(in.handler);
+                continue;
+            }
+            goto unwind;
+        }
+        case Op::Unreachable:
+            THROW_NEW("java/lang/InternalError", "reached unreachable code")
+            break;
+        default:
+            THROW_NEW("java/lang/InternalError", std::format("unsupported op {}", u32(in.op)))
+            break;
+        }
+    }
+#undef THROW_CHECK
+#undef THROW_NEW
+unwind:
+    result = 0;
+done:
+    t.top = frame.parent;
+    t.sp = base;
+    --t.nativeDepth;
+    return result;
+}
+
+} // namespace Rift::Runtime
