@@ -23,8 +23,35 @@ private:
     struct Candidate {
         ValueId alloc;
         std::vector<ValueId> aliases; // the allocation and null checks of it, users after their operands
-        std::vector<JField*> fields;
+        std::vector<u64> fields; // field pointers, or element indices of an array
+        std::vector<Type> types;
+        bool array = false;
+        i64 length = 0;
     };
+
+    bool AddSlot(Candidate& c, u64 key, Type t) {
+        if (std::find(c.fields.begin(), c.fields.end(), key) == c.fields.end()) {
+            c.fields.push_back(key);
+            c.types.push_back(t);
+        }
+        return true;
+    }
+    bool ConstIndex(const Candidate& c, ValueId idx, u64& out) const {
+        const Value& x = G.V(idx);
+        if (x.op != Op::Const)
+            return false;
+        i64 i = i64(x.aux);
+        if (i < 0 || i >= c.length)
+            return false;
+        out = u64(i);
+        return true;
+    }
+    u64 KeyOf(const Candidate& c, ValueId access) const {
+        const Value& x = G.V(access);
+        if (x.op == Op::GetField || x.op == Op::PutField)
+            return reinterpret_cast<u64>(x.Ptr<JField>());
+        return G.V(G.Operand(access, 1)).aux;
+    }
 
     bool Analyze(ValueId n, Candidate& c);
     void Replace(Candidate& c);
@@ -62,6 +89,19 @@ void Replacer::ComputeFrontiers() {
 bool Replacer::Analyze(ValueId n, Candidate& c) {
     c.alloc = n;
     c.aliases = {n};
+    if (G.V(n).op == Op::NewArray) {
+        auto* ac = reinterpret_cast<JClass*>(G.V(n).aux);
+        ValueId len = G.Operand(n, 0);
+        if (!ac || G.V(len).op != Op::Const)
+            return false;
+        c.array = true;
+        c.length = i64(G.V(len).aux);
+        if (c.length < 0 || c.length > 64 || (ac->dimensions == 1 && ac->elementType == BasicType::Boolean))
+            return false;
+        Type et = ac->dimensions == 1 ? FromBasicType(ac->elementType) : Type::Ref;
+        for (i64 i = 0; i < c.length; ++i)
+            AddSlot(c, u64(i), et);
+    }
     ++m_stamp;
     if (m_aliasMark.size() < G.ValueCount())
         m_aliasMark.resize(G.ValueCount(), 0);
@@ -81,9 +121,22 @@ bool Replacer::Analyze(ValueId n, Candidate& c) {
                     c.aliases.push_back(user);
                 }
                 break;
+            case Op::ArrayLength:
+                if (!c.array) {
+                    ok = false;
+                    return;
+                }
+                break;
+            case Op::ArrayLoad:
+            case Op::ArrayStore: {
+                u64 k;
+                if (!c.array || index != 0 || !ConstIndex(c, G.Operand(user, 1), k))
+                    ok = false;
+                return;
+            }
             case Op::GetField:
             case Op::PutField: {
-                if (index != 0) {
+                if (index != 0 || c.array) {
                     ok = false;
                     return;
                 }
@@ -92,8 +145,7 @@ bool Replacer::Analyze(ValueId n, Candidate& c) {
                     ok = false;
                     return;
                 }
-                if (std::find(c.fields.begin(), c.fields.end(), f) == c.fields.end())
-                    c.fields.push_back(f);
+                AddSlot(c, reinterpret_cast<u64>(f), FromBasicType(f->type));
                 break;
             }
             default:
@@ -111,10 +163,8 @@ void Replacer::Replace(Candidate& c) {
     ValueId n = c.alloc;
     BlockId nb = G.V(n).block;
     u32 nf = u32(c.fields.size());
-    auto fieldIndex = [&](JField* f) { return u32(std::find(c.fields.begin(), c.fields.end(), f) - c.fields.begin()); };
-    std::vector<Type> types(nf);
-    for (u32 i = 0; i < nf; ++i)
-        types[i] = FromBasicType(c.fields[i]->type);
+    auto fieldIndex = [&](u64 k) { return u32(std::find(c.fields.begin(), c.fields.end(), k) - c.fields.begin()); };
+    const std::vector<Type>& types = c.types;
 
     // Place a parameter for each field where stores from different paths meet.
     std::vector<std::vector<u32>> defs(nf);
@@ -122,8 +172,8 @@ void Replacer::Replace(Candidate& c) {
         defs[i].push_back(nb);
     for (ValueId a : c.aliases)
         G.ForEachUse(a, [&](ValueId user, u32) {
-            if (G.V(user).op == Op::PutField)
-                defs[fieldIndex(G.V(user).Ptr<JField>())].push_back(G.V(user).block);
+            if (G.V(user).op == Op::PutField || G.V(user).op == Op::ArrayStore)
+                defs[fieldIndex(KeyOf(c, user))].push_back(G.V(user).block);
         });
     std::unordered_map<BlockId, std::vector<std::pair<u32, ValueId>>> params; // block -> (field, param)
     for (u32 f = 0; f < nf; ++f) {
@@ -169,11 +219,17 @@ void Replacer::Replace(Candidate& c) {
         ValueId start = b == nb ? G.V(n).next : G.B(b).first;
         for (ValueId v = start; v != NoIndex; v = G.V(v).next) {
             const Value& x = G.V(v);
-            if ((x.op == Op::GetField || x.op == Op::PutField) && IsAlias(G.Operand(v, 0))) {
-                u32 f = fieldIndex(x.Ptr<JField>());
-                if (x.op == Op::PutField) {
-                    // A store truncates to the field's type; do it here so every value cur holds is canonical.
-                    ValueId val = G.Operand(v, 1);
+            if (x.op == Op::ArrayLength && IsAlias(G.Operand(v, 0))) {
+                G.ReplaceAllUses(v, G.Operand(n, 0));
+                dead.push_back(v);
+                continue;
+            }
+            bool access = x.op == Op::GetField || x.op == Op::PutField || x.op == Op::ArrayLoad || x.op == Op::ArrayStore;
+            if (access && IsAlias(G.Operand(v, 0))) {
+                u32 f = fieldIndex(KeyOf(c, v));
+                if (x.op == Op::PutField || x.op == Op::ArrayStore) {
+                    // A store truncates to the slot's type; do it here so every value cur holds is canonical.
+                    ValueId val = G.Operand(v, x.op == Op::ArrayStore ? 2 : 1);
                     if (G.V(val).type != types[f] && IsSubInt(types[f]))
                         val = G.InsertBefore(v, Op::Narrow, types[f], std::span<const ValueId>(&val, 1));
                     cur[f] = val;
@@ -246,7 +302,7 @@ ScalarReplaceStats Replacer::Run() {
     std::vector<ValueId> allocs;
     for (BlockId b : m_dom.ReversePostOrder())
         G.ForEachValue(b, [&](ValueId v) {
-            if (G.V(v).op == Op::New)
+            if (G.V(v).op == Op::New || G.V(v).op == Op::NewArray)
                 allocs.push_back(v);
         });
     if (allocs.empty())
