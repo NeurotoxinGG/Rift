@@ -66,6 +66,21 @@ const u8* ClassPath::Store(std::vector<u8>& bytes) {
     return p;
 }
 
+const ClassFile* ClassPath::Define(std::vector<u8> bytes, std::string& error) {
+    const u8* stored = Store(bytes);
+    ClassFileError err;
+    const ClassFile* cf = m_parser.Parse({stored, bytes.size()}, err);
+    if (!cf) {
+        error = err.message;
+        return nullptr;
+    }
+    if (!m_loaded.emplace(cf->name.id, cf).second) {
+        error = "duplicate class " + std::string(m_symbols.Str(cf->name));
+        return nullptr;
+    }
+    return cf;
+}
+
 const ClassFile* ClassPath::Load(Symbol name) {
     if (auto it = m_loaded.find(name.id); it != m_loaded.end())
         return it->second;
