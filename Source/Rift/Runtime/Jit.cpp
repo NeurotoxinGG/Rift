@@ -1,6 +1,7 @@
 #include "Rift/Runtime/Jit.h"
 
 #include "Rift/HIR/GraphBuilder.h"
+#include "Rift/HIR/Verifier.h"
 #include "Rift/HIR/Printer.h"
 #include "Rift/MIR/Mir.h"
 #include "Rift/Opt/Inline.h"
@@ -2012,8 +2013,18 @@ std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot,
     if (!g)
         return nullptr;
     Opt::PipelineStats st;
+    static const bool verify = std::getenv("RIFT_VERIFY_HIR") != nullptr;
+    auto check = [&](const char* step) {
+        std::vector<std::string> errors;
+        if (verify && !H::Verify(*g, errors))
+            std::fprintf(stderr, "[verify] %s.%s after %s: %s\n", std::string(m_vm.Sym().Str(m->owner->name)).c_str(),
+                         std::string(m_vm.Sym().Str(m->name)).c_str(), step, errors[0].c_str());
+    };
+    check("building");
     Opt::Intrinsify(*g);
+    check("intrinsics");
     Opt::Optimize(*g, st);
+    check("optimizing");
     if (m_options.inlining) {
         Opt::InlineOptions io;
         if (aot)
