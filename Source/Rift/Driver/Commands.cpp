@@ -10,10 +10,12 @@
 #include "Rift/HIR/GraphBuilder.h"
 #include "Rift/HIR/Printer.h"
 #include "Rift/HIR/Verifier.h"
+#include "Rift/Opt/Canonicalize.h"
 #include "Rift/Universe/Universe.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <map>
 
 namespace Rift::Driver {
@@ -32,6 +34,7 @@ std::vector<OptionSpec> WithClassPath(std::vector<OptionSpec> extra) {
 }
 
 const OptionSpec IncludeLibrary{.name = "include-library", .help = "Also process classes of the JDK class library"};
+const OptionSpec Optimize{.name = "opt", .shortName = 'O', .help = "Run the canonicalizer on each graph"};
 
 std::vector<std::string> CollectClasses(const ClassPath& cp, bool includeLibrary) {
     std::vector<std::string> names;
@@ -214,6 +217,8 @@ int Hir(const Args& args) {
             Diagnostics::Get().Error(err);
             continue;
         }
+        if (args.Has("opt"))
+            Opt::Canonicalize(*g);
         std::vector<std::string> errors;
         if (!HIR::Verify(*g, errors))
             for (const std::string& e : errors)
@@ -226,6 +231,24 @@ int Hir(const Args& args) {
         Diagnostics::Get().Error(only.empty() ? std::format("'{}' has no methods with code", className)
                                               : std::format("no method '{}' with code in '{}'", only, className));
     return Diagnostics::Get().Errors() ? 1 : 0;
+}
+
+u64 LiveValues(const HIR::Graph& g) {
+    u64 n = 0;
+    for (HIR::BlockId b = 0; b < g.BlockCount(); ++b) {
+        if (g.B(b).dead)
+            continue;
+        n += g.B(b).params.size();
+        g.ForEachValue(b, [&](HIR::ValueId) { ++n; });
+    }
+    return n;
+}
+
+u64 LiveBlocks(const HIR::Graph& g) {
+    u64 n = 0;
+    for (HIR::BlockId b = 0; b < g.BlockCount(); ++b)
+        n += !g.B(b).dead;
+    return n;
 }
 
 int HirCheck(const Args& args) {
@@ -242,6 +265,10 @@ int HirCheck(const Args& args) {
     u32 failed = 0, invalid = 0;
     std::map<std::string, u32> reasons;
     bool verbose = args.Has("verbose");
+    bool optimize = args.Has("opt");
+    bool trace = args.Has("trace");
+    u64 folded = 0, simplified = 0, guards = 0, branches = 0, params = 0, dead = 0, merged = 0, optValues = 0,
+        optBlocks = 0;
     for (const std::string& name : names) {
         task->SetMessage(name);
         task->Advance();
@@ -253,6 +280,8 @@ int HirCheck(const Args& args) {
         for (JMethod& m : c->methods) {
             if (!m.info->code)
                 continue;
+            if (trace)
+                std::fprintf(stderr, "%s.%s%s\n", name.c_str(), symbols.Str(m.name).data(), symbols.Str(m.desc).data());
             std::string err;
             auto g = HIR::BuildGraph(universe, &m, {}, err);
             if (!g) {
@@ -265,8 +294,20 @@ int HirCheck(const Args& args) {
                 continue;
             }
             ++built;
-            values += g->ValueCount();
-            blocks += g->BlockCount();
+            values += LiveValues(*g);
+            blocks += LiveBlocks(*g);
+            if (optimize) {
+                auto st = Opt::Canonicalize(*g);
+                folded += st.folded;
+                simplified += st.simplified;
+                guards += st.guardsRemoved;
+                branches += st.branchesFolded;
+                params += st.paramsRemoved;
+                dead += st.deadRemoved;
+                merged += st.blocksMerged;
+                optValues += LiveValues(*g);
+                optBlocks += LiveBlocks(*g);
+            }
             std::vector<std::string> errors;
             if (!HIR::Verify(*g, errors)) {
                 ++invalid;
@@ -285,8 +326,24 @@ int HirCheck(const Args& args) {
         t.Row({"methods built", FormatCount(built)});
         t.Row({"failed", failed ? PaintOut(Theme::Warning, FormatCount(failed)) : PaintOut(Theme::Success, "0")});
         t.Row({"invalid", invalid ? PaintOut(Theme::Error, FormatCount(invalid)) : PaintOut(Theme::Success, "0")});
-        t.Row({"values", FormatCount(values)});
-        t.Row({"blocks", FormatCount(blocks)});
+        auto delta = [](u64 before, u64 after) {
+            return std::format("{} -> {} ({:+.1f}%)", FormatCount(before), FormatCount(after),
+                               before ? (double(after) - double(before)) * 100.0 / double(before) : 0.0);
+        };
+        if (optimize) {
+            t.Row({"values", delta(values, optValues)});
+            t.Row({"blocks", delta(blocks, optBlocks)});
+            t.Row({"constants folded", FormatCount(folded)});
+            t.Row({"simplified", FormatCount(simplified)});
+            t.Row({"guards removed", FormatCount(guards)});
+            t.Row({"branches folded", FormatCount(branches)});
+            t.Row({"params removed", FormatCount(params)});
+            t.Row({"dead removed", FormatCount(dead)});
+            t.Row({"blocks merged", FormatCount(merged)});
+        } else {
+            t.Row({"values", FormatCount(values)});
+            t.Row({"blocks", FormatCount(blocks)});
+        }
         t.Row({"throughput", std::format("{} methods/s", FormatRate(double(built) / secs))});
         t.Row({"time", FormatDuration(secs)});
         t.Print();
@@ -315,13 +372,15 @@ void RegisterCommands(App& app) {
     app.Add({.name = "hir",
              .summary = "Print the HIR graphs of a class",
              .options = WithClassPath({{.name = "method", .shortName = 'm', .kind = OptionKind::Value,
-                                        .valueName = "name", .help = "Only print methods with this name"}}),
+                                        .valueName = "name", .help = "Only print methods with this name"},
+                                       Optimize}),
              .positionals = {{.name = "class", .help = "Class name, e.g. java.lang.String or net/minecraft/Foo"}},
              .examples = {"rift hir -cp Out/Smoke Hello -m sum"},
              .run = Hir});
     app.Add({.name = "hir-check",
              .summary = "Build and verify the HIR of every method on the class path",
-             .options = WithClassPath({IncludeLibrary}),
+             .options = WithClassPath({IncludeLibrary, Optimize,
+                                       {.name = "trace", .help = "Print each method before processing it"}}),
              .examples = {"rift hir-check -cp client.jar", "rift hir-check --include-library"},
              .run = HirCheck});
 }
