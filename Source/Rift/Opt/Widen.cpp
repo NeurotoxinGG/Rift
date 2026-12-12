@@ -410,6 +410,87 @@ WidenStats WidenConversions(Graph& g) {
     return stats;
 }
 
+u32 ModuloInductions(Graph& g) {
+    struct Site {
+        ValueId rem, iv;
+        i32 c;
+    };
+    std::vector<Site> sites;
+    {
+        IntRanges ranges(g);
+        Analysis::Dominators dom(g);
+        Analysis::LoopInfo loops(g, dom);
+        if (loops.HasIrreducible())
+            return 0;
+        for (BlockId b = 0; b < g.BlockCount(); ++b)
+            for (ValueId v = g.B(b).first; v != NoIndex; v = g.V(v).next) {
+                const Value& x = g.V(v);
+                if (x.op != Op::Rem || x.type != Type::I32)
+                    continue;
+                ValueId p = g.Operand(v, 0), k = g.Operand(v, 1);
+                if (g.V(k).op != Op::Const || i32(u32(g.V(k).aux)) <= 1 || g.V(p).op != Op::Param)
+                    continue;
+                BlockId h = g.V(p).block;
+                if (!loops.IsHeader(h) || loops.Loops()[loops.LoopOf(h)].latches.size() != 1)
+                    continue;
+                // Counting up by one from a non-negative start, without wrapping.
+                i64 lo, hi;
+                ranges.Get(p, h, lo, hi);
+                if (lo < 0)
+                    continue;
+                BlockId latch = loops.Loops()[loops.LoopOf(h)].latches[0];
+                u32 index = u32(std::find(g.B(h).params.begin(), g.B(h).params.end(), p) - g.B(h).params.begin());
+                bool step1 = false;
+                for (const PredEdge& pe : g.B(h).preds)
+                    if (pe.block == latch) {
+                        std::vector<ValueId> scratch;
+                        ValueId next = g.EdgeArgs(pe.block, pe.succIndex, scratch)[index];
+                        const Value& n = g.V(next);
+                        if (n.op == Op::Add) {
+                            ValueId o = g.Operand(next, 0) == p ? g.Operand(next, 1) : g.Operand(next, 1) == p ? g.Operand(next, 0) : NoIndex;
+                            step1 = o != NoIndex && g.V(o).op == Op::Const && i32(u32(g.V(o).aux)) == 1;
+                        }
+                    }
+                if (step1)
+                    sites.push_back({v, p, i32(u32(g.V(k).aux))});
+            }
+    }
+    std::vector<std::tuple<ValueId, i32, ValueId>> made;
+    for (const Site& s : sites) {
+        ValueId r = NoIndex;
+        for (auto [iv, c, rr] : made)
+            if (iv == s.iv && c == s.c)
+                r = rr;
+        if (r == NoIndex) {
+            BlockId h = g.V(s.iv).block;
+            r = g.AddParam(h, Type::I32);
+            std::vector<PredEdge> preds = g.B(h).preds;
+            u32 index = u32(std::find(g.B(h).params.begin(), g.B(h).params.end(), s.iv) - g.B(h).params.begin());
+            for (const PredEdge& pe : preds) {
+                std::vector<ValueId> scratch;
+                ValueId arg = g.EdgeArgs(pe.block, pe.succIndex, scratch)[index];
+                ValueId at = g.Terminator(pe.block);
+                ValueId c = g.InsertBefore(at, Op::Const, Type::I32, {}, u64(u32(s.c)));
+                ValueId in;
+                if (g.V(arg).op == Op::Add && (g.Operand(arg, 0) == s.iv || g.Operand(arg, 1) == s.iv)) {
+                    ValueId one = g.InsertBefore(at, Op::Const, Type::I32, {}, 1);
+                    ValueId zero = g.InsertBefore(at, Op::Const, Type::I32, {}, 0);
+                    ValueId up = g.InsertBefore(at, Op::Add, Type::I32, {r, one});
+                    ValueId wrap = g.InsertBefore(at, Op::Compare, Type::Bool, {up, c}, u64(Cond::Eq));
+                    in = g.InsertBefore(at, Op::Select, Type::I32, {wrap, zero, up});
+                } else {
+                    in = g.InsertBefore(at, Op::Rem, Type::I32, {arg, c});
+                }
+                g.AppendEdgeArgs(pe.block, pe.succIndex, std::span<const ValueId>(&in, 1));
+            }
+            made.push_back({s.iv, s.c, r});
+        }
+        g.ReplaceAllUses(s.rem, r);
+        g.Remove(s.rem);
+    }
+    return u32(sites.size());
+}
+
 u32 LinearizeSums(Graph& g) {
     WidenStats stats;
     Linearize(g, stats);

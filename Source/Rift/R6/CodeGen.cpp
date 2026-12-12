@@ -1634,9 +1634,11 @@ void Gen::EmitBlock(BlockId b, BlockId next) {
                 const Inst& ti = F.I(t);
                 const Loc& d = L(t);
                 auto holds = [&](ValueId x) { return L(x).kind == Loc::Gp && L(x).reg == d.reg; };
+                // The destination is loaded with the else value first, which must not overwrite a compare operand,
+                // unless it already holds that value.
+                auto keeps = [&] { return holds(F.Operand(t, 2)) || (!holds(F.Operand(v, 0)) && !holds(F.Operand(v, 1))); };
                 if (ti.op == Op::Select && F.Operand(t, 0) == v && !IsFloat(ti.ty) && d.kind == Loc::Gp &&
-                    Gpr(d.reg) != Scratch0 && Gpr(d.reg) != Scratch1 && !holds(F.Operand(v, 0)) &&
-                    !holds(F.Operand(v, 1)) && !holds(F.Operand(t, 1)))
+                    Gpr(d.reg) != Scratch0 && Gpr(d.reg) != Scratch1 && keeps() && !holds(F.Operand(t, 1)))
                     m_skip = v;
             }
         }

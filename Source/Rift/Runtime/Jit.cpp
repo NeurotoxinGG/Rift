@@ -1807,6 +1807,8 @@ std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot)
         Opt::Optimize(*g, st);
     if (Opt::LicmStats ls = Opt::OptimizeLoops(*g); ls.hoisted || ls.promoted)
         Opt::Optimize(*g, st);
+    if (Opt::ModuloInductions(*g))
+        Opt::Optimize(*g, st);
     if (m_options.vectorize && R6::Target().avx2 && Opt::Vectorize(*g).loops)
         Opt::Optimize(*g, st);
     if (m_options.unroll && Opt::UnrollLoops(*g).loops)

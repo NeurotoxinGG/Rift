@@ -32,5 +32,8 @@ WidenStats WidenConversions(HIR::Graph& g);
 // Rewrites long add trees as sums of distinct terms times constants when that takes fewer operations. Returns the
 // trees rewritten.
 u32 LinearizeSums(HIR::Graph& g);
+// Replaces iv % c, for a non-negative induction variable counting up by one and a positive constant c, with a
+// remainder carried around the loop that wraps to zero. Returns the remainders rewritten.
+u32 ModuloInductions(HIR::Graph& g);
 
 } // namespace Rift::Opt
