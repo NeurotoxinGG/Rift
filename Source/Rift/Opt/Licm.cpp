@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <map>
+#include <tuple>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -142,9 +143,11 @@ private:
         switch (x.op) {
         case Op::ArrayLength:
             return NonNull(G.Operand(v, 0));
-        case Op::GetField:
-            return !s.calls && !x.Ptr<JField>()->IsVolatile() && !s.storedFields.count(x.Ptr<JField>()) &&
-                   NonNull(G.Operand(v, 0));
+        case Op::GetField: {
+            // Final fields are trusted: no call changes one once its object is constructed.
+            const JField* f = x.Ptr<JField>();
+            return (!s.calls || f->IsFinal()) && !f->IsVolatile() && !s.storedFields.count(f) && NonNull(G.Operand(v, 0));
+        }
         case Op::GetStatic:
             return !s.calls && !x.Ptr<JField>()->IsVolatile() && !s.storedFields.count(x.Ptr<JField>());
         default:
@@ -160,7 +163,13 @@ private:
         if (pre == NoIndex)
             return;
         Summary s = Summarize(in);
-        Hoist(loop, in, pre, s, dom);
+        for (u32 i = 0; i < 8; ++i) {
+            u32 before = m_stats.hoisted;
+            Hoist(loop, in, pre, s, dom);
+            pre = HoistGuarded(loop, in, pre, s, dom);
+            if (m_stats.hoisted == before)
+                break;
+        }
         if (!s.calls && !s.mayThrow && !s.exceptionEdges)
             Promote(loop, in, pre);
     }
@@ -176,6 +185,11 @@ private:
             for (BlockId b : blocks)
                 for (ValueId v = G.B(b).first; v != NoIndex;) {
                     ValueId next = G.V(v).next;
+                    // A null is no instance of any class, so a class test of a null-checked invariant value can
+                    // test the value itself, ahead of the loop.
+                    if (G.V(v).op == Op::ClassIs && G.V(G.Operand(v, 0)).op == Op::NullCheck &&
+                        !in.count(G.V(G.Operand(G.Operand(v, 0), 0)).block))
+                        G.SetOperand(v, 0, G.Operand(G.Operand(v, 0), 0));
                     if (Invariant(v, in) && Hoistable(v, s)) {
                         const Value x = G.V(v);
                         std::vector<ValueId> ops;
@@ -192,6 +206,114 @@ private:
                     v = next;
                 }
         }
+    }
+
+    bool Loadable(const JField* f, const Summary& s) const {
+        return (!s.calls || f->IsFinal()) && !f->IsVolatile() && !s.storedFields.count(f);
+    }
+
+    // The invariant condition under which the loop loads field f from base inside block b: a class test of base
+    // that b sits behind, or, when base's own type has the field, base being non-null.
+    ValueId GuardOf(BlockId b, ValueId base, const JField* f, const std::unordered_set<BlockId>& in,
+                    const Analysis::Dominators& dom, bool& nullOnly) const {
+        Universe& u = G.GetUniverse();
+        for (BlockId a = b; in.count(a); a = dom.Idom(a)) {
+            if (a == NoIndex || G.B(a).preds.size() != 1)
+                continue;
+            const PredEdge& p = G.B(a).preds[0];
+            ValueId t = G.Terminator(p.block);
+            if (!in.count(p.block) || p.succIndex != 0 || t == NoIndex || G.V(t).op != Op::Branch)
+                continue;
+            ValueId c = G.Operand(t, 0);
+            if (G.V(c).op == Op::ClassIs && Strip(G.Operand(c, 0)) == base && !in.count(G.V(c).block) &&
+                u.IsAssignable(G.V(c).Ptr<JClass>(), f->owner)) {
+                nullOnly = false;
+                return c;
+            }
+        }
+        const Stamp& st = G.StampOf(base);
+        if (st.klass && u.IsAssignable(st.klass, f->owner)) {
+            nullOnly = true;
+            return base;
+        }
+        return NoIndex;
+    }
+
+    // Loads of fields no one in the loop changes, from invariant objects the loop only reaches behind a check,
+    // move ahead of the loop behind the same check: cond ? load : zero, the zero never seen where the load ran.
+    // Inlined virtual calls in a loop leave such loads behind each receiver class test.
+    BlockId HoistGuarded(const Analysis::Loop& loop, const std::unordered_set<BlockId>& in, BlockId pre,
+                         const Summary& s, const Analysis::Dominators& dom) {
+        struct Item {
+            ValueId load;
+            ValueId base;
+            ValueId cond;
+            bool nullOnly;
+        };
+        std::vector<Item> items;
+        for (BlockId b : loop.blocks)
+            for (ValueId v = G.B(b).first; v != NoIndex; v = G.V(v).next) {
+                if (G.V(v).op != Op::GetField || !Loadable(G.V(v).Ptr<JField>(), s))
+                    continue;
+                ValueId base = Strip(G.Operand(v, 0));
+                if (in.count(G.V(base).block))
+                    continue;
+                bool nullOnly = false;
+                ValueId cond = GuardOf(b, base, G.V(v).Ptr<JField>(), in, dom, nullOnly);
+                if (cond != NoIndex)
+                    items.push_back({v, base, cond, nullOnly});
+            }
+        std::map<std::tuple<ValueId, const JField*, ValueId>, ValueId> done;
+        for (const Item& it : items) {
+            const Value x = G.V(it.load);
+            const JField* f = x.Ptr<JField>();
+            auto key = std::make_tuple(it.base, f, it.cond);
+            if (auto d = done.find(key); d != done.end()) {
+                G.ReplaceAllUses(it.load, d->second);
+                G.Remove(it.load);
+                ++m_stats.hoisted;
+                continue;
+            }
+            ValueId jump = G.Terminator(pre);
+            if (G.V(jump).op != Op::Jump || G.B(pre).succs.size() != 1)
+                break;
+            BlockId header = G.B(pre).succs[0].target;
+            std::vector<ValueId> args;
+            {
+                std::vector<ValueId> scratch;
+                auto span = G.EdgeArgs(pre, 0, scratch);
+                args.assign(span.begin(), span.end());
+            }
+            u32 bci = G.V(jump).bci;
+            G.Remove(jump);
+            BlockId yes = G.NewBlock(), no = G.NewBlock(), join = G.NewBlock();
+            for (BlockId nb : {yes, no, join})
+                G.B(nb).bci = G.B(pre).bci;
+            ValueId cond = it.cond;
+            if (it.nullOnly) {
+                ValueId null = G.Append(pre, Op::ConstNull, Type::Ref);
+                cond = G.Append(pre, Op::Compare, Type::Bool, {it.base, null}, u64(Cond::Ne));
+            }
+            ValueId br = G.Terminate(pre, Op::Branch, std::span<const ValueId>(&cond, 1), {{yes, {}}, {no, {}}});
+            G.V(br).bci = bci;
+            ValueId load = G.Append(yes, Op::GetField, x.type, {it.base}, x.aux);
+            G.V(load).bci = x.bci;
+            G.StampOf(load) = G.StampOf(it.load);
+            G.Terminate(yes, Op::Jump, {}, {{join, std::vector<ValueId>{load}}});
+            ValueId zero = x.type == Type::Ref ? G.Append(no, Op::ConstNull, Type::Ref) : G.Append(no, Op::Const, x.type, {}, 0);
+            G.Terminate(no, Op::Jump, {}, {{join, std::vector<ValueId>{zero}}});
+            ValueId p = G.AddParam(join, x.type);
+            G.StampOf(p) = G.StampOf(it.load);
+            G.StampOf(p).flags &= ~Stamp::NonNull;
+            ValueId j = G.Terminate(join, Op::Jump, {}, {{header, args}});
+            G.V(j).bci = bci;
+            G.ReplaceAllUses(it.load, p);
+            G.Remove(it.load);
+            done[key] = p;
+            pre = join;
+            ++m_stats.hoisted;
+        }
+        return pre;
     }
 
     // Keeps a field of a loop-invariant object in SSA values across the loop: one load before it, one store on
