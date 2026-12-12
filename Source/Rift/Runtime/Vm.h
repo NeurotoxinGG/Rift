@@ -328,7 +328,9 @@ private:
     std::function<bool(VmThread&)> m_bootHook;
     std::vector<u32> m_fieldOffsets;
     RClass* m_primitives[u32(BasicType::Array) + 1] = {};
-    std::unordered_map<std::u16string, Object*> m_interned;
+    // Interned strings by contents, as indexes into a dense table the collector walks quickly.
+    std::unordered_map<std::u16string, u32> m_interned;
+    std::vector<Object*> m_internedStrings;
     std::vector<Object*> m_constantStrings;
     std::unordered_map<Object*, std::unique_ptr<Monitor>> m_monitors;
     std::vector<std::unique_ptr<VmThread>> m_threads;

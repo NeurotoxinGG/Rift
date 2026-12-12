@@ -461,8 +461,9 @@ Object* Vm::Intern(VmThread&, Object* s) {
     std::u16string key = StringChars(s);
     auto it = m_interned.find(key);
     if (it != m_interned.end())
-        return it->second;
-    m_interned.emplace(std::move(key), s);
+        return m_internedStrings[it->second];
+    m_interned.emplace(std::move(key), u32(m_internedStrings.size()));
+    m_internedStrings.push_back(s);
     return s;
 }
 
@@ -497,13 +498,14 @@ Object* Vm::ConstantString(VmThread& t, Symbol sym) {
     auto it = m_interned.find(chars);
     Object* s;
     if (it != m_interned.end()) {
-        s = it->second;
+        s = m_internedStrings[it->second];
     } else {
         Heap::PermanentScope permanent(*m_heap);
         s = NewString(t, chars);
         if (!s)
             return nullptr;
-        m_interned.emplace(std::move(chars), s);
+        m_interned.emplace(std::move(chars), u32(m_internedStrings.size()));
+        m_internedStrings.push_back(s);
     }
     m_heap->PinForever(s);
     m_constantStrings[sym.id] = s;
@@ -788,7 +790,7 @@ void Vm::ForEachRoot(const std::function<void(Object*&)>& f) {
     }
     if (m_pendingRefs)
         f(m_pendingRefs);
-    for (auto& [k, s] : m_interned)
+    for (Object*& s : m_internedStrings)
         f(s);
     for (Object*& s : m_constantStrings)
         if (s)

@@ -832,11 +832,15 @@ void Heap::Scavenge(bool promoteAll) {
 
     phase("watch");
     std::vector<Object**> roots;
+    usize rootCount = 0;
     m_vm.ForEachRoot([&](Object*& o) {
+        ++rootCount;
         if (IsYoung(o))
             roots.push_back(&o);
     });
     phase("vmroots");
+    if (m_trace)
+        phases += std::format(" [{} roots, {} young]", rootCount, roots.size());
     ScavengeParallel(roots, nursery);
     phase("copy");
     bool enqueued = false;
