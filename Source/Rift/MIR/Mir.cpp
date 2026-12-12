@@ -1,5 +1,6 @@
 #include "Rift/MIR/Mir.h"
 
+#include <algorithm>
 #include <format>
 
 namespace Rift::MIR {
@@ -61,6 +62,42 @@ void Function::Ret(BlockId b, ValueId v) {
 }
 
 void Function::Trap(BlockId b) { Emit(b, Op::Trap, Ty::Void); }
+
+void Function::SinkCompares() {
+    std::vector<u32> uses(m_insts.size(), 0);
+    std::vector<ValueId> user(m_insts.size(), None);
+    for (const Block& blk : m_blocks) {
+        for (ValueId v : blk.insts)
+            for (u32 i = 0; i < m_insts[v].operandCount; ++i) {
+                ValueId o = Operand(v, i);
+                ++uses[o];
+                user[o] = v;
+            }
+        for (const Succ& s : blk.succs)
+            for (u32 i = 0; i < s.argCount; ++i)
+                uses[EdgeArg(s, i)] += 2;
+    }
+    for (Block& blk : m_blocks) {
+        auto& insts = blk.insts;
+        for (usize i = 0; i + 1 < insts.size(); ++i) {
+            ValueId v = insts[i];
+            const Inst& in = m_insts[v];
+            if ((in.op != Op::Cmp && in.op != Op::FCmp) || uses[v] != 1)
+                continue;
+            ValueId u = user[v];
+            if (m_insts[u].block != in.block || (m_insts[u].op != Op::Select && m_insts[u].op != Op::Branch) ||
+                Operand(u, 0) != v)
+                continue;
+            auto at = std::find(insts.begin() + i + 1, insts.end(), u);
+            if (at == insts.end() || at == insts.begin() + i + 1)
+                continue;
+            insts.erase(insts.begin() + i);
+            at = std::find(insts.begin() + i, insts.end(), u);
+            insts.insert(at, v);
+            --i;
+        }
+    }
+}
 
 namespace {
 

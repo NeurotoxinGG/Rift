@@ -152,6 +152,10 @@ public:
 
     std::string Print() const;
 
+    // Moves each compare used only by a later select or branch in its block to just before that user, so the
+    // flags feed it directly.
+    void SinkCompares();
+
 private:
     std::vector<Inst> m_insts;
     std::vector<Block> m_blocks;

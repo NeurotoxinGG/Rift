@@ -1854,6 +1854,7 @@ JitEntry Jit::Compile(VmThread& t, JMethod* m) {
     }
     std::vector<u8> code;
     R6::CodeStats stats;
+    f.SinkCompares();
     if (!R6::Generate(f, code, err, &stats)) {
         if (m_options.trace)
             std::fprintf(stderr, "[jit] codegen failed %s: %s\n", name.c_str(), err.c_str());
@@ -1898,6 +1899,7 @@ bool Jit::CompileForImage(VmThread& t, JMethod* m, ImageMethod& out, std::string
         return false;
     }
     R6::CodeStats stats;
+    f.SinkCompares();
     if (!R6::Generate(f, out.code, err, &stats))
         return false;
     out.key = f.name;
