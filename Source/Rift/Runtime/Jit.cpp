@@ -6,8 +6,10 @@
 #include "Rift/Opt/Pipeline.h"
 #include "Rift/Opt/IfConvert.h"
 #include "Rift/Opt/Intrinsics.h"
+#include "Rift/Opt/Licm.h"
 #include "Rift/Opt/LoopUnroll.h"
 #include "Rift/Opt/RangeChecks.h"
+#include "Rift/Opt/Reassociate.h"
 #include "Rift/Opt/ScalarReplace.h"
 #include "Rift/R6/CodeGen.h"
 #include "Rift/R6/Cpu.h"
@@ -1591,7 +1593,13 @@ JitEntry Jit::Compile(VmThread& t, JMethod* m) {
         Opt::Optimize(*g, st);
     if (Opt::IfConvert(*g).converted)
         Opt::Optimize(*g, st);
+    if (Opt::LicmStats ls = Opt::OptimizeLoops(*g); ls.hoisted || ls.promoted)
+        Opt::Optimize(*g, st);
     if (m_options.unroll && Opt::UnrollLoops(*g).loops)
+        Opt::Optimize(*g, st);
+    if (Opt::Reassociate(*g).trees)
+        Opt::Optimize(*g, st);
+    if (Opt::MemoryStats ms = Opt::OptimizeMemory(*g); ms.boundsChecksRemoved || ms.loadsForwarded)
         Opt::Optimize(*g, st);
 
     static std::deque<InlineCache> caches;

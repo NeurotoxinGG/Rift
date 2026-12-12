@@ -328,6 +328,16 @@ ValueId Canonicalizer::SimplifyBinary(ValueId v) {
             return simplified(b);
         if (ValueId r = MatchRotate(v, a, b); r != NoIndex)
             return simplified(r);
+        // (x op c1) op c2 -> x op (c1 op c2): shortens chains such as unrolled induction variables.
+        if (IsConst(b) && m_g.V(a).op == x.op && m_g.V(a).type == t && IsConst(m_g.Operand(a, 1))) {
+            i64 c1 = IntOf(m_g.Operand(a, 1)), c2 = IntOf(b);
+            i64 c = x.op == Op::Add ? i64(u64(c1) + u64(c2)) : x.op == Op::Or ? (c1 | c2) : (c1 ^ c2);
+            m_g.SetOperand(v, 0, m_g.Operand(a, 0));
+            m_g.SetOperand(v, 1, MakeInt(v, t, c));
+            ++m_stats.simplified;
+            Push(v);
+            return NoIndex;
+        }
         break;
     case Op::Sub:
         if (IsConstInt(b, 0))
