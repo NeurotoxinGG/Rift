@@ -4,6 +4,7 @@
 #include "Rift/Runtime/Object.h"
 
 #include <memory>
+#include <span>
 #include <functional>
 #include <unordered_map>
 #include <vector>
@@ -119,9 +120,10 @@ private:
     bool CommitRegion(Region& r);
     void DecommitRegion(Region& r);
     bool RefillYoung(usize bytes);
-    void* AllocateSurvivor(usize bytes);
     void Remember(Object** slot);
+    void RememberIn(std::vector<u8*>& out, Object** slot);
     usize RetireNurseryRegion(Region& r, bool afterMark);
+    usize RetireKept(Region& r, std::span<Object*> kept);
     void ExtendYoung(usize bytes);
     void* AllocateOld(usize bytes, bool zero);
     void* AllocatePermanent(usize bytes);
@@ -139,8 +141,25 @@ private:
     void CollectFull();
     void Scavenge(bool promoteAll);
     void PinYoung(Object* o);
-    void Evacuate(Object*& slot);
-    void ScanWrittenPage(u8* page);
+    // What one GC worker of a parallel scavenge owns: its grey objects, the space it copies into, and what it
+    // found for the collector to merge afterwards.
+    struct ScavengeWorker {
+        std::vector<Object*> stack;
+        std::vector<u8*> remembered;
+        std::vector<Object*> discovered;
+        std::vector<Object*> pinned;
+        u8* survTop = nullptr;
+        u8* survEnd = nullptr;
+        u8* oldTop = nullptr;
+        u8* oldEnd = nullptr;
+        usize survived = 0;
+        usize promoted = 0;
+    };
+    void Evacuate(Object*& slot, ScavengeWorker& w);
+    void ScanWrittenPage(u8* page, ScavengeWorker& w);
+    void ScavengeParallel(const std::vector<Object**>& roots, usize nursery);
+    u8* SurvivorLab(ScavengeWorker& w, usize bytes);
+    u8* PromotionLab(ScavengeWorker& w, usize bytes);
     void MarkParallel(std::vector<Object*>& roots);
     void SweepRegion(Region& r);
     void Sweep();
@@ -185,7 +204,8 @@ private:
 
     std::unique_ptr<GcWorkers> m_workers;
     u32 m_maxTenureAge = 3;
-    std::vector<Object*> m_queue;
+    std::mutex m_gcMutex; // shared allocation state while a parallel scavenge runs
+    usize m_survivorCarved = 0;
     std::vector<Object*> m_pinnedNow;
     std::vector<Object*> m_foreverYoung;
     std::vector<Object*> m_tenuredYoung;

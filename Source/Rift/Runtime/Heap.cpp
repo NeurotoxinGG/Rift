@@ -12,6 +12,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <format>
+#include <string>
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -264,30 +266,63 @@ bool Heap::RefillYoung(usize bytes) {
     return true;
 }
 
-void* Heap::AllocateSurvivor(usize bytes) {
-    if (usize(m_survEnd - m_survTop) < bytes) {
-        Region* r = TakeRegion(Kind::Survivor);
-        if (!r)
-            return nullptr;
-        r->zeroed = false;
-        m_survivorRegions.push_back(u32(r - m_regions.data()));
-        m_survTop = r->base;
-        m_survEnd = r->base + RegionSize;
-    }
-    u8* p = m_survTop;
-    m_survTop += bytes;
-    SetStart(p);
-    return p;
-}
-
 // An old slot now names a survivor: its page is scanned again at the next scavenge.
-void Heap::Remember(Object** slot) {
+void Heap::Remember(Object** slot) { RememberIn(m_rememberedNext, slot); }
+
+void Heap::RememberIn(std::vector<u8*>& out, Object** slot) {
     u32 i = IndexOf(slot);
     if (i >= m_highWater)
         return;
     Kind k = m_regions[i].kind;
     if (k == Kind::Old || k == Kind::Large || k == Kind::LargeTail || k == Kind::YoungLarge)
-        m_rememberedNext.push_back(reinterpret_cast<u8*>(reinterpret_cast<uintptr_t>(slot) & ~uintptr_t(VM::PageSize - 1)));
+        out.push_back(reinterpret_cast<u8*>(reinterpret_cast<uintptr_t>(slot) & ~uintptr_t(VM::PageSize - 1)));
+}
+
+// Copy buffers of scavenge workers are carved from the shared survivor and old space under the GC lock.
+constexpr usize LabSize = usize(32) << 10;
+
+u8* Heap::SurvivorLab(ScavengeWorker& w, usize bytes) {
+    if (usize(w.survEnd - w.survTop) < bytes) {
+        std::lock_guard lock(m_gcMutex);
+        usize chunk = std::max(bytes, LabSize);
+        if (m_survivorCarved + chunk > m_survivorLimit)
+            return nullptr;
+        if (usize(m_survEnd - m_survTop) < chunk) {
+            if (usize(m_survEnd - m_survTop) >= bytes) {
+                chunk = usize(m_survEnd - m_survTop);
+            } else {
+                Region* r = TakeRegion(Kind::Survivor);
+                if (!r)
+                    return nullptr;
+                r->zeroed = false;
+                m_survivorRegions.push_back(u32(r - m_regions.data()));
+                m_survTop = r->base;
+                m_survEnd = r->base + RegionSize;
+            }
+        }
+        w.survTop = m_survTop;
+        m_survTop += chunk;
+        w.survEnd = m_survTop;
+        m_survivorCarved += chunk;
+    }
+    u8* p = w.survTop;
+    w.survTop += bytes;
+    return p;
+}
+
+u8* Heap::PromotionLab(ScavengeWorker& w, usize bytes) {
+    if (usize(w.oldEnd - w.oldTop) < bytes) {
+        std::lock_guard lock(m_gcMutex);
+        if (usize(m_oldEnd - m_oldTop) < bytes && !RefillOld(bytes))
+            return nullptr;
+        usize chunk = std::min(std::max(bytes, LabSize), usize(m_oldEnd - m_oldTop));
+        w.oldTop = m_oldTop;
+        m_oldTop += chunk;
+        w.oldEnd = m_oldTop;
+    }
+    u8* p = w.oldTop;
+    w.oldTop += bytes;
+    return p;
 }
 
 void Heap::ExtendYoung(usize bytes) {
@@ -553,58 +588,82 @@ void Heap::PinYoung(Object* o) {
     m_regions[IndexOf(o)].pinned = true;
 }
 
-void Heap::Evacuate(Object*& slot) {
+// Copies a young object once, whichever worker gets there first: workers claim it by swapping its klass word for
+// the tagged address of their copy, then publish the forwarding bit and the plain address. The start bit of a copy
+// is set only once the copy is whole, so a worker scanning the same old page never sees half an object.
+void Heap::Evacuate(Object*& slot, ScavengeWorker& w) {
     Object* o = slot;
     if (!IsYoung(o))
         return;
-    u32 f = o->flags;
-    if (f & ForwardedBit) {
-        slot = reinterpret_cast<Object*>(o->klass);
-        if (u32 i = IndexOf(slot); m_regions[i].kind == Kind::Survivor)
-            Remember(&slot);
-        return;
-    }
-    if (f & (PinnedBit | TenuredBit))
-        return;
-    if (m_regions[IndexOf(o)].kind == Kind::YoungLarge) {
-        // Kept in place: marked like a pinned object and scanned once.
-        PinYoung(o);
-        m_queue.push_back(o);
-        return;
-    }
-    usize size = SizeOf(o);
-    u32 age = (f & AgeMask) >> AgeShift;
-    Object* n = nullptr;
-    bool survivor = !m_promoteAll && age + 1 < m_tenureAge && m_survived + size <= m_survivorLimit;
-    if (survivor && (n = static_cast<Object*>(AllocateSurvivor(size)))) {
-        m_survived += size;
-    } else {
-        survivor = false;
-        n = static_cast<Object*>(AllocateOld(size, false));
-        if (!n) {
+    std::atomic_ref<uintptr_t> klass(*reinterpret_cast<uintptr_t*>(&o->klass));
+    std::atomic_ref<u32> flags(o->flags);
+    Object* n;
+    while (true) {
+        uintptr_t k = klass.load(std::memory_order_acquire);
+        u32 f = flags.load(std::memory_order_acquire);
+        if (k & 1) {
+            n = reinterpret_cast<Object*>(k & ~uintptr_t(1));
+            break;
+        }
+        if (f & ForwardedBit) {
+            n = reinterpret_cast<Object*>(klass.load(std::memory_order_acquire) & ~uintptr_t(1));
+            break;
+        }
+        if (f & (PinnedBit | TenuredBit))
+            return;
+        Region& r = m_regions[IndexOf(o)];
+        if (r.kind == Kind::YoungLarge) {
+            // Kept in place: marked like a pinned object and scanned once.
+            if (flags.compare_exchange_strong(f, f | PinnedBit)) {
+                r.pinned = true;
+                w.pinned.push_back(o);
+                w.stack.push_back(o);
+                return;
+            }
+            continue;
+        }
+        auto* c = reinterpret_cast<RClass*>(k);
+        usize size = c->isArray
+                         ? (ArrayHeaderSize + (usize(static_cast<Array*>(o)->length) << c->elemShift) + 7) & ~usize(7)
+                         : c->instanceSize;
+        u32 age = (f & AgeMask) >> AgeShift;
+        bool survivor = !m_promoteAll && age + 1 < m_tenureAge;
+        u8* p = survivor ? SurvivorLab(w, size) : nullptr;
+        survivor = p != nullptr;
+        if (!p && !(p = PromotionLab(w, size))) {
             std::fprintf(stderr, "rift: out of memory while promoting %zu bytes\n", size);
             std::abort();
         }
-        m_promoted += size;
+        std::memcpy(p, o, size);
+        n = reinterpret_cast<Object*>(p);
+        n->klass = c;
+        n->flags = (f & ~(AgeMask | ForwardedBit)) | (survivor ? (age + 1) << AgeShift : 0);
+        uintptr_t expected = k;
+        if (!klass.compare_exchange_strong(expected, reinterpret_cast<uintptr_t>(n) | 1, std::memory_order_acq_rel)) {
+            // Another worker copied it first: the space was the last taken from this worker's buffer.
+            (survivor ? w.survTop : w.oldTop) -= size;
+            continue;
+        }
+        flags.fetch_or(ForwardedBit, std::memory_order_release);
+        klass.store(reinterpret_cast<uintptr_t>(n), std::memory_order_release);
+        std::atomic_ref<u64>(m_starts[Bit(p) >> 6]).fetch_or(u64(1) << (Bit(p) & 63), std::memory_order_release);
+        (survivor ? w.survived : w.promoted) += size;
+        w.stack.push_back(n);
+        break;
     }
-    std::memcpy(n, o, size);
-    n->flags = (f & ~AgeMask) | (survivor ? (age + 1) << AgeShift : 0);
-    o->klass = reinterpret_cast<RClass*>(n);
-    o->flags |= ForwardedBit;
     slot = n;
-    if (survivor)
-        Remember(&slot);
-    m_queue.push_back(n);
+    if (m_regions[IndexOf(n)].kind == Kind::Survivor)
+        RememberIn(w.remembered, &slot);
 }
 
-void Heap::ScanWrittenPage(u8* page) {
+void Heap::ScanWrittenPage(u8* page, ScavengeWorker& w) {
     u32 i = IndexOf(page);
     if (i >= m_highWater)
         return;
     const u8* lo = page;
     const u8* hi = page + VM::PageSize;
-    auto visit = [this](Object*& s) { Evacuate(s); };
-    auto discover = [this](Object* ref) { m_discovered.push_back(ref); };
+    auto visit = [&](Object*& s) { Evacuate(s, w); };
+    auto discover = [&](Object* ref) { w.discovered.push_back(ref); };
     if (m_regions[i].kind == Kind::LargeTail)
         while (m_regions[i].kind == Kind::LargeTail)
             --i;
@@ -676,12 +735,52 @@ usize Heap::RetireNurseryRegion(Region& r, bool afterMark) {
     return kept;
 }
 
+// Rebuilds a nursery region around the objects that stay in it, sorted by address: they count as old from now on,
+// and the space between them becomes holes for new objects.
+usize Heap::RetireKept(Region& r, std::span<Object*> kept) {
+    std::memset(r.starts, 0, BitmapBytesPerRegion);
+    r.free.clear();
+    r.nextFree = 0;
+    r.pinned = false;
+    u8* cursor = r.base;
+    usize bytes = 0;
+    for (Object* o : kept) {
+        auto* p = reinterpret_cast<u8*>(o);
+        usize size = SizeOf(o);
+        if (!(o->flags & TenuredBit)) {
+            o->flags |= TenuredBit;
+            m_oldUsed += size;
+        }
+        m_tenuredYoung.push_back(o);
+        SetStart(p);
+        if (usize(p - cursor) >= MinHole)
+            r.free.push_back({cursor, p});
+        bytes += size;
+        cursor = p + size;
+    }
+    if (usize(r.base + RegionSize - cursor) >= MinHole)
+        r.free.push_back({cursor, r.base + RegionSize});
+    if (!r.free.empty())
+        m_holed.push_back(u32(&r - m_regions.data()));
+    return bytes;
+}
+
 void Heap::Scavenge(bool promoteAll) {
     auto start = std::chrono::steady_clock::now();
     ++m_youngCollections;
     m_promoted = m_survived = 0;
     m_promoteAll = promoteAll;
     usize nursery = m_used;
+    std::string phases;
+    auto phaseStart = std::chrono::steady_clock::now();
+    auto phase = [&](const char* name) {
+        if (!m_trace)
+            return;
+        auto now = std::chrono::steady_clock::now();
+        phases += std::format(" {}={:.2f}", name, std::chrono::duration<double, std::milli>(now - phaseStart).count());
+        phaseStart = now;
+    };
+    m_survivorCarved = 0;
     std::vector<u32> from = std::move(m_young);
     m_young.clear();
     m_holed.clear();
@@ -691,6 +790,7 @@ void Heap::Scavenge(bool promoteAll) {
     m_survTop = m_survEnd = nullptr;
     m_survivorRegions.clear();
 
+    phase("pins");
     ScanThreads([this](const void* p) {
         if (Object* o = ObjectContaining(p, true))
             PinYoung(o);
@@ -707,6 +807,7 @@ void Heap::Scavenge(bool promoteAll) {
             PinYoung(o);
     m_foreverYoung.clear();
 
+    phase("roots");
     m_pages.swap(m_remembered);
     m_remembered.clear();
     m_rememberedNext.clear();
@@ -729,18 +830,15 @@ void Heap::Scavenge(bool promoteAll) {
     m_pages.erase(std::unique(m_pages.begin(), m_pages.end()), m_pages.end());
     usize pages = m_pages.size();
 
-    m_queue.assign(m_pinnedNow.begin(), m_pinnedNow.end());
-    m_queue.insert(m_queue.end(), m_tenuredYoung.begin(), m_tenuredYoung.end());
-    m_vm.ForEachRoot([this](Object*& o) { Evacuate(o); });
-    for (u8* page : m_pages)
-        ScanWrittenPage(page);
-    auto visit = [this](Object*& s) { Evacuate(s); };
-    auto discover = [this](Object* ref) { m_discovered.push_back(ref); };
-    while (!m_queue.empty()) {
-        Object* o = m_queue.back();
-        m_queue.pop_back();
-        ForEachStrongSlot(o, nullptr, HighestAddress, visit, discover);
-    }
+    phase("watch");
+    std::vector<Object**> roots;
+    m_vm.ForEachRoot([&](Object*& o) {
+        if (IsYoung(o))
+            roots.push_back(&o);
+    });
+    phase("vmroots");
+    ScavengeParallel(roots, nursery);
+    phase("copy");
     bool enqueued = false;
     for (Object* ref : m_discovered) {
         Object*& s = ref->At<Object*>(m_vm.ReferentOffset());
@@ -768,6 +866,7 @@ void Heap::Scavenge(bool promoteAll) {
         return (o->flags & (PinnedBit | TenuredBit)) ? o : nullptr;
     });
 
+    phase("weak");
     usize pinned = m_pinnedNow.size();
     for (u32 i : m_youngLarge) {
         Region& r = m_regions[i];
@@ -781,9 +880,24 @@ void Heap::Scavenge(bool promoteAll) {
         }
     }
     m_youngLarge.clear();
-    for (u32 i : from)
-        if (RetireNurseryRegion(m_regions[i], false))
+    // Only pinned and tenured objects stay in nursery regions: regions holding none are freed, and the others are
+    // rebuilt from those objects alone, without walking the dead ones.
+    std::vector<Object*> kept(m_tenuredYoung.begin(), m_tenuredYoung.end());
+    for (Object* o : m_pinnedNow)
+        if (m_regions[IndexOf(o)].kind == Kind::Young)
+            kept.push_back(o);
+    std::sort(kept.begin(), kept.end());
+    kept.erase(std::unique(kept.begin(), kept.end()), kept.end());
+    m_tenuredYoung.clear();
+    for (u32 i : from) {
+        Region& r = m_regions[i];
+        auto lo = std::lower_bound(kept.begin(), kept.end(), reinterpret_cast<Object*>(r.base));
+        auto hi = std::lower_bound(lo, kept.end(), reinterpret_cast<Object*>(r.base + RegionSize));
+        if (lo == hi)
+            FreeRegion(r);
+        else if (RetireKept(r, std::span<Object*>(&*lo, usize(hi - lo))))
             m_young.push_back(i);
+    }
     for (Object* o : m_pinnedNow)
         o->flags &= ~PinnedBit;
     m_pinnedNow.clear();
@@ -798,6 +912,7 @@ void Heap::Scavenge(bool promoteAll) {
     }
     m_survTop = m_survEnd = nullptr;
     m_used = 0;
+    phase("retire");
     m_nextCollection = m_nursery;
     if (!promoteAll)
         AdaptTenuring();
@@ -814,6 +929,8 @@ void Heap::Scavenge(bool promoteAll) {
                      m_youngCollections, double(nursery) / (1 << 20), double(m_survived) / (1 << 20),
                      double(m_promoted) / (1 << 20), pinned, pages, m_remembered.size(),
                      double(m_oldUsed) / (1 << 20), double(m_committed) / (1 << 20), Millis(start));
+    if (m_trace && std::getenv("RIFT_GC_TRACE")[0] == '2')
+        std::fprintf(stderr, "[rift]   phases:%s\n", phases.c_str());
 }
 
 // Survivors are copied at every scavenge until they are old enough; when they fill the survivor space, objects are
@@ -854,6 +971,91 @@ struct MarkPool {
 };
 
 } // namespace
+
+// Copies everything young reachable from the roots, the written old pages and the objects kept in place. Workers
+// take roots and pages in chunks, then trace from their own copies, sharing packets of grey objects with idle ones.
+void Heap::ScavengeParallel(const std::vector<Object**>& roots, usize nursery) {
+    constexpr usize PacketSize = 256;
+    std::vector<Object*> kept(m_pinnedNow.begin(), m_pinnedNow.end());
+    kept.insert(kept.end(), m_tenuredYoung.begin(), m_tenuredYoung.end());
+    // Small nurseries are not worth waking the workers for.
+    u32 count = nursery >= (usize(4) << 20) ? m_workers->Count() : 1;
+    std::vector<ScavengeWorker> workers(count);
+    std::atomic<usize> rootCursor{0}, pageCursor{0}, keptCursor{0};
+    MarkPool pool;
+    pool.workers = count;
+    auto work = [&](u32 id) {
+        ScavengeWorker& w = workers[id];
+        auto visit = [&](Object*& s) { Evacuate(s, w); };
+        auto discover = [&](Object* ref) { w.discovered.push_back(ref); };
+        auto drain = [&] {
+            while (!w.stack.empty()) {
+                Object* o = w.stack.back();
+                w.stack.pop_back();
+                ForEachStrongSlot(o, nullptr, HighestAddress, visit, discover);
+                if (count > 1 && w.stack.size() >= 2 * PacketSize) {
+                    std::lock_guard lock(pool.mutex);
+                    if (pool.packets.empty() || pool.idle) {
+                        pool.packets.emplace_back(w.stack.end() - PacketSize, w.stack.end());
+                        w.stack.resize(w.stack.size() - PacketSize);
+                    }
+                }
+            }
+        };
+        for (usize i; (i = rootCursor.fetch_add(PacketSize)) < roots.size();) {
+            for (usize j = i, end = std::min(roots.size(), i + PacketSize); j < end; ++j)
+                Evacuate(*roots[j], w);
+            drain();
+        }
+        for (usize i; (i = pageCursor.fetch_add(8)) < m_pages.size();) {
+            for (usize j = i, end = std::min(m_pages.size(), i + 8); j < end; ++j)
+                ScanWrittenPage(m_pages[j], w);
+            drain();
+        }
+        for (usize i; (i = keptCursor.fetch_add(PacketSize)) < kept.size();) {
+            for (usize j = i, end = std::min(kept.size(), i + PacketSize); j < end; ++j)
+                ForEachStrongSlot(kept[j], nullptr, HighestAddress, visit, discover);
+            drain();
+        }
+        if (count == 1)
+            return;
+        while (true) {
+            drain();
+            std::unique_lock lock(pool.mutex);
+            if (!pool.packets.empty()) {
+                w.stack = std::move(pool.packets.back());
+                pool.packets.pop_back();
+                continue;
+            }
+            ++pool.idle;
+            while (true) {
+                if (!pool.packets.empty()) {
+                    --pool.idle;
+                    w.stack = std::move(pool.packets.back());
+                    pool.packets.pop_back();
+                    break;
+                }
+                if (pool.idle == pool.workers)
+                    return;
+                lock.unlock();
+                std::this_thread::yield();
+                lock.lock();
+            }
+        }
+    };
+    if (count == 1)
+        work(0);
+    else
+        m_workers->Run(work);
+    for (ScavengeWorker& w : workers) {
+        m_survived += w.survived;
+        m_promoted += w.promoted;
+        m_rememberedNext.insert(m_rememberedNext.end(), w.remembered.begin(), w.remembered.end());
+        m_discovered.insert(m_discovered.end(), w.discovered.begin(), w.discovered.end());
+        m_pinnedNow.insert(m_pinnedNow.end(), w.pinned.begin(), w.pinned.end());
+    }
+    m_oldUsed += m_promoted;
+}
 
 // Marks everything reachable from roots, which are already marked, on all GC workers.
 void Heap::MarkParallel(std::vector<Object*>& roots) {
