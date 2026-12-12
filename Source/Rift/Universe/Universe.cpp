@@ -1,5 +1,7 @@
 #include "Rift/Universe/Universe.h"
 
+#include "Rift/Universe/IndyLowering.h"
+
 #include "Rift/ClassFile/ClassPath.h"
 
 namespace Rift {
@@ -130,6 +132,29 @@ JClass* Universe::ArrayOf(JClass* component) {
     a->state = ClassState::Linked;
     component->arrayOf = a;
     return a;
+}
+
+JClass* Universe::DefineClass(std::vector<u8> bytes, std::string& error) {
+    const ClassFile* cf = m_classPath.Define(std::move(bytes), error);
+    if (!cf)
+        return nullptr;
+    usize errors = m_errors.size();
+    JClass* c = Lookup(cf->name);
+    if (!c && m_errors.size() > errors)
+        error = m_errors.back();
+    if (c)
+        m_synthetic.push_back(c);
+    return c;
+}
+
+JMethod* Universe::InvokeDynamicTarget(JClass* caller, u16 cpIndex, std::string& error) {
+    u64 key = u64(caller->id) << 16 | cpIndex;
+    if (auto it = m_indySites.find(key); it != m_indySites.end())
+        return it->second;
+    JMethod* m = LowerInvokeDynamic(*this, caller, cpIndex, error);
+    if (m)
+        m_indySites.emplace(key, m);
+    return m;
 }
 
 JClass* Universe::Load(Symbol name) {

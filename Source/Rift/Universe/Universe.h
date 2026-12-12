@@ -98,6 +98,12 @@ public:
     JClass* ArrayOf(JClass* component);
     JClass* Primitive(BasicType t) { return m_primitives[u32(t)]; }
     JClass* FromDescriptor(std::string_view desc);
+    // Loads and links a compiler-generated class.
+    JClass* DefineClass(std::vector<u8> bytes, std::string& error);
+    // Lowers an invokedynamic site once; later calls return the cached target.
+    JMethod* InvokeDynamicTarget(JClass* caller, u16 cpIndex, std::string& error);
+    u32 NextSyntheticId() { return m_syntheticId++; }
+    std::span<JClass* const> SyntheticClasses() const { return m_synthetic; }
 
     JField* ResolveField(JClass* c, Symbol name, Symbol desc);
     JMethod* ResolveMethod(JClass* c, Symbol name, Symbol desc);
@@ -136,6 +142,9 @@ private:
     u32 m_fieldCount = 0;
     u32 m_methodCount = 0;
     std::vector<std::string> m_errors;
+    std::unordered_map<u64, JMethod*> m_indySites;
+    u32 m_syntheticId = 0;
+    std::vector<JClass*> m_synthetic;
 };
 
 } // namespace Rift

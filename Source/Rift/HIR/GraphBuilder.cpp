@@ -644,25 +644,18 @@ bool Builder::Ldc(State& s, u16 index) {
 }
 
 bool Builder::Invoke(State& s, Bc op, u16 index) {
-    if (op == Bc::InvokeDynamic) {
-        u16 bsm;
-        Symbol name, desc;
-        if (!m_cf->pool.Dynamic(index, bsm, name, desc) || m_cf->pool.Tag(index) != CpTag::InvokeDynamic)
-            return Fail("bad invokedynamic");
-        std::string_view d = m_symbols.Str(desc);
-        u32 argc = ArgumentCount(d);
-        if (s.stack.size() < argc)
-            return Fail("stack underflow");
-        std::vector<ValueId> args(s.stack.end() - argc, s.stack.end());
-        s.stack.resize(s.stack.size() - argc);
-        Type rt = FromBasicType(MethodDescIterator(d).Return().type);
-        ValueId v = EmitCheckedN(s, Op::InvokeDynamic, rt, args, index);
-        if (rt != Type::Void)
-            Push(s, ToStack(v));
-        return true;
-    }
     Symbol callDesc;
-    JMethod* m = ResolveMethod(index, op, callDesc);
+    JMethod* m;
+    if (op == Bc::InvokeDynamic) {
+        std::string err;
+        m = m_u.InvokeDynamicTarget(m_method->owner, index, err);
+        if (!m)
+            return Fail("invokedynamic: " + err);
+        callDesc = m->desc;
+        op = Bc::InvokeStatic;
+    } else {
+        m = ResolveMethod(index, op, callDesc);
+    }
     if (!m)
         return false;
     std::string_view d = m_symbols.Str(callDesc);
