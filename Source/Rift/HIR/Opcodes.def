@@ -30,6 +30,8 @@ X(Convert, Pure)
 X(Extend, Pure)
 X(Narrow, Pure)
 X(Select, Pure)
+// A JDK method implemented inline; aux is the Opt::Intrinsic id and the operands are the call arguments.
+X(Intrinsic, Pure)
 
 X(NullCheck, Guard)
 X(BoundsCheck, Guard)
@@ -37,6 +39,7 @@ X(DivZeroCheck, Guard)
 X(NegativeSizeCheck, Guard)
 X(CheckCast, Guard)
 X(ArrayStoreCheck, Guard)
+X(IntrinsicGuard, Guard)
 X(ClassInit, Effect | MayThrow)
 // Throws the LinkageError subclass named by aux (a Symbol: "class\nmessage") of a reference that did not resolve.
 X(LinkError, Effect | MayThrow)

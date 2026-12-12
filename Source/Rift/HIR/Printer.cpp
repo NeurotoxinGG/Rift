@@ -1,5 +1,7 @@
 #include "Rift/HIR/Printer.h"
 
+#include "Rift/Opt/Intrinsics.h"
+
 #include "Rift/HIR/Graph.h"
 #include "Rift/Universe/Universe.h"
 
@@ -57,6 +59,11 @@ void Printer::Aux(const Value& v) {
         break;
     case Op::ConstClass:
     case Op::ClassInit:
+    case Op::Intrinsic:
+    case Op::IntrinsicGuard:
+        m_out += ' ';
+        m_out += Opt::IntrinsicName(Opt::Intrinsic(v.aux));
+        break;
     case Op::New:
     case Op::NewArray:
     case Op::NewMultiArray:

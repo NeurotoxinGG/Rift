@@ -117,6 +117,17 @@ void Assembler::MovRR(bool w64, Gpr dst, Gpr src) {
     OpRR(w64, {0x8b}, R(dst), R(src));
 }
 
+void Assembler::MovRIKeepFlags(Gpr dst, i64 imm) {
+    if (imm == 0) {
+        u8 d = R(dst);
+        Rex(false, 0, 0, d);
+        Byte(u8(0xb8 | Low(d)));
+        Bytes32(0);
+        return;
+    }
+    MovRI(dst, imm);
+}
+
 void Assembler::MovRI(Gpr dst, i64 imm) {
     u8 d = R(dst);
     if (imm == 0) {

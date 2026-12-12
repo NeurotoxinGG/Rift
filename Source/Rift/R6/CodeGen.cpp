@@ -968,7 +968,14 @@ void Gen::EmitInst(ValueId v) {
             ToGpr(Scratch0, L(b));
             Gpr rc = GprOf(c, Scratch1);
             A.TestRI(false, rc, 1);
-            A.Cmov(Cc::NE, true, Scratch0, GprOf(a, Scratch1));
+            Gpr ra;
+            if (L(a).kind == Loc::Imm) {
+                A.MovRIKeepFlags(Scratch1, L(a).imm);
+                ra = Scratch1;
+            } else {
+                ra = GprOf(a, Scratch1);
+            }
+            A.Cmov(Cc::NE, true, Scratch0, ra);
             FromGpr(L(v), Scratch0);
         }
         break;

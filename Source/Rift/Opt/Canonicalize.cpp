@@ -1,6 +1,7 @@
 #include "Rift/Opt/Canonicalize.h"
 
 #include "Rift/HIR/Graph.h"
+#include "Rift/Opt/Intrinsics.h"
 #include "Rift/Universe/Universe.h"
 
 #include <bit>
@@ -584,6 +585,29 @@ ValueId Canonicalizer::Simplify(ValueId v) {
     case Op::Extend:
     case Op::Narrow:
         return FoldConvert(v);
+    case Op::Intrinsic:
+    case Op::IntrinsicGuard: {
+        u64 args[4];
+        u32 n = m_g.OperandCount(v);
+        if (n > 4)
+            return NoIndex;
+        for (u32 i = 0; i < n; ++i) {
+            ValueId o = m_g.Operand(v, i);
+            if (!IsConst(o))
+                return NoIndex;
+            args[i] = m_g.V(o).aux;
+        }
+        auto r = FoldIntrinsic(Intrinsic(x.aux), std::span<const u64>(args, n));
+        if (!r)
+            return NoIndex;
+        ++m_stats.folded;
+        if (IsFloat(x.type)) {
+            ValueId c = m_g.InsertBefore(v, Op::Const, x.type, {}, x.type == Type::F32 ? u64(u32(*r)) : *r);
+            Track(c, 1);
+            return c;
+        }
+        return MakeInt(v, x.type, i64(*r));
+    }
     case Op::InstanceOf: {
         auto r = InstanceOfResult(m_g.Operand(v, 0), x.Ptr<JClass>());
         if (!r)

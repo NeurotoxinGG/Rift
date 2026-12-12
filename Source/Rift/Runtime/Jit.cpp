@@ -4,9 +4,11 @@
 #include "Rift/MIR/Mir.h"
 #include "Rift/Opt/Inline.h"
 #include "Rift/Opt/Pipeline.h"
+#include "Rift/Opt/Intrinsics.h"
 #include "Rift/Opt/RangeChecks.h"
 #include "Rift/Opt/ScalarReplace.h"
 #include "Rift/R6/CodeGen.h"
+#include "Rift/R6/Cpu.h"
 #include "Rift/Runtime/Heap.h"
 #include "Rift/Runtime/Interpreter.h"
 #include "Rift/Runtime/Natives.h"
@@ -36,7 +38,7 @@ namespace {
 // Runtime helpers called from compiled code. All take the thread first and report exceptions through it.
 // ---------------------------------------------------------------------------------------------------------------
 
-enum class ThrowKind : u64 { Null, Bounds, DivZero, NegativeSize, ClassCast, Internal, Instantiation, StackOverflow };
+enum class ThrowKind : u64 { Null, Bounds, DivZero, NegativeSize, ClassCast, Internal, Instantiation, StackOverflow, Overflow };
 
 std::string JavaName(std::string_view internal) {
     std::string s(internal);
@@ -76,6 +78,12 @@ u64 HThrow(VmThread* t, u64 kind, u64 a, u64 b) {
         break;
     case ThrowKind::StackOverflow:
         vm.Throw(*t, "java/lang/StackOverflowError");
+        break;
+    case ThrowKind::Overflow:
+        vm.Throw(*t, "java/lang/ArithmeticException",
+                 a == 0   ? "integer overflow"
+                 : a == 1 ? "long overflow"
+                          : std::format("Overflow to represent absolute value of {}.MIN_VALUE", a == 2 ? "Integer" : "Long"));
         break;
     }
     return 0;
@@ -186,6 +194,23 @@ u64 HFRem32(u64 a, u64 b) {
 }
 
 u64 HFRem64(u64 a, u64 b) { return std::bit_cast<u64>(std::fmod(std::bit_cast<f64>(a), std::bit_cast<f64>(b))); }
+u64 HRound64(u64 a, u64 mode) {
+    f64 x = std::bit_cast<f64>(a);
+    f64 r = mode == 0 ? std::nearbyint(x) : mode == 1 ? std::floor(x) : mode == 2 ? std::ceil(x) : std::trunc(x);
+    return std::bit_cast<u64>(r);
+}
+u64 HRound32(u64 a, u64 mode) {
+    f32 x = std::bit_cast<f32>(u32(a));
+    f32 r = mode == 0 ? std::nearbyint(x) : mode == 1 ? std::floor(x) : mode == 2 ? std::ceil(x) : std::trunc(x);
+    return std::bit_cast<u32>(r);
+}
+u64 HFma64(u64 a, u64 b, u64 c) {
+    return std::bit_cast<u64>(std::fma(std::bit_cast<f64>(a), std::bit_cast<f64>(b), std::bit_cast<f64>(c)));
+}
+u64 HFma32(u64 a, u64 b, u64 c) {
+    return std::bit_cast<u32>(
+        std::fma(std::bit_cast<f32>(u32(a)), std::bit_cast<f32>(u32(b)), std::bit_cast<f32>(u32(c))));
+}
 
 template <typename F> i64 Fn(F* f) { return i64(reinterpret_cast<uintptr_t>(f)); }
 i64 Ptr(const void* p) { return i64(reinterpret_cast<uintptr_t>(p)); }
@@ -363,7 +388,10 @@ private:
     MV StoreArgs(H::ValueId v, u32 first);
 
     bool LowerValue(H::ValueId v);
-    bool Intrinsic(H::ValueId v, JMethod* m, MV& r);
+    MV LowerIntrinsic(H::ValueId v);
+    MV FRound(Ty ty, MV a, u32 mode);
+    MV Popcount(Ty ty, MV a);
+    MV FAbsBits(Ty ty, MV a);
     bool LowerTerminator(H::BlockId hb, H::ValueId v);
     void Poll();
     MV Allocate(MV bytes, RClass* klass, MV length, const std::function<MV()>& slow);
@@ -482,6 +510,15 @@ bool Lowering::IsLeaf(const std::vector<H::BlockId>& rpo) const {
                 if (H::IsFloat(x.type))
                     return false;
                 break;
+            case H::Op::Intrinsic: {
+                // Fallbacks for missing instruction set extensions call out.
+                auto id = Opt::Intrinsic(x.aux);
+                using enum Opt::Intrinsic;
+                if (((id == FloorD || id == CeilD || id == RintD || id == RoundF || id == RoundD) && !R6::Target().sse41) ||
+                    ((id == FmaF || id == FmaD) && !R6::Target().fma))
+                    return false;
+                break;
+            }
             default:
                 if (H::IsInvoke(x.op))
                     return false;
@@ -814,6 +851,12 @@ bool Lowering::LowerValue(H::ValueId v) {
         r = idx;
         break;
     }
+    case H::Op::Intrinsic:
+    case H::Op::IntrinsicGuard:
+        r = LowerIntrinsic(v);
+        if (r == M::None)
+            return false;
+        break;
     case H::Op::DivZeroCheck: {
         r = op(0);
         Ty t = MirTy(opType(0));
@@ -997,8 +1040,6 @@ bool Lowering::LowerValue(H::ValueId v) {
     case H::Op::InvokeDynamic:
     case H::Op::InvokeHandle: {
         auto* m = x.Ptr<JMethod>();
-        if (x.op == H::Op::InvokeStatic && Intrinsic(v, m, r))
-            break;
         MV area = StoreArgs(v, 0);
         MV n = K(G.OperandCount(v));
         SetSite(x.bci);
@@ -1072,29 +1113,278 @@ bool Lowering::LowerValue(H::ValueId v) {
     return true;
 }
 
-// Static calls the code generator implements inline.
-bool Lowering::Intrinsic(H::ValueId v, JMethod* m, MV& r) {
-    SymbolTable& sym = m_vm.Sym();
-    std::string_view owner = sym.Str(m->owner->name);
-    if (owner != "java/lang/Math" && owner != "java/lang/StrictMath")
-        return false;
-    std::string_view name = sym.Str(m->name), desc = sym.Str(m->desc);
-    MV a = G.OperandCount(v) ? Get(G.Operand(v, 0)) : M::None;
-    if (name == "sqrt" && desc == "(D)D") {
-        r = E(M::Op::FSqrt, Ty::F64, {a});
-        return true;
+Lowering::MV Lowering::FRound(Ty ty, MV a, u32 mode) {
+    if (R6::Target().sse41)
+        return E(M::Op::FRound, ty, {a}, mode);
+    bool dbl = ty == Ty::F64;
+    MV bits = E(M::Op::FToBits, dbl ? Ty::I64 : Ty::I32, {a});
+    if (!dbl)
+        bits = E(M::Op::ZExt32, Ty::I64, {bits});
+    return E(M::Op::BitsToF, ty, {Call(dbl ? Fn(&HRound64) : Fn(&HRound32), Ty::I64, {bits, K(mode)})});
+}
+
+// SWAR population count for targets without POPCNT.
+Lowering::MV Lowering::Popcount(Ty ty, MV a) {
+    if (R6::Target().popcnt)
+        return E(M::Op::Popcnt, Ty::I32, {a});
+    bool w = ty == Ty::I64;
+    auto k = [&](u64 c) { return K(w ? i64(c) : i64(u32(c)), ty); };
+    MV x = E(M::Op::Sub, ty, {a, E(M::Op::And, ty, {E(M::Op::Shr, ty, {a, K(1, Ty::I32)}), k(0x5555555555555555ull)})});
+    x = E(M::Op::Add, ty, {E(M::Op::And, ty, {x, k(0x3333333333333333ull)}),
+                           E(M::Op::And, ty, {E(M::Op::Shr, ty, {x, K(2, Ty::I32)}), k(0x3333333333333333ull)})});
+    x = E(M::Op::And, ty, {E(M::Op::Add, ty, {x, E(M::Op::Shr, ty, {x, K(4, Ty::I32)})}), k(0x0f0f0f0f0f0f0f0full)});
+    x = E(M::Op::Shr, ty, {E(M::Op::Mul, ty, {x, k(0x0101010101010101ull)}), K(w ? 56 : 24, Ty::I32)});
+    return w ? E(M::Op::Trunc, Ty::I32, {x}) : x;
+}
+
+// |a| as float, through its bits.
+Lowering::MV Lowering::FAbsBits(Ty ty, MV a) {
+    if (ty == Ty::F64)
+        return E(M::Op::BitsToF, Ty::F64, {E(M::Op::And, Ty::I64, {E(M::Op::FToBits, Ty::I64, {a}), K(INT64_MAX)})});
+    MV bits = E(M::Op::And, Ty::I32, {E(M::Op::FToBits, Ty::I32, {a}), K(INT32_MAX, Ty::I32)});
+    return E(M::Op::BitsToF, Ty::F32, {E(M::Op::ZExt32, Ty::I64, {bits})});
+}
+
+Lowering::MV Lowering::LowerIntrinsic(H::ValueId v) {
+    using enum Opt::Intrinsic;
+    const H::Value& x = G.V(v);
+    auto id = Opt::Intrinsic(x.aux);
+    auto op = [&](u32 i) { return Get(G.Operand(v, i)); };
+    auto ity = [&](u32 i) { return MirTy(G.V(G.Operand(v, i)).type); };
+    MV a = G.OperandCount(v) > 0 ? op(0) : M::None;
+    MV b = G.OperandCount(v) > 1 ? op(1) : M::None;
+    Ty t = G.OperandCount(v) > 0 ? ity(0) : Ty::I32;
+    bool w = t == Ty::I64;
+    auto zero = [&] { return K(0, t); };
+    auto overflow = [&](MV failed) { Guard(failed, ThrowBlock(ThrowKind::Overflow, K(w ? 1 : 0), M::None, x.bci)); };
+    auto divZero = [&] { Guard(Cmp(M::Cond::Eq, b, zero()), ThrowBlock(ThrowKind::DivZero, M::None, M::None, x.bci)); };
+    auto sel = [&](Ty ty, MV c, MV p, MV q) { return E(M::Op::Select, ty, {c, p, q}); };
+    auto signOf = [&](MV p, MV q) { return E(M::Op::Sub, Ty::I32, {Cmp(M::Cond::Gt, p, q), Cmp(M::Cond::Lt, p, q)}); };
+    auto canonBits = [&](Ty ft, MV f) {
+        Ty bt = ft == Ty::F64 ? Ty::I64 : Ty::I32;
+        MV raw = E(M::Op::FToBits, bt, {f});
+        return sel(bt, FCmp(M::Cond::Unordered, f, f), K(ft == Ty::F64 ? 0x7ff8000000000000ll : 0x7fc00000, bt), raw);
+    };
+    switch (id) {
+    case AbsI:
+    case AbsL:
+        return sel(t, Cmp(M::Cond::Lt, a, zero()), E(M::Op::Neg, t, {a}), a);
+    case AbsF:
+    case AbsD:
+        return FAbsBits(t, a);
+    case MinI:
+    case MinL:
+        return sel(t, Cmp(M::Cond::Lt, a, b), a, b);
+    case MaxI:
+    case MaxL:
+        return sel(t, Cmp(M::Cond::Gt, a, b), a, b);
+    case MinF:
+    case MinD:
+        return E(M::Op::FMin, t, {a, b});
+    case MaxF:
+    case MaxD:
+        return E(M::Op::FMax, t, {a, b});
+    case SqrtD:
+        return E(M::Op::FSqrt, Ty::F64, {a});
+    case FloorD:
+        return FRound(Ty::F64, a, 1);
+    case CeilD:
+        return FRound(Ty::F64, a, 2);
+    case RintD:
+        return FRound(Ty::F64, a, 0);
+    case RoundF:
+    case RoundD: {
+        // Ties toward positive infinity: floor(a) + (a - floor(a) >= 0.5). The difference is exact.
+        bool dbl = id == RoundD;
+        MV f = FRound(t, a, 1);
+        MV half = K(dbl ? i64(std::bit_cast<u64>(0.5)) : i64(std::bit_cast<u32>(0.5f)), t);
+        MV up = FCmp(M::Cond::Ge, E(M::Op::FSub, t, {a, f}), half);
+        Ty rt = dbl ? Ty::I64 : Ty::I32;
+        MV i = E(M::Op::FToI, rt, {f});
+        return E(M::Op::Add, rt, {i, dbl ? E(M::Op::ZExt32, Ty::I64, {up}) : up});
     }
-    if (name == "abs" && desc == "(D)D") {
-        MV bits = E(M::Op::And, Ty::I64, {E(M::Op::FToBits, Ty::I64, {a}), K(INT64_MAX)});
-        r = E(M::Op::BitsToF, Ty::F64, {bits});
-        return true;
+    case FmaF:
+    case FmaD: {
+        if (R6::Target().fma)
+            return E(M::Op::FFma, t, {a, b, op(2)});
+        bool dbl = id == FmaD;
+        auto bits = [&](MV f) {
+            MV r = E(M::Op::FToBits, dbl ? Ty::I64 : Ty::I32, {f});
+            return dbl ? r : E(M::Op::ZExt32, Ty::I64, {r});
+        };
+        MV r = Call(dbl ? Fn(&HFma64) : Fn(&HFma32), Ty::I64, {bits(a), bits(b), bits(op(2))});
+        return E(M::Op::BitsToF, t, {r});
     }
-    if (name == "abs" && desc == "(F)F") {
-        MV bits = E(M::Op::And, Ty::I32, {E(M::Op::FToBits, Ty::I32, {a}), K(INT32_MAX, Ty::I32)});
-        r = E(M::Op::BitsToF, Ty::F32, {E(M::Op::ZExt32, Ty::I64, {bits})});
-        return true;
+    case SignumF:
+    case SignumD: {
+        bool dbl = id == SignumD;
+        Ty bt = dbl ? Ty::I64 : Ty::I32;
+        MV sign = E(M::Op::And, bt, {E(M::Op::FToBits, bt, {a}), K(dbl ? INT64_MIN : i64(i32(0x80000000u)), bt)});
+        MV one = E(M::Op::Or, bt, {sign, K(dbl ? i64(std::bit_cast<u64>(1.0)) : i64(std::bit_cast<u32>(1.0f)), bt)});
+        MV f = E(M::Op::BitsToF, t, {dbl ? one : E(M::Op::ZExt32, Ty::I64, {one})});
+        return sel(t, FCmp(M::Cond::Gt, FAbsBits(t, a), K(0, t)), f, a);
     }
-    return false;
+    case CopySignF:
+    case CopySignD: {
+        bool dbl = id == CopySignD;
+        Ty bt = dbl ? Ty::I64 : Ty::I32;
+        i64 sm = dbl ? INT64_MIN : i64(i32(0x80000000u));
+        MV mag = E(M::Op::And, bt, {E(M::Op::FToBits, bt, {a}), K(~sm, bt)});
+        MV sg = E(M::Op::And, bt, {E(M::Op::FToBits, bt, {b}), K(sm, bt)});
+        MV r = E(M::Op::Or, bt, {mag, sg});
+        return E(M::Op::BitsToF, t, {dbl ? r : E(M::Op::ZExt32, Ty::I64, {r})});
+    }
+    case MulHighL:
+        return E(M::Op::MulHigh, Ty::I64, {a, b});
+    case UMulHighL:
+        return E(M::Op::UMulHigh, Ty::I64, {a, b});
+    case AddExactI:
+    case AddExactL: {
+        MV r = E(M::Op::Add, t, {a, b});
+        overflow(Cmp(M::Cond::Lt, E(M::Op::And, t, {E(M::Op::Xor, t, {a, r}), E(M::Op::Xor, t, {b, r})}), zero()));
+        return r;
+    }
+    case SubExactI:
+    case SubExactL: {
+        MV r = E(M::Op::Sub, t, {a, b});
+        overflow(Cmp(M::Cond::Lt, E(M::Op::And, t, {E(M::Op::Xor, t, {a, b}), E(M::Op::Xor, t, {a, r})}), zero()));
+        return r;
+    }
+    case MulExactI: {
+        MV p = E(M::Op::Mul, Ty::I64, {E(M::Op::SExt32, Ty::I64, {a}), E(M::Op::SExt32, Ty::I64, {b})});
+        MV r = E(M::Op::Trunc, Ty::I32, {p});
+        overflow(Cmp(M::Cond::Ne, E(M::Op::SExt32, Ty::I64, {r}), p));
+        return r;
+    }
+    case MulExactL: {
+        MV lo = E(M::Op::Mul, Ty::I64, {a, b});
+        MV hi = E(M::Op::MulHigh, Ty::I64, {a, b});
+        overflow(Cmp(M::Cond::Ne, hi, E(M::Op::Sar, Ty::I64, {lo, K(63, Ty::I32)})));
+        return lo;
+    }
+    case NegExactI:
+    case NegExactL:
+        overflow(Cmp(M::Cond::Eq, a, K(w ? INT64_MIN : INT32_MIN, t)));
+        return E(M::Op::Neg, t, {a});
+    case AbsExactI:
+    case AbsExactL:
+        Guard(Cmp(M::Cond::Eq, a, K(w ? INT64_MIN : INT32_MIN, t)),
+              ThrowBlock(ThrowKind::Overflow, K(w ? 3 : 2), M::None, x.bci));
+        return sel(t, Cmp(M::Cond::Lt, a, zero()), E(M::Op::Neg, t, {a}), a);
+    case IncExactI:
+    case IncExactL:
+        overflow(Cmp(M::Cond::Eq, a, K(w ? INT64_MAX : INT32_MAX, t)));
+        return E(M::Op::Add, t, {a, K(1, t)});
+    case DecExactI:
+    case DecExactL:
+        overflow(Cmp(M::Cond::Eq, a, K(w ? INT64_MIN : INT32_MIN, t)));
+        return E(M::Op::Sub, t, {a, K(1, t)});
+    case ToIntExact: {
+        MV r = E(M::Op::Trunc, Ty::I32, {a});
+        Guard(Cmp(M::Cond::Ne, E(M::Op::SExt32, Ty::I64, {r}), a),
+              ThrowBlock(ThrowKind::Overflow, K(0), M::None, x.bci));
+        return r;
+    }
+    case FloorDivI:
+    case FloorDivL: {
+        divZero();
+        MV q = E(M::Op::SDiv, t, {a, b});
+        MV rem = E(M::Op::Sub, t, {a, E(M::Op::Mul, t, {q, b})});
+        MV adjust = E(M::Op::And, Ty::I32, {Cmp(M::Cond::Ne, rem, zero()),
+                                            Cmp(M::Cond::Lt, E(M::Op::Xor, t, {a, b}), zero())});
+        return E(M::Op::Sub, t, {q, w ? E(M::Op::ZExt32, Ty::I64, {adjust}) : adjust});
+    }
+    case FloorModI:
+    case FloorModL: {
+        divZero();
+        MV rem = E(M::Op::SRem, t, {a, b});
+        MV adjust = E(M::Op::And, Ty::I32, {Cmp(M::Cond::Ne, rem, zero()),
+                                            Cmp(M::Cond::Lt, E(M::Op::Xor, t, {rem, b}), zero())});
+        return sel(t, adjust, E(M::Op::Add, t, {rem, b}), rem);
+    }
+    case BitCountI:
+    case BitCountL:
+        return Popcount(t, a);
+    case NlzI:
+    case NlzL:
+        return E(M::Op::Clz, Ty::I32, {a});
+    case NtzI:
+    case NtzL:
+        return E(M::Op::Ctz, Ty::I32, {a});
+    case RotlI:
+    case RotlL:
+        return E(M::Op::Rotl, t, {a, b});
+    case RotrI:
+    case RotrL:
+        return E(M::Op::Rotr, t, {a, b});
+    case ReverseBytesI:
+    case ReverseBytesL:
+        return E(M::Op::Bswap, t, {a});
+    case ReverseBytesS:
+        return E(M::Op::Sar, Ty::I32, {E(M::Op::Bswap, Ty::I32, {a}), K(16, Ty::I32)});
+    case ReverseBytesC:
+        return E(M::Op::Shr, Ty::I32, {E(M::Op::Bswap, Ty::I32, {a}), K(16, Ty::I32)});
+    case HighestOneBitI:
+    case HighestOneBitL: {
+        MV top = E(M::Op::Shr, t, {K(w ? INT64_MIN : i64(u32(0x80000000u)), t), E(M::Op::Clz, Ty::I32, {a})});
+        return sel(t, Cmp(M::Cond::Eq, a, zero()), zero(), top);
+    }
+    case LowestOneBitI:
+    case LowestOneBitL:
+        return E(M::Op::And, t, {a, E(M::Op::Neg, t, {a})});
+    case SignumI:
+    case SignumL:
+        return signOf(a, zero());
+    case CompareI:
+    case CompareL:
+        return signOf(a, b);
+    case CompareUnsignedI:
+    case CompareUnsignedL:
+        return E(M::Op::Sub, Ty::I32, {Cmp(M::Cond::Above, a, b), Cmp(M::Cond::Below, a, b)});
+    case DivideUnsignedI:
+    case DivideUnsignedL:
+        divZero();
+        return E(M::Op::UDiv, t, {a, b});
+    case RemainderUnsignedI:
+    case RemainderUnsignedL:
+        divZero();
+        return E(M::Op::URem, t, {a, b});
+    case ToUnsignedLong:
+        return E(M::Op::ZExt32, Ty::I64, {a});
+    case FloatToRawBits:
+        return E(M::Op::FToBits, Ty::I32, {a});
+    case DoubleToRawBits:
+        return E(M::Op::FToBits, Ty::I64, {a});
+    case BitsToFloat:
+        return E(M::Op::BitsToF, Ty::F32, {E(M::Op::ZExt32, Ty::I64, {a})});
+    case BitsToDouble:
+        return E(M::Op::BitsToF, Ty::F64, {a});
+    case FloatToBits:
+    case DoubleToBits:
+        return canonBits(t, a);
+    case IsNaNF:
+    case IsNaND:
+        return FCmp(M::Cond::Unordered, a, a);
+    case IsFiniteF:
+    case IsFiniteD:
+    case IsInfiniteF:
+    case IsInfiniteD: {
+        bool dbl = t == Ty::F64;
+        MV inf = K(dbl ? 0x7ff0000000000000ll : 0x7f800000, t);
+        bool finite = id == IsFiniteF || id == IsFiniteD;
+        return FCmp(finite ? M::Cond::Lt : M::Cond::Eq, FAbsBits(t, a), inf);
+    }
+    case CompareF:
+    case CompareD: {
+        MV lt = FCmp(M::Cond::Lt, a, b), gt = FCmp(M::Cond::Gt, a, b);
+        MV fast = E(M::Op::Sub, Ty::I32, {gt, lt});
+        MV slow = signOf(canonBits(t, a), canonBits(t, b));
+        return sel(Ty::I32, E(M::Op::Or, Ty::I32, {lt, gt}), fast, slow);
+    }
+    default:
+        m_error = std::string("intrinsic ") + Opt::IntrinsicName(id);
+        return M::None;
+    }
 }
 
 bool Lowering::LowerTerminator(H::BlockId hb, H::ValueId v) {
@@ -1276,15 +1566,20 @@ JitEntry Jit::Compile(VmThread& t, JMethod* m) {
     if (!g)
         return nullptr;
     Opt::PipelineStats st;
+    Opt::Intrinsify(*g);
     Opt::Optimize(*g, st);
     if (m_options.inlining) {
         Opt::InlineOptions io;
-        io.allow = [&](JMethod* callee) { return !m_vm.Native().Find(callee); };
+        io.allow = [&](JMethod* callee) {
+            return !m_vm.Native().Find(callee) && !Opt::FindIntrinsic(m_vm.U(), callee);
+        };
         io.dispatch = [&](JClass* receiver, JMethod* resolved) -> JMethod* {
             JMethod* target = m_vm.Dispatch(m_vm.Class(receiver), resolved);
             return target && !target->IsAbstract() ? target : nullptr;
         };
         Opt::Inline(*g, io);
+        if (Opt::Intrinsify(*g).calls)
+            Opt::Optimize(*g, st);
     }
     if (m_options.escapeAnalysis && Opt::ScalarReplace(*g).allocations)
         Opt::Optimize(*g, st);
