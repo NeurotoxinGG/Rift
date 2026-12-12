@@ -23,5 +23,6 @@ std::span<const LibIntrinsic> CodingIntrinsics();
 std::span<const LibIntrinsic> BitsIntrinsics();
 std::span<const LibIntrinsic> FloatParseIntrinsics();
 std::span<const LibIntrinsic> Base64Intrinsics();
+std::span<const LibIntrinsic> BigIntIntrinsics();
 
 } // namespace Rift::Lib
