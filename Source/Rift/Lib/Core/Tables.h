@@ -19,5 +19,6 @@ std::span<const LibIntrinsic> CharacterIntrinsics();
 std::span<const LibIntrinsic> StringBuilderIntrinsics();
 std::span<const LibIntrinsic> MathIntrinsics();
 std::span<const LibIntrinsic> ZipIntrinsics();
+std::span<const LibIntrinsic> CodingIntrinsics();
 
 } // namespace Rift::Lib
