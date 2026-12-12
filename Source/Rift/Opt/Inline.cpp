@@ -2,10 +2,14 @@
 
 #include "Rift/HIR/Graph.h"
 #include "Rift/HIR/GraphBuilder.h"
+#include "Rift/HIR/Verifier.h"
+#include "Rift/HIR/Printer.h"
 #include "Rift/Opt/Pipeline.h"
 #include "Rift/Universe/Universe.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <optional>
 #include <unordered_map>
@@ -60,6 +64,33 @@ private:
     std::unordered_set<ValueId> m_fallbacks;
     // The method and bci an invoke copied from a callee came from.
     std::unordered_map<ValueId, std::pair<JMethod*, u32>> m_origin;
+
+    // RIFT_VERIFY_HIR: verifies the graph after every step and reports the first one that breaks it.
+    void Check(const char* step, JMethod* m) {
+        static const bool on = std::getenv("RIFT_VERIFY_HIR") != nullptr;
+        if (!on || m_broken)
+            return;
+        std::vector<std::string> errors;
+        if (HIR::Verify(G, errors))
+            return;
+        m_broken = true;
+        const auto& s = U.Symbols();
+        std::fprintf(stderr, "[verify] %s.%s%s broken by %s %s.%s%s: %s\n", std::string(s.Str(G.Method()->owner->name)).c_str(),
+                     std::string(s.Str(G.Method()->name)).c_str(), std::string(s.Str(G.Method()->desc)).c_str(), step,
+                     std::string(s.Str(m->owner->name)).c_str(), std::string(s.Str(m->name)).c_str(),
+                     std::string(s.Str(m->desc)).c_str(), errors.empty() ? "?" : errors[0].c_str());
+    }
+    bool m_broken = false;
+
+    void Trace(JMethod* m, const char* why, u32 size) const {
+        static const bool on = std::getenv("RIFT_INLINE_TRACE") != nullptr;
+        if (!on)
+            return;
+        const auto& s = U.Symbols();
+        std::fprintf(stderr, "[inline] %s.%s: %s %s.%s%s (%u values, round %u)\n", std::string(s.Str(G.Method()->owner->name)).c_str(),
+                     std::string(s.Str(G.Method()->name)).c_str(), why, std::string(s.Str(m->owner->name)).c_str(),
+                     std::string(s.Str(m->name)).c_str(), std::string(s.Str(m->desc)).c_str(), size, m_round);
+    }
 };
 
 JMethod* Inliner::Target(ValueId invoke) {
@@ -105,6 +136,13 @@ std::unique_ptr<Graph> Inliner::Callee(JMethod* m) {
     }
     PipelineStats st;
     Optimize(*g, st);
+    if (std::getenv("RIFT_VERIFY_HIR")) {
+        std::vector<std::string> errors;
+        if (!HIR::Verify(*g, errors))
+            std::fprintf(stderr, "[verify] callee %s.%s%s: %s\n", std::string(U.Symbols().Str(m->owner->name)).c_str(),
+                         std::string(U.Symbols().Str(m->name)).c_str(), std::string(U.Symbols().Str(m->desc)).c_str(),
+                         errors[0].c_str());
+    }
     u32 size = 0;
     bool ok = true, leaf = true;
     for (BlockId b : g->ReversePostOrder())
@@ -128,15 +166,16 @@ std::unique_ptr<Graph> Inliner::Callee(JMethod* m) {
             }
         });
     if (!ok || size > O.maxCalleeSize) {
+        Trace(m, ok ? "too big" : "frame-bound", size);
         m_rejected[m] = true;
         return nullptr;
     }
     // Past the regular depth only tiny leaves go in, such as the empty constructors at the bottom of a chain of
     // constructors, which would otherwise keep every object along the chain from being scalar replaced.
     if (m_round >= O.rounds && (!leaf || size > TinyLeaf))
-        return nullptr;
+        return Trace(m, "too deep", size), nullptr;
     if (m_growth + size > m_budget)
-        return nullptr;
+        return Trace(m, "over budget", size), nullptr;
     m_growth += size;
     return g;
 }
@@ -357,6 +396,7 @@ InlineStats Inliner::Run() {
             G.ForEachValue(b, [&](ValueId) { ++size; });
         m_budget = std::min(O.maxGrowth, std::max(O.minGrowth, size * O.growthFactor));
     }
+    Check("entering the inliner", G.Method());
     for (u32 round = 0; round < O.rounds + ExtraLeafRounds; ++round) {
         m_round = round;
         std::vector<ValueId> sites;
@@ -370,8 +410,13 @@ InlineStats Inliner::Run() {
             for (ValueId v : sites) {
                 auto it = m_origin.find(v);
                 auto [method, bci] = it != m_origin.end() ? it->second : std::pair{G.Method(), G.V(v).bci};
+                // A call that never ran while profiled may just not have been reached yet, so it goes last rather
+                // than nowhere; only calls on the way to a throw stay out.
                 i64 f = O.frequency(method, bci);
-                if (f != 0)
+                ValueId term = G.Terminator(G.V(v).block);
+                if (f == 0 && term != NoIndex && G.V(term).op == Op::Throw)
+                    Trace(G.V(v).Ptr<JMethod>(), "throw path", 0);
+                else
                     ranked.push_back({f < 0 ? 1 : f, v});
             }
             std::stable_sort(ranked.begin(), ranked.end(), [](auto& a, auto& b) { return a.first > b.first; });
@@ -384,18 +429,30 @@ InlineStats Inliner::Run() {
             ValueId v = sites[i];
             JMethod* m = Target(v);
             if (!m) {
-                GuardedDispatch(v, sites);
+                JMethod* r = G.V(v).Ptr<JMethod>();
+                if (GuardedDispatch(v, sites))
+                    Check("guarded dispatch", r);
                 continue;
             }
             auto callee = Callee(m);
             if (!callee || callee->B(callee->Entry()).params.size() != G.OperandCount(v))
                 continue;
+            static const char* dump = std::getenv("RIFT_VERIFY_DUMP");
+            std::string before = dump && !m_broken && U.Symbols().Str(m->name) == dump ? HIR::Print(G) : std::string();
             InlineAt(v, *callee);
+            Check("inlining", m);
+            if (m_broken && !before.empty()) {
+                FILE* f = std::fopen("verify-dump.txt", "w");
+                std::fprintf(f, "=== callee\n%s\n=== before\n%s\n=== after\n%s\n", HIR::Print(*callee).c_str(), before.c_str(),
+                             HIR::Print(G).c_str());
+                std::fclose(f);
+            }
         }
         if (m_stats.inlined == before)
             break;
         PipelineStats st;
         Optimize(G, st);
+        Check("optimizing after inlining", G.Method());
     }
     return m_stats;
 }

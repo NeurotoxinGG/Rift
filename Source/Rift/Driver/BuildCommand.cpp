@@ -98,6 +98,10 @@ int Build(const Args& args) {
                 continue;
             Runtime::ImageMethod im;
             std::string why;
+            static const bool trace = std::getenv("RIFT_AOT_TRACE") != nullptr;
+            if (trace)
+                std::fprintf(stderr, "[aot] %s.%s%s\n", std::string(symbols.Str(m->owner->name)).c_str(),
+                             std::string(symbols.Str(m->name)).c_str(), std::string(symbols.Str(m->desc)).c_str());
             if (jit.CompileForImage(t, m, im, why))
                 image.methods.push_back(std::move(im));
             else if (++failed; std::getenv("RIFT_AOT_FAILURES"))
