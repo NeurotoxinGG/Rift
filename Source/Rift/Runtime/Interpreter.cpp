@@ -423,9 +423,15 @@ u64 Interpreter::Execute(VmThread& t, MethodCode& code, const u64* args, u32 arg
         }
         ip = next;
     };
+    // A handler owns the exception from here on, whether or not its ExceptionObject survived optimization.
+    auto catchException = [&] {
+        t.caught = t.exception;
+        t.exception = nullptr;
+    };
 #define THROW_CHECK                                                                                                    \
     if (t.exception) {                                                                                                 \
         if (in.handler != NoIndex) {                                                                                   \
+            catchException();                                                                                          \
             takeEdge(in.handler);                                                                                      \
             continue;                                                                                                  \
         }                                                                                                              \
@@ -461,8 +467,8 @@ u64 Interpreter::Execute(VmThread& t, MethodCode& code, const u64* args, u32 arg
             THROW_CHECK
             break;
         case Op::ExceptionObject:
-            *d = OfRef(t.exception);
-            t.exception = nullptr;
+            *d = OfRef(t.caught);
+            t.caught = nullptr;
             break;
         case Op::Add:
         case Op::Sub:
@@ -799,6 +805,7 @@ u64 Interpreter::Execute(VmThread& t, MethodCode& code, const u64* args, u32 arg
             else
                 t.exception = e;
             if (in.handler != NoIndex) {
+                catchException();
                 takeEdge(in.handler);
                 continue;
             }

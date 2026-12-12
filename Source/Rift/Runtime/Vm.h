@@ -61,6 +61,7 @@ struct VmThread {
     Vm* vm = nullptr;
     Object* javaThread = nullptr;
     Object* exception = nullptr;
+    Object* caught = nullptr; // taken by a handler, read by its ExceptionObject
     Frame* top = nullptr;
     std::vector<Object*> roots;
     std::vector<u64> stack;

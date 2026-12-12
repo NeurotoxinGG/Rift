@@ -357,6 +357,8 @@ u64 VmProperties(VmThread& t, const u64*) {
         "sun.nio.MaxDirectMemorySize", "-1",
         "jdk.module.illegal.native.access", "allow",
         "jdk.reflect.useNativeAccessorOnly", "true",
+        // Rift has no AWT toolkit; windows come from native libraries such as LWJGL.
+        "java.awt.headless", "true",
     };
     for (const auto& [k, v] : vm.Properties()) {
         kv.push_back(k);

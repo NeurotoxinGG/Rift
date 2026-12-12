@@ -707,6 +707,8 @@ void Vm::ForEachRoot(const std::function<void(Object*&)>& f) {
             f(t->javaThread);
         if (t->exception)
             f(t->exception);
+        if (t->caught)
+            f(t->caught);
         for (Object*& o : t->roots)
             if (o)
                 f(o);
