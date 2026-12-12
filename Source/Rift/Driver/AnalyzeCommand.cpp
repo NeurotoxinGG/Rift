@@ -104,6 +104,11 @@ int Analyze(const Args& args) {
         t.Row({"flow edges", FormatCount(s.edges)});
         t.Row({"type entries", FormatCount(s.typeEntries)});
         t.Row({"saturated nodes", FormatCount(s.saturated)});
+        t.Row({"class objects", FormatCount(s.classObjects)});
+        t.Row({"reflective roots", FormatCount(s.reflectiveRoots)});
+        t.Row({"open reflection sites", FormatCount(s.openReflectionSites)});
+        t.Row({"dynamic class loads", s.dynamicLoads ? PaintOut(Theme::Warning, FormatCount(s.dynamicLoads))
+                                                     : PaintOut(Theme::Success, "0")});
         t.Row({"propagations", FormatCount(s.propagations)});
         t.Row({"virtual call sites", FormatCount(s.virtualSites)});
         auto pct = [&](u32 n) {
