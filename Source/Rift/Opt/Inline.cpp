@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace Rift::Opt {
 
@@ -54,6 +55,7 @@ private:
     u32 m_growth = 0;
     u32 m_round = 0;
     std::unordered_map<JMethod*, bool> m_rejected;
+    std::unordered_set<ValueId> m_fallbacks;
 };
 
 JMethod* Inliner::Target(ValueId invoke) {
@@ -245,7 +247,7 @@ void Inliner::InlineAt(ValueId invoke, Graph& C) {
 // virtual call kept for receivers of any other class.
 bool Inliner::GuardedDispatch(ValueId invoke, std::vector<ValueId>& sites) {
     const Value inv = G.V(invoke);
-    if (!O.receivers || (inv.op != Op::InvokeVirtual && inv.op != Op::InvokeInterface))
+    if (!O.receivers || (inv.op != Op::InvokeVirtual && inv.op != Op::InvokeInterface) || m_fallbacks.count(invoke))
         return false;
     auto* m = inv.Ptr<JMethod>();
     ValueId recv = G.Operand(invoke, 0);
@@ -294,7 +296,7 @@ bool Inliner::GuardedDispatch(ValueId invoke, std::vector<ValueId>& sites) {
     }
     BlockId fallback = G.NewBlock();
     G.B(fallback).bci = inv.bci;
-    call(fallback, inv.op, m);
+    m_fallbacks.insert(call(fallback, inv.op, m));
     BlockId cur = b;
     for (usize i = 0; i < cands.size(); ++i) {
         ValueId test = G.Append(cur, Op::ClassIs, Type::Bool, {recv}, reinterpret_cast<u64>(cands[i].first));

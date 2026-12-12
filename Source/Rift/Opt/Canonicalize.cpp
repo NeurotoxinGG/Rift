@@ -678,6 +678,8 @@ ValueId Canonicalizer::Simplify(ValueId v) {
     }
     case Op::ArrayLength: {
         ValueId arr = m_g.Operand(v, 0);
+        while (m_g.V(arr).op == Op::NullCheck)
+            arr = m_g.Operand(arr, 0);
         if (m_g.V(arr).op == Op::NewArray)
             return ++m_stats.simplified, m_g.Operand(arr, 0);
         return NoIndex;

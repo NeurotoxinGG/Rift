@@ -164,6 +164,17 @@ void MemoryOptimizer::EliminateBoundsChecks() {
                 i32 len;
                 safe = ConstI32(G.Operand(Strip(arr), 0), len) && c < len;
             }
+            // x % d for a non-negative x and x & m lie in [0, |d|) and [0, m].
+            i32 len;
+            if (!safe && G.V(Strip(arr)).op == Op::NewArray && ConstI32(G.Operand(Strip(arr), 0), len)) {
+                const Value& ix = G.V(idx);
+                ValueId x = ix.operandCount == 2 ? G.Operand(idx, 0) : NoIndex;
+                if (ix.op == Op::Rem && ConstI32(G.Operand(idx, 1), c) && c != 0 && c != INT32_MIN &&
+                    (NonNegative(x) || CountsUpFromNonNegative(x)))
+                    safe = (c < 0 ? -c : c) <= len;
+                else if (ix.op == Op::And && ((ConstI32(G.Operand(idx, 1), c)) || ConstI32(G.Operand(idx, 0), c)) && c >= 0)
+                    safe = c < len;
+            }
         }
         if (!safe)
             continue;
