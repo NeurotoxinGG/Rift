@@ -4,6 +4,7 @@
 #include "Rift/MIR/Mir.h"
 #include "Rift/Opt/Inline.h"
 #include "Rift/Opt/Pipeline.h"
+#include "Rift/Opt/ScalarReplace.h"
 #include "Rift/R6/CodeGen.h"
 #include "Rift/Runtime/Heap.h"
 #include "Rift/Runtime/Interpreter.h"
@@ -1197,6 +1198,8 @@ Jit::Jit(Vm& vm) : m_vm(vm) {
     if (const char* e = std::getenv("RIFT_JIT_DUMP"))
         m_options.dump = e;
     m_options.trace = std::getenv("RIFT_JIT_TRACE") != nullptr;
+    if (const char* e = std::getenv("RIFT_EA"))
+        m_options.escapeAnalysis = std::string_view(e) != "0";
     if (const char* e = std::getenv("RIFT_INLINE"))
         m_options.inlining = std::string_view(e) != "0";
 }
@@ -1228,6 +1231,8 @@ JitEntry Jit::Compile(VmThread& t, JMethod* m) {
         };
         Opt::Inline(*g, io);
     }
+    if (m_options.escapeAnalysis && Opt::ScalarReplace(*g).allocations)
+        Opt::Optimize(*g, st);
 
     static std::deque<InlineCache> caches;
     auto* frameCode = new MethodCode();
