@@ -1,0 +1,276 @@
+#include "Rift/Opt/Inline.h"
+
+#include "Rift/HIR/Graph.h"
+#include "Rift/HIR/GraphBuilder.h"
+#include "Rift/Opt/Pipeline.h"
+#include "Rift/Universe/Universe.h"
+
+#include <string>
+#include <unordered_map>
+
+namespace Rift::Opt {
+
+using namespace HIR;
+
+namespace {
+
+// Packages whose methods may inspect their caller's frame; a callee that calls into them keeps its own frame.
+bool CallerSensitivePackage(std::string_view owner) {
+    static constexpr std::string_view prefixes[] = {
+        "java/lang/reflect/", "java/lang/invoke/",   "jdk/internal/reflect/", "sun/reflect/",
+        "java/lang/Class",    "java/lang/ClassLoader", "java/lang/Thread",    "java/lang/Module",
+        "java/lang/System",   "java/lang/Runtime",   "java/lang/Package",     "java/lang/StackWalker",
+        "java/util/ResourceBundle", "java/util/ServiceLoader", "java/security/AccessController",
+        "java/util/logging/", "java/sql/DriverManager", "jdk/internal/loader/", "java/lang/ModuleLayer",
+    };
+    for (std::string_view p : prefixes)
+        if (owner.starts_with(p))
+            return true;
+    return false;
+}
+
+class Inliner {
+public:
+    Inliner(Graph& g, const InlineOptions& o) : G(g), O(o), U(g.GetUniverse()) {}
+
+    InlineStats Run();
+
+private:
+    JMethod* Target(ValueId invoke);
+    std::unique_ptr<Graph> Callee(JMethod* m);
+    bool InTryBlock(ValueId v) const {
+        ValueId term = G.Terminator(G.V(v).block);
+        return term != NoIndex && G.V(term).op == Op::TryJump;
+    }
+    void InlineAt(ValueId invoke, Graph& callee);
+    BlockId SplitAfter(ValueId v);
+
+    Graph& G;
+    const InlineOptions& O;
+    Universe& U;
+    InlineStats m_stats;
+    u32 m_growth = 0;
+    u32 m_round = 0;
+    std::unordered_map<JMethod*, bool> m_rejected;
+};
+
+JMethod* Inliner::Target(ValueId invoke) {
+    const Value& x = G.V(invoke);
+    auto* m = x.Ptr<JMethod>();
+    switch (x.op) {
+    case Op::InvokeStatic:
+    case Op::InvokeSpecial:
+        return m;
+    case Op::InvokeVirtual:
+    case Op::InvokeInterface: {
+        if (x.op == Op::InvokeVirtual && (m->IsFinal() || m->IsPrivate() || m->owner->IsFinal()) && !m->IsAbstract())
+            return m;
+        const Stamp& s = G.StampOf(G.Operand(invoke, 0));
+        if (s.klass && s.IsExact() && O.dispatch) {
+            JMethod* t = O.dispatch(s.klass, m);
+            if (t)
+                ++m_stats.devirtualized;
+            return t;
+        }
+        return nullptr;
+    }
+    default:
+        return nullptr;
+    }
+}
+
+std::unique_ptr<Graph> Inliner::Callee(JMethod* m) {
+    if (m->IsNative() || m->IsAbstract() || !m->info || !m->info->code)
+        return nullptr;
+    if ((m == G.Method() && m_round > 0) || (O.allow && !O.allow(m)))
+        return nullptr;
+    if (auto it = m_rejected.find(m); it != m_rejected.end() && it->second)
+        return nullptr;
+    std::string err;
+    auto g = BuildGraph(U, m, {}, err);
+    if (!g) {
+        m_rejected[m] = true;
+        return nullptr;
+    }
+    PipelineStats st;
+    Optimize(*g, st);
+    u32 size = 0;
+    bool ok = true;
+    for (BlockId b : g->ReversePostOrder())
+        g->ForEachValue(b, [&](ValueId v) {
+            const Value& x = g->V(v);
+            if (x.op == Op::Nop || x.op == Op::Param || x.op == Op::Const)
+                return;
+            ++size;
+            switch (x.op) {
+            case Op::InvokeHandle:
+            case Op::InvokeDynamic:
+            case Op::ConstMethodType:
+            case Op::ConstMethodHandle:
+                ok = false; // resolved against the frame's own method and bytecode index
+                break;
+            default:
+                if (IsInvoke(x.op) && CallerSensitivePackage(U.Symbols().Str(x.Ptr<JMethod>()->owner->name)))
+                    ok = false;
+                break;
+            }
+        });
+    if (!ok || size > O.maxCalleeSize) {
+        m_rejected[m] = true;
+        return nullptr;
+    }
+    if (m_growth + size > O.maxGrowth)
+        return nullptr;
+    m_growth += size;
+    return g;
+}
+
+// Moves the values after v and the block's edges into a new block and returns it.
+BlockId Inliner::SplitAfter(ValueId v) {
+    BlockId b = G.V(v).block;
+    BlockId post = G.NewBlock();
+    Block& from = G.B(b);
+    Block& to = G.B(post);
+    ValueId first = G.V(v).next;
+    to.first = first;
+    to.last = first == NoIndex ? NoIndex : from.last;
+    for (ValueId x = first; x != NoIndex; x = G.V(x).next)
+        G.V(x).block = post;
+    if (first != NoIndex)
+        G.V(first).prev = NoIndex;
+    G.V(v).next = NoIndex;
+    from.last = v;
+    to.succs = std::move(from.succs);
+    from.succs.clear();
+    for (u32 i = 0; i < to.succs.size(); ++i)
+        for (PredEdge& p : G.B(to.succs[i].target).preds)
+            if (p.block == b && p.succIndex == i)
+                p.block = post;
+    to.bci = G.V(v).bci;
+    return post;
+}
+
+void Inliner::InlineAt(ValueId invoke, Graph& C) {
+    Value inv = G.V(invoke);
+    BlockId b = inv.block;
+    std::vector<ValueId> args;
+    for (u32 i = 0; i < inv.operandCount; ++i)
+        args.push_back(G.Operand(invoke, i));
+    Stamp resultStamp = G.StampOf(invoke);
+
+    BlockId post = SplitAfter(invoke);
+    ValueId result = NoIndex;
+    if (inv.type != Type::Void) {
+        result = G.AddParam(post, inv.type);
+        G.StampOf(result) = resultStamp;
+        G.ReplaceAllUses(invoke, result);
+    }
+    G.Remove(invoke);
+
+    std::vector<BlockId> rpo = C.ReversePostOrder();
+    std::vector<BlockId> bmap(C.BlockCount(), NoIndex);
+    std::vector<ValueId> vmap(C.ValueCount(), NoIndex);
+    for (BlockId cb : rpo) {
+        BlockId nb = G.NewBlock();
+        bmap[cb] = nb;
+        G.B(nb).bci = inv.bci;
+        G.B(nb).exceptional = C.B(cb).exceptional;
+        for (ValueId p : C.B(cb).params) {
+            vmap[p] = G.AddParam(nb, C.V(p).type);
+            G.StampOf(vmap[p]) = C.StampOf(p);
+        }
+    }
+    std::vector<ValueId> ops, scratch;
+    for (BlockId cb : rpo) {
+        BlockId nb = bmap[cb];
+        ValueId term = C.Terminator(cb);
+        for (ValueId v = C.B(cb).first; v != NoIndex; v = C.V(v).next) {
+            const Value& x = C.V(v);
+            if (v == term)
+                break;
+            ops.clear();
+            for (u32 i = 0; i < x.operandCount; ++i)
+                ops.push_back(vmap[C.Operand(v, i)]);
+            ValueId nv = G.Append(nb, x.op, x.type, ops, x.aux);
+            G.V(nv).bci = inv.bci;
+            G.StampOf(nv) = C.StampOf(v);
+            vmap[v] = nv;
+        }
+        const Value& t = C.V(term);
+        if (t.op == Op::Return) {
+            std::vector<ValueId> ret;
+            if (result != NoIndex && t.operandCount) {
+                ValueId rv = vmap[C.Operand(term, 0)];
+                if (G.V(rv).type != inv.type)
+                    rv = G.Append(nb, Op::Narrow, inv.type, {rv});
+                ret.push_back(rv);
+            }
+            ValueId j = G.Terminate(nb, Op::Jump, {}, {{post, ret}});
+            G.V(j).bci = inv.bci;
+            continue;
+        }
+        const auto& succs = C.B(cb).succs;
+        u32 edgeArgs = 0;
+        for (const Edge& e : succs)
+            edgeArgs += e.argCount;
+        std::vector<ValueId> fixed;
+        for (u32 i = 0; i + edgeArgs < t.operandCount; ++i)
+            fixed.push_back(vmap[C.Operand(term, i)]);
+        std::vector<std::vector<ValueId>> edgeVals(succs.size());
+        std::vector<EdgeSpec> edges;
+        for (u32 s = 0; s < succs.size(); ++s) {
+            for (ValueId a : C.EdgeArgs(cb, s, scratch))
+                edgeVals[s].push_back(vmap[a]);
+        }
+        for (u32 s = 0; s < succs.size(); ++s)
+            edges.push_back({bmap[succs[s].target], edgeVals[s]});
+        u64 aux = t.aux;
+        if (t.op == Op::Switch) {
+            auto* src = t.Ptr<SwitchTable>();
+            auto* keys = static_cast<i32*>(G.GetArena().Allocate(sizeof(i32) * std::max<u32>(src->count, 1), alignof(i32)));
+            std::copy(src->keys, src->keys + src->count, keys);
+            aux = reinterpret_cast<u64>(G.GetArena().New<SwitchTable>(SwitchTable{src->count, keys}));
+        }
+        ValueId nt = G.Terminate(nb, t.op, fixed, edges, aux);
+        G.V(nt).bci = inv.bci;
+    }
+    ValueId j = G.Terminate(b, Op::Jump, {}, {{bmap[C.Entry()], args}});
+    G.V(j).bci = inv.bci;
+    ++m_stats.inlined;
+}
+
+InlineStats Inliner::Run() {
+    for (u32 round = 0; round < O.rounds; ++round) {
+        m_round = round;
+        std::vector<ValueId> sites;
+        for (BlockId b : G.ReversePostOrder())
+            G.ForEachValue(b, [&](ValueId v) {
+                if (IsInvoke(G.V(v).op) && !InTryBlock(v))
+                    sites.push_back(v);
+            });
+        u32 before = m_stats.inlined;
+        for (ValueId v : sites) {
+            JMethod* m = Target(v);
+            if (!m)
+                continue;
+            auto callee = Callee(m);
+            if (!callee || callee->B(callee->Entry()).params.size() != G.OperandCount(v))
+                continue;
+            InlineAt(v, *callee);
+        }
+        if (m_stats.inlined == before)
+            break;
+        PipelineStats st;
+        Optimize(G, st);
+    }
+    return m_stats;
+}
+
+} // namespace
+
+InlineStats Inline(Graph& g, const InlineOptions& options) {
+    Inliner in(g, options);
+    return in.Run();
+}
+
+} // namespace Rift::Opt
