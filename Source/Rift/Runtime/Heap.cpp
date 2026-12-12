@@ -27,6 +27,7 @@ constexpr usize BitmapBytesPerRegion = WordsPerRegion * 8;
 constexpr usize ZeroChunk = usize(64) << 10;
 constexpr usize MediumObject = usize(16) << 10;
 constexpr usize MinOldTrigger = usize(64) << 20;
+constexpr usize MinHole = 256;
 const u8* const HighestAddress = reinterpret_cast<const u8*>(~uintptr_t(0));
 
 usize EnvSize(const char* name, usize fallback) {
@@ -70,6 +71,8 @@ Heap::Heap(Vm& vm) : m_vm(vm) {
     m_trace = std::getenv("RIFT_GC_TRACE") != nullptr;
     m_verify = std::getenv("RIFT_GC_VERIFY") != nullptr;
     m_oldTrigger = m_stress ? m_nursery * 4 : MinOldTrigger;
+    m_tenureAge = u32(std::min<usize>(EnvSize("RIFT_GC_TENURE", 3), 15));
+    m_survivorLimit = m_nursery / 2;
     m_nextCollection = m_nursery;
 
     m_reserved = ((m_limit * 2 + (usize(256) << 20)) + RegionSize - 1) & ~(RegionSize - 1);
@@ -220,7 +223,20 @@ bool Heap::IsObject(const void* p) const {
     return kind != Kind::Free && kind != Kind::LargeTail && IsStart(static_cast<const u8*>(p));
 }
 
-bool Heap::NewYoungRegion() {
+// Eden is the holes left in nursery regions by tenured objects, then fresh regions.
+bool Heap::RefillYoung(usize bytes) {
+    for (; m_holedCursor < m_holed.size(); ++m_holedCursor) {
+        Region& r = m_regions[m_holed[m_holedCursor]];
+        while (r.kind == Kind::Young && r.nextFree < r.free.size()) {
+            Range g = r.free[r.nextFree++];
+            if (usize(g.end - g.begin) >= bytes) {
+                m_current = &r;
+                m_top = m_end = g.begin;
+                m_youngLimit = g.end;
+                return true;
+            }
+        }
+    }
     Region* r = TakeRegion(Kind::Young);
     if (!r)
         return false;
@@ -231,6 +247,32 @@ bool Heap::NewYoungRegion() {
     m_end = r->zeroed ? m_youngLimit : m_top;
     r->zeroed = false;
     return true;
+}
+
+void* Heap::AllocateSurvivor(usize bytes) {
+    if (usize(m_survEnd - m_survTop) < bytes) {
+        Region* r = TakeRegion(Kind::Survivor);
+        if (!r)
+            return nullptr;
+        r->zeroed = false;
+        m_survivorRegions.push_back(u32(r - m_regions.data()));
+        m_survTop = r->base;
+        m_survEnd = r->base + RegionSize;
+    }
+    u8* p = m_survTop;
+    m_survTop += bytes;
+    SetStart(p);
+    return p;
+}
+
+// An old slot now names a survivor: its page is scanned again at the next scavenge.
+void Heap::Remember(Object** slot) {
+    u32 i = IndexOf(slot);
+    if (i >= m_highWater)
+        return;
+    Kind k = m_regions[i].kind;
+    if (k == Kind::Old || k == Kind::Large || k == Kind::LargeTail)
+        m_rememberedNext.push_back(reinterpret_cast<u8*>(reinterpret_cast<uintptr_t>(slot) & ~uintptr_t(VM::PageSize - 1)));
 }
 
 void Heap::ExtendYoung(usize bytes) {
@@ -263,7 +305,7 @@ void* Heap::Allocate(usize bytes) {
             ExtendYoung(bytes);
         else if (bytes > MediumObject && left >= MediumObject)
             return AllocateOld(bytes, true);
-        else if (!NewYoungRegion())
+        else if (!RefillYoung(bytes))
             return nullptr;
         if (usize(m_end - m_top) < bytes)
             ExtendYoung(bytes);
@@ -366,7 +408,8 @@ void* Heap::AllocateLarge(usize bytes) {
 }
 
 void Heap::PinForever(Object* o) {
-    if (IsYoung(o))
+    o->flags |= PermanentBit;
+    if (IsYoung(o) && !(o->flags & TenuredBit))
         m_foreverYoung.push_back(o);
 }
 
@@ -426,7 +469,7 @@ template <typename F> void Heap::ForEachSlot(Object* o, const u8* lo, const u8* 
 }
 
 void Heap::PinYoung(Object* o) {
-    if (o->flags & PinnedBit)
+    if (o->flags & (PinnedBit | TenuredBit))
         return;
     o->flags |= PinnedBit;
     m_pinnedNow.push_back(o);
@@ -437,27 +480,37 @@ void Heap::Evacuate(Object*& slot) {
     Object* o = slot;
     if (!IsYoung(o))
         return;
-    if (o->flags & ForwardedBit) {
+    u32 f = o->flags;
+    if (f & ForwardedBit) {
         slot = reinterpret_cast<Object*>(o->klass);
-        if (m_verify && IndexOf(slot) >= m_highWater)
-            std::fprintf(stderr, "[rift] bogus forward of %p (flags %u, start %d) to %p from slot %p\n",
-                         static_cast<void*>(o), o->flags, IsStart(reinterpret_cast<u8*>(o)), static_cast<void*>(slot),
-                         static_cast<void*>(&slot));
+        if (u32 i = IndexOf(slot); m_regions[i].kind == Kind::Survivor)
+            Remember(&slot);
         return;
     }
-    if (o->flags & PinnedBit)
+    if (f & (PinnedBit | TenuredBit))
         return;
     usize size = SizeOf(o);
-    auto* n = static_cast<Object*>(AllocateOld(size, false));
-    if (!n) {
-        std::fprintf(stderr, "rift: out of memory while promoting %zu bytes\n", size);
-        std::abort();
+    u32 age = (f & AgeMask) >> AgeShift;
+    Object* n = nullptr;
+    bool survivor = !m_promoteAll && age + 1 < m_tenureAge && m_survived + size <= m_survivorLimit;
+    if (survivor && (n = static_cast<Object*>(AllocateSurvivor(size)))) {
+        m_survived += size;
+    } else {
+        survivor = false;
+        n = static_cast<Object*>(AllocateOld(size, false));
+        if (!n) {
+            std::fprintf(stderr, "rift: out of memory while promoting %zu bytes\n", size);
+            std::abort();
+        }
+        m_promoted += size;
     }
     std::memcpy(n, o, size);
+    n->flags = (f & ~AgeMask) | (survivor ? (age + 1) << AgeShift : 0);
     o->klass = reinterpret_cast<RClass*>(n);
     o->flags |= ForwardedBit;
     slot = n;
-    m_promoted += size;
+    if (survivor)
+        Remember(&slot);
     m_queue.push_back(n);
 }
 
@@ -494,39 +547,65 @@ void Heap::ScanWrittenPage(u8* page) {
         }
 }
 
-void Heap::PromoteInPlace(Region& r) {
-    r.kind = Kind::Old;
-    r.pinned = false;
+// Keeps what stays in a nursery region, tenured objects and those pinned now (or, after marking, the live tenured
+// ones), and makes the space between them holes for new objects. Returns the bytes kept; an empty region is freed.
+usize Heap::RetireNurseryRegion(Region& r, bool afterMark) {
     r.free.clear();
     r.nextFree = 0;
+    r.pinned = false;
     u8* cursor = r.base;
-    usize live = 0;
+    usize kept = 0;
     for (usize w = 0; w < WordsPerRegion; ++w)
         for (u64 bits = r.starts[w]; bits; bits &= bits - 1) {
             u32 b = u32(std::countr_zero(bits));
             u8* p = r.base + ((w * 64 + b) << 3);
             auto* o = reinterpret_cast<Object*>(p);
-            if (!(o->flags & PinnedBit)) {
+            u32 f = o->flags;
+            bool keep = afterMark ? (f & MarkBit) && (f & TenuredBit)
+                                  : (f & (PinnedBit | TenuredBit)) && !(f & ForwardedBit);
+            if (!keep) {
                 r.starts[w] &= ~(u64(1) << b);
                 continue;
             }
-            if (p > cursor)
-                r.free.push_back({cursor, p});
             usize size = SizeOf(o);
-            live += size;
+            if (afterMark) {
+                o->flags &= ~MarkBit;
+                m_tenuredYoung.push_back(o);
+            } else if (!(f & TenuredBit)) {
+                o->flags |= TenuredBit;
+                m_tenuredYoung.push_back(o);
+                m_oldUsed += size;
+            }
+            if (usize(p - cursor) >= MinHole)
+                r.free.push_back({cursor, p});
+            kept += size;
             cursor = p + size;
         }
-    if (cursor < r.base + RegionSize)
+    if (!kept) {
+        FreeRegion(r);
+        return 0;
+    }
+    if (usize(r.base + RegionSize - cursor) >= MinHole)
         r.free.push_back({cursor, r.base + RegionSize});
-    m_oldUsed += live;
-    m_old.push_back(u32(&r - m_regions.data()));
+    if (!r.free.empty())
+        m_holed.push_back(u32(&r - m_regions.data()));
+    return kept;
 }
 
-void Heap::Scavenge() {
+void Heap::Scavenge(bool promoteAll) {
     auto start = std::chrono::steady_clock::now();
     ++m_youngCollections;
-    m_promoted = 0;
+    m_promoted = m_survived = 0;
+    m_promoteAll = promoteAll;
     usize nursery = m_used;
+    std::vector<u32> from = std::move(m_young);
+    m_young.clear();
+    m_holed.clear();
+    m_holedCursor = 0;
+    m_current = nullptr;
+    m_top = m_end = m_youngLimit = nullptr;
+    m_survTop = m_survEnd = nullptr;
+    m_survivorRegions.clear();
 
     ScanThreads([this](const void* p) {
         if (Object* o = ObjectContaining(p, true))
@@ -544,7 +623,9 @@ void Heap::Scavenge() {
             PinYoung(o);
     m_foreverYoung.clear();
 
-    m_pages.clear();
+    m_pages.swap(m_remembered);
+    m_remembered.clear();
+    m_rememberedNext.clear();
     for (u32 i = 0; i < m_highWater;) {
         auto oldKind = [&](u32 j) {
             Kind k = m_regions[j].kind;
@@ -560,9 +641,12 @@ void Heap::Scavenge() {
         VM::WrittenPages(m_regions[i].base, usize(j - i) << RegionShift, m_watched, m_pages);
         i = j;
     }
+    std::sort(m_pages.begin(), m_pages.end());
+    m_pages.erase(std::unique(m_pages.begin(), m_pages.end()), m_pages.end());
     usize pages = m_pages.size();
 
     m_queue.assign(m_pinnedNow.begin(), m_pinnedNow.end());
+    m_queue.insert(m_queue.end(), m_tenuredYoung.begin(), m_tenuredYoung.end());
     m_vm.ForEachRoot([this](Object*& o) { Evacuate(o); });
     for (u8* page : m_pages)
         ScanWrittenPage(page);
@@ -577,38 +661,41 @@ void Heap::Scavenge() {
             return o;
         if (o->flags & ForwardedBit)
             return reinterpret_cast<Object*>(o->klass);
-        return (o->flags & PinnedBit) ? o : nullptr;
+        return (o->flags & (PinnedBit | TenuredBit)) ? o : nullptr;
     });
 
-    u32 promotedRegions = 0;
-    for (u32 i : m_young) {
-        Region& r = m_regions[i];
-        if (r.pinned) {
-            PromoteInPlace(r);
-            ++promotedRegions;
-        } else {
-            FreeRegion(r);
-        }
-    }
+    usize pinned = m_pinnedNow.size();
+    for (u32 i : from)
+        if (RetireNurseryRegion(m_regions[i], false))
+            m_young.push_back(i);
     for (Object* o : m_pinnedNow)
         o->flags &= ~PinnedBit;
-    usize pinned = m_pinnedNow.size();
     m_pinnedNow.clear();
-    m_young.clear();
-    m_current = nullptr;
-    m_top = m_end = m_youngLimit = nullptr;
+    for (u32 i : m_survivorRegions) {
+        m_regions[i].kind = Kind::Young;
+        m_young.push_back(i);
+    }
+    if (!m_survivorRegions.empty() && usize(m_survEnd - m_survTop) >= MinHole) {
+        Region& r = m_regions[m_survivorRegions.back()];
+        r.free = {{m_survTop, m_survEnd}};
+        m_holed.push_back(m_survivorRegions.back());
+    }
+    m_survTop = m_survEnd = nullptr;
     m_used = 0;
     m_nextCollection = m_nursery;
+    std::sort(m_rememberedNext.begin(), m_rememberedNext.end());
+    m_rememberedNext.erase(std::unique(m_rememberedNext.begin(), m_rememberedNext.end()), m_rememberedNext.end());
+    m_remembered.swap(m_rememberedNext);
     VM::ResetWritten(m_base, usize(m_highWater) << RegionShift, m_watched);
     if (m_verify)
         Verify("young");
     if (m_trace)
         std::fprintf(stderr,
-                     "[rift] young gc #%u: %.1f MB nursery, %.1f MB promoted, %zu pinned in %u regions, %zu pages, "
-                     "old %.1f MB, committed %.1f MB, %.2f ms\n",
-                     m_youngCollections, double(nursery) / (1 << 20), double(m_promoted) / (1 << 20), pinned,
-                     promotedRegions, pages, double(m_oldUsed) / (1 << 20), double(m_committed) / (1 << 20),
-                     Millis(start));
+                     "[rift] young gc #%u: %.1f MB nursery, %.1f MB survived, %.1f MB promoted, %zu pinned, %zu "
+                     "pages, %zu remembered, old %.1f MB, committed %.1f MB, %.2f ms\n",
+                     m_youngCollections, double(nursery) / (1 << 20), double(m_survived) / (1 << 20),
+                     double(m_promoted) / (1 << 20), pinned, pages, m_remembered.size(),
+                     double(m_oldUsed) / (1 << 20), double(m_committed) / (1 << 20), Millis(start));
 }
 
 void Heap::CollectYoung() {
@@ -616,7 +703,7 @@ void Heap::CollectYoung() {
         return;
     m_collecting = true;
     ++m_collections;
-    Scavenge();
+    Scavenge(false);
     m_collecting = false;
     if (m_oldUsed >= m_oldTrigger || (m_stress && m_youngCollections % 4 == 0))
         CollectFull();
@@ -644,6 +731,16 @@ void Heap::Drain() {
 void Heap::Sweep() {
     usize live = 0;
     m_old.clear();
+    m_tenuredYoung.clear();
+    m_holed.clear();
+    m_holedCursor = 0;
+    std::vector<u32> young = std::move(m_young);
+    m_young.clear();
+    for (u32 i : young)
+        if (usize kept = RetireNurseryRegion(m_regions[i], true)) {
+            live += kept;
+            m_young.push_back(i);
+        }
     for (u32 i = 0; i < m_highWater; ++i) {
         Region& r = m_regions[i];
         if (r.kind == Kind::Large) {
@@ -696,8 +793,7 @@ void Heap::CollectFull() {
         return;
     m_collecting = true;
     ++m_collections;
-    if (!m_young.empty())
-        Scavenge();
+    Scavenge(true);
     auto start = std::chrono::steady_clock::now();
     usize before = m_oldUsed;
     ScanThreads([this](const void* p) {
@@ -723,57 +819,49 @@ void Heap::CollectFull() {
     m_collecting = false;
 }
 
-// RIFT_GC_VERIFY: after each collection every reference in roots and old objects must name an object start, and
-// the nursery must be empty.
+// RIFT_GC_VERIFY: after each collection every reference in roots and heap objects must name an object start, and
+// an old slot naming a survivor must be on a remembered page.
 void Heap::Verify(const char* when) {
     usize bad = 0;
-    auto check = [&](Object* o, const char* from, const void* holder) {
-        if (!o)
-            return;
-        if (!IsObject(o) || IsYoung(o) || (o->flags & (ForwardedBit | PinnedBit)) || !o->klass) {
-            if (++bad <= 10)
-                std::fprintf(stderr, "[rift] verify %s: bad ref %p kind %d start %d young %d flags %u from %s %p (%s)\n", when, static_cast<void*>(o),
-                             IndexOf(o) < m_highWater ? int(m_regions[IndexOf(o)].kind) : -1, IndexOf(o) < m_highWater && IsStart(reinterpret_cast<u8*>(o)), IsYoung(o), IndexOf(o) < m_highWater ? o->flags : 0,
-                             from, holder, holder && IsObject(holder) ? reinterpret_cast<const Object*>(holder)->klass->Name().data() : "");
-        }
+    auto report = [&](Object* o, const char* why, const void* holder) {
+        if (++bad <= 10)
+            std::fprintf(stderr, "[rift] verify %s: %s %p (flags %x) from %p (region kind %d, holder %p flags %x)\n", when, why, static_cast<void*>(o),
+                         IndexOf(o) < m_highWater ? o->flags : 0u, holder,
+                         IndexOf(holder) < m_highWater ? int(m_regions[IndexOf(holder)].kind) : -1,
+                         IndexOf(holder) < m_highWater ? static_cast<void*>(ObjectContaining(holder, false)) : nullptr,
+                         IndexOf(holder) < m_highWater && ObjectContaining(holder, false) ? ObjectContaining(holder, false)->flags : 0u);
     };
-    m_vm.ForEachRoot([&](Object*& o) {
-        static char where[256];
-        std::snprintf(where, sizeof(where), "root");
-        if (VmThread* t = CurrentThread; t && o && !IsObject(o)) {
-            auto* p = reinterpret_cast<u64*>(&o);
-            if (!t->roots.empty() && &o >= t->roots.data() && &o < t->roots.data() + t->roots.size())
-                std::snprintf(where, sizeof(where), "thread root %zu of %zu", usize(&o - t->roots.data()), t->roots.size());
-            for (Frame* fr = t->top; fr; fr = fr->parent)
-                if (p >= fr->slots && p < fr->slots + fr->code->slotCount) {
-                    std::snprintf(where, sizeof(where), "%s slot %zu pc %u",
-                                  fr->code->method ? m_vm.Sym().Str(fr->code->method->name).data() : "?",
-                                  usize(p - fr->slots), fr->pc);
-                    break;
-                }
+    auto check = [&](Object* o, const void* holder) {
+        if (!o)
+            return true;
+        if (!IsObject(o) || !o->klass || (o->flags & (ForwardedBit | PinnedBit))) {
+            report(o, "bad reference", holder);
+            return false;
         }
-        const char* what = where;
-        check(o, what, &o);
-    });
+        return true;
+    };
+    m_vm.ForEachRoot([&](Object*& o) { check(o, &o); });
     for (u32 i = 0; i < m_highWater; ++i) {
         Region& r = m_regions[i];
-        if (r.kind == Kind::Large) {
-            auto* o = reinterpret_cast<Object*>(r.base);
-            ForEachSlot(o, nullptr, HighestAddress, [&](Object*& s) { check(s, "large", o); });
-        }
-        if (r.kind != Kind::Old)
+        bool old = r.kind == Kind::Old || r.kind == Kind::Large;
+        if (!old && r.kind != Kind::Young)
             continue;
         for (usize w = 0; w < WordsPerRegion; ++w)
             for (u64 bits = r.starts[w]; bits; bits &= bits - 1) {
                 auto* o = reinterpret_cast<Object*>(r.base + ((w * 64 + usize(std::countr_zero(bits))) << 3));
                 if (!o->klass)
                     continue;
-                ForEachSlot(o, nullptr, HighestAddress, [&](Object*& s) { check(s, "object", o); });
+                ForEachSlot(o, nullptr, HighestAddress, [&](Object*& s) {
+                    if (!check(s, &s) || !old || !s || !IsYoung(s) || (s->flags & TenuredBit))
+                        return;
+                    u8* page = reinterpret_cast<u8*>(reinterpret_cast<uintptr_t>(&s) & ~uintptr_t(VM::PageSize - 1));
+                    if (!std::binary_search(m_remembered.begin(), m_remembered.end(), page))
+                        report(s, "unremembered survivor", &s);
+                });
             }
     }
     if (bad)
-        std::fprintf(stderr, "[rift] verify %s: %zu bad references (heap %p, %u regions)\n", when, bad,
-                     static_cast<void*>(m_base), m_highWater);
+        std::fprintf(stderr, "[rift] verify %s: %zu bad references\n", when, bad);
 }
 
 } // namespace Rift::Runtime

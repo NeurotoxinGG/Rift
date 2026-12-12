@@ -18,13 +18,14 @@ void InitThreadStack(VmThread& t);
 
 // Generational region heap.
 //
-// New objects are bump-allocated in nursery regions. A scavenge copies the reachable ones into old regions, except
-// those a native stack or register may point to (interior pointers included), which are pinned: their region is
-// promoted in place. Old space is mark-swept without moving; empty regions go back to the OS.
+// New objects are bump-allocated in nursery regions. A scavenge copies the reachable ones into survivor regions, or
+// into old space once they are old enough. Objects a native stack or register may point to (interior pointers
+// included), or that native code holds, are pinned: they stay where they are and count as old from then on, and new
+// objects are allocated in the holes around them. Old space is mark-swept; empty regions go back to the OS.
 //
 // There is no write barrier. The heap is reserved with OS write watching, and the scavenger visits the reference
-// slots of old objects on pages written since the last collection, so compiled code, the interpreter and native
-// code store references with plain moves.
+// slots of old objects on pages written since the last collection, plus the pages it left holding references to
+// survivors, so compiled code, the interpreter and native code store references with plain moves.
 class Heap {
 public:
     static constexpr usize LargeObjectSize = usize(256) << 10;
@@ -65,7 +66,8 @@ public:
     void Unpin(Object* o);
 
 private:
-    enum class Kind : u8 { Free, Young, Old, Large, LargeTail };
+    // Survivor: a nursery region receiving survivors during a scavenge; it becomes Young afterwards.
+    enum class Kind : u8 { Free, Young, Survivor, Old, Large, LargeTail };
     struct Range {
         u8* begin;
         u8* end;
@@ -102,7 +104,10 @@ private:
     void FreeRegion(Region& r);
     bool CommitRegion(Region& r);
     void DecommitRegion(Region& r);
-    bool NewYoungRegion();
+    bool RefillYoung(usize bytes);
+    void* AllocateSurvivor(usize bytes);
+    void Remember(Object** slot);
+    usize RetireNurseryRegion(Region& r, bool afterMark);
     void ExtendYoung(usize bytes);
     void* AllocateOld(usize bytes, bool zero);
     bool RefillOld(usize bytes);
@@ -113,11 +118,10 @@ private:
     template <typename F> void ForEachSlot(Object* o, const u8* lo, const u8* hi, F&& f);
     void CollectYoung();
     void CollectFull();
-    void Scavenge();
+    void Scavenge(bool promoteAll);
     void PinYoung(Object* o);
     void Evacuate(Object*& slot);
     void ScanWrittenPage(u8* page);
-    void PromoteInPlace(Region& r);
     void Mark(Object* o);
     void Drain();
     void Sweep();
@@ -133,6 +137,8 @@ private:
     u32 m_highWater = 0;
     std::vector<u32> m_freeCommitted;
     std::vector<u32> m_young;
+    std::vector<u32> m_holed;
+    u32 m_holedCursor = 0;
     std::vector<u32> m_old;
 
     Region* m_current = nullptr;
@@ -153,6 +159,16 @@ private:
     std::vector<Object*> m_queue;
     std::vector<Object*> m_pinnedNow;
     std::vector<Object*> m_foreverYoung;
+    std::vector<Object*> m_tenuredYoung;
+    std::vector<u8*> m_remembered;
+    std::vector<u8*> m_rememberedNext;
+    std::vector<u32> m_survivorRegions;
+    u8* m_survTop = nullptr;
+    u8* m_survEnd = nullptr;
+    usize m_survived = 0;
+    usize m_survivorLimit = 0;
+    u32 m_tenureAge = 3;
+    bool m_promoteAll = false;
     std::unordered_map<Object*, u32> m_pins;
     std::vector<u8*> m_pages;
     usize m_promoted = 0;

@@ -34,6 +34,10 @@ inline constexpr u32 ArrayHeaderSize = sizeof(Array);
 inline constexpr u32 MarkBit = 1;
 inline constexpr u32 ForwardedBit = 2; // evacuated: the klass word holds the new address
 inline constexpr u32 PinnedBit = 4;
+inline constexpr u32 TenuredBit = 8;     // old, though it sits in a nursery region where it was pinned
+inline constexpr u32 PermanentBit = 16;  // never moves: compiled code embeds its address
+inline constexpr u32 AgeShift = 8;       // scavenges survived
+inline constexpr u32 AgeMask = 0xfu << AgeShift;
 
 inline u32 ElementShift(BasicType t) {
     switch (t) {
