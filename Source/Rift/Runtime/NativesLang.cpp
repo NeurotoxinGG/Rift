@@ -130,9 +130,10 @@ u64 SleepNanos0(VmThread& t, const u64* a) {
 u64 Start0(VmThread& t, const u64* a) { return V(t).StartThread(t, ArgRef(a, 0)), 0; }
 
 u64 HoldsLock(VmThread& t, const u64* a) {
-    (void)t;
-    (void)a;
-    return 1;
+    Object* o = ArgRef(a, 0);
+    if (!o)
+        return Throw(t, "java/lang/NullPointerException");
+    return V(t).HoldsLock(t, o);
 }
 
 u64 Interrupt0(VmThread& t, const u64* a) {
@@ -392,13 +393,13 @@ u64 Handle0(VmThread&, const u64*) { return RetLong(0); }
 
 u64 GetCallerClass(VmThread& t, const u64*) {
     Vm& vm = V(t);
-    int skip = 0;
-    for (Frame* f = t.top; f; f = f->parent) {
+    Frame* f = t.top;
+    if (f)
+        f = f->parent;
+    for (; f; f = f->parent) {
         JMethod* m = f->code->method;
         std::string_view owner = vm.Sym().Str(m->owner->name), name = vm.Sym().Str(m->name);
-        if (owner == "java/lang/reflect/Method" && name == "invoke")
-            continue;
-        if (skip++ < 1)
+        if ((owner == "java/lang/reflect/Method" && name == "invoke") || owner.starts_with("jdk/internal/reflect/"))
             continue;
         return Ret(vm.Mirror(t, vm.Class(m->owner)));
     }
@@ -552,6 +553,7 @@ void RegisterLangNatives(Natives& n) {
     n.Register("java/lang/ref/Reference", "refersTo0", "(Ljava/lang/Object;)Z", RefersTo0);
     n.Register("java/lang/ref/PhantomReference", "refersTo0", "(Ljava/lang/Object;)Z", RefersTo0);
     n.Register("java/lang/ref/Reference", "clear0", "()V", Clear0);
+    n.Register("java/lang/ref/PhantomReference", "clear0", "()V", Clear0);
     n.Register("java/lang/ref/Reference", "getAndClearReferencePendingList", "()Ljava/lang/ref/Reference;", Null);
     n.Register("java/lang/ref/Reference", "hasReferencePendingList", "()Z", False);
     n.Register("java/lang/ref/Reference", "waitForReferencePendingList", "()V", WaitForPendingList);

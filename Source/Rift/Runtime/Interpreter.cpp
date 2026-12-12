@@ -5,6 +5,7 @@
 #include "Rift/Runtime/Heap.h"
 #include "Rift/Runtime/Natives.h"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdlib>
@@ -160,6 +161,12 @@ bool CompareFloat(u64 aux, f64 a, f64 b) {
     default:
         return false;
     }
+}
+
+std::string JavaName(std::string_view internal) {
+    std::string s(internal);
+    std::replace(s.begin(), s.end(), '/', '.');
+    return s;
 }
 
 Symbol CallSiteDescriptor(JMethod* m, u32 bci) {
@@ -641,7 +648,8 @@ u64 Interpreter::Execute(VmThread& t, MethodCode& code, const u64* args, u32 arg
             auto* target = reinterpret_cast<RClass*>(in.aux);
             if (o && !m_vm.IsAssignable(o->klass, target))
                 THROW_NEW("java/lang/ClassCastException",
-                          std::format("class {} cannot be cast to class {}", o->klass->Name(), target->Name()))
+                          std::format("class {} cannot be cast to class {}", JavaName(o->klass->Name()),
+                                      JavaName(target->Name())))
             *d = s[in.a];
             break;
         }
@@ -649,7 +657,7 @@ u64 Interpreter::Execute(VmThread& t, MethodCode& code, const u64* args, u32 arg
             auto* arr = static_cast<Array*>(Ref(s[in.a]));
             Object* v = Ref(s[in.b]);
             if (v && !m_vm.IsAssignable(v->klass, arr->klass->component))
-                THROW_NEW("java/lang/ArrayStoreException", std::string(v->klass->Name()))
+                THROW_NEW("java/lang/ArrayStoreException", JavaName(v->klass->Name()))
             break;
         }
         case Op::ClassInit: {

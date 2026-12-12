@@ -1,6 +1,7 @@
 #include "Rift/Runtime/Natives.h"
 
-#include "Rift/Runtime/Interpreter.h"
+#include "Rift/ClassFile/ClassPath.h"
+#include "Rift/Runtime/NativeSupport.h"
 
 #include <cstdio>
 #include <format>
@@ -14,6 +15,8 @@ Natives::Natives(Vm& vm) : m_vm(vm) {
     RegisterMiscNatives(*this);
     RegisterReflectNatives(*this);
     RegisterZipNatives(*this);
+    RegisterInvokeNatives(*this);
+    RegisterNioFsNatives(*this);
 }
 
 Natives::~Natives() = default;
@@ -81,6 +84,71 @@ void Natives::ForEachRoot(const std::function<void(Object*&)>& f) {
     for (Object*& o : m_globalRefs)
         if (o)
             f(o);
+    for (auto& [k, m] : m_packageModules)
+        f(m);
+    if (m_javaBase)
+        f(m_javaBase);
+    if (m_bootUnnamed)
+        f(m_bootUnnamed);
+}
+
+namespace {
+
+std::string_view PackageOf(std::string_view name) {
+    usize slash = name.rfind('/');
+    return slash == std::string_view::npos ? std::string_view{} : name.substr(0, slash);
+}
+
+} // namespace
+
+Object* Natives::ModuleOf(VmThread& t, RClass* c) {
+    while (c->isArray)
+        c = c->component;
+    if (c->isPrimitive)
+        return m_javaBase;
+    bool library = m_vm.GetClassPath().IsLibraryClass(c->jc->name) || !c->jc->file;
+    auto it = m_packageModules.find(std::string(PackageOf(c->Name())));
+    if (it != m_packageModules.end())
+        return it->second;
+    if (library || !m_vm.SystemLoader())
+        return m_javaBase ? m_bootUnnamed : nullptr;
+    return m_vm.SystemLoader()->At<Object*>(Off(t, "java/lang/ClassLoader", "unnamedModule"));
+}
+
+void Natives::OnMirrorCreated(VmThread& t, RClass* c, Object* mirror) {
+    if (Object* m = ModuleOf(t, c))
+        mirror->At<Object*>(Off(t, "java/lang/Class", "module")) = m;
+}
+
+void Natives::DefineModule(VmThread& t, Object* module, Array* packages) {
+    Object* nameObj = module->At<Object*>(Off(t, "java/lang/Module", "name"));
+    std::string name = nameObj ? m_vm.StringUtf8(nameObj) : "";
+    for (i32 i = 0; packages && i < packages->length; ++i) {
+        std::string pkg = m_vm.StringUtf8(packages->Elements<Object*>()[i]);
+        std::replace(pkg.begin(), pkg.end(), '.', '/');
+        m_packageModules[pkg] = module;
+    }
+    if (name == "java.base")
+        m_javaBase = module;
+    u32 moduleOff = Off(t, "java/lang/Class", "module");
+    m_vm.ForEachClass([&](RClass& c) {
+        if (c.mirror && !c.mirror->At<Object*>(moduleOff))
+            c.mirror->At<Object*>(moduleOff) = ModuleOf(t, &c);
+    });
+}
+
+void Natives::SystemLoaderReady(VmThread& t) {
+    u32 moduleOff = Off(t, "java/lang/Class", "module");
+    u32 loaderOff = Off(t, "java/lang/Class", "classLoader");
+    m_vm.ForEachClass([&](RClass& c) {
+        RClass* e = &c;
+        while (e->isArray)
+            e = e->component;
+        if (!c.mirror || e->isPrimitive || !e->jc->file || m_vm.GetClassPath().IsLibraryClass(e->jc->name))
+            return;
+        c.mirror->At<Object*>(loaderOff) = m_vm.SystemLoader();
+        c.mirror->At<Object*>(moduleOff) = ModuleOf(t, &c);
+    });
 }
 
 bool Natives::IsDaemon(Vm& vm, Object* javaThread) {

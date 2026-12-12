@@ -131,9 +131,18 @@ u64 GetSystemTimeZoneId(VmThread& t, const u64*) {
 
 u64 GetNamedCon(VmThread&, const u64*) { return 0; }
 
+u64 DefineModule0(VmThread& t, const u64* a) {
+    V(t).Native().DefineModule(t, ArgRef(a, 0), static_cast<Array*>(ArgRef(a, 4)));
+    return 0;
+}
+
+u64 SetBootLoaderUnnamedModule0(VmThread& t, const u64* a) {
+    V(t).Native().SetBootUnnamedModule(ArgRef(a, 0));
+    return 0;
+}
+
 } // namespace
 
-void Natives::OnMirrorCreated(VmThread&, RClass*, Object*) {}
 
 void Natives::OnInitialized(VmThread& t, RClass* c) {
     if (c->Name() == "jdk/internal/misc/UnsafeConstants") {
@@ -278,7 +287,7 @@ void RegisterMiscNatives(Natives& n) {
                DefineClass0);
 
     constexpr std::string_view M = "java/lang/Module";
-    n.Register(M, "defineModule0", "", Noop);
+    n.Register(M, "defineModule0", "", DefineModule0);
     n.Register(M, "addReads0", "", Noop);
     n.Register(M, "addExports0", "", Noop);
     n.Register(M, "addExportsToAll0", "", Noop);
@@ -288,7 +297,8 @@ void RegisterMiscNatives(Natives& n) {
                GetSystemPackageNames);
     n.Register("jdk/internal/loader/BootLoader", "getSystemPackageLocation", "(Ljava/lang/String;)Ljava/lang/String;",
                Null);
-    n.Register("jdk/internal/loader/BootLoader", "setBootLoaderUnnamedModule0", "(Ljava/lang/Module;)V", Noop);
+    n.Register("jdk/internal/loader/BootLoader", "setBootLoaderUnnamedModule0", "(Ljava/lang/Module;)V",
+               SetBootLoaderUnnamedModule0);
     n.Register("jdk/internal/loader/NativeLibraries", "findBuiltinLib", "(Ljava/lang/String;)Ljava/lang/String;",
                FindBuiltinLib);
     n.Register("jdk/internal/loader/NativeLibraries", "load", "", NativeLibrariesLoad);

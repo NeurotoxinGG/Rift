@@ -187,6 +187,10 @@ public:
     bool MonitorExit(VmThread& t, Object* o);
     bool Wait(VmThread& t, Object* o, i64 millis);
     bool Notify(VmThread& t, Object* o, bool all);
+    bool HoldsLock(VmThread& t, Object* o) {
+        auto it = m_monitors.find(o);
+        return it != m_monitors.end() && it->second->owner == &t;
+    }
     GlobalLock& Lock() { return m_lock; }
     void YieldLock(VmThread& t);
 

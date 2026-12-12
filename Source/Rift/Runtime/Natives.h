@@ -37,6 +37,12 @@ public:
     void ForEachRoot(const std::function<void(Object*&)>& f);
     std::vector<Object*>& GlobalRefs() { return m_globalRefs; }
 
+    // Module membership of classes, as the class library defines modules.
+    void DefineModule(VmThread& t, Object* module, Array* packages);
+    void SetBootUnnamedModule(Object* m) { m_bootUnnamed = m; }
+    Object* ModuleOf(VmThread& t, RClass* c);
+    void SystemLoaderReady(VmThread& t);
+
 private:
     struct PairHash {
         usize operator()(const std::pair<RClass*, JMethod*>& p) const {
@@ -57,6 +63,9 @@ private:
     std::unordered_map<std::string, void*> m_jniSymbols;
     std::unordered_set<std::string> m_reportedMissing;
     std::vector<Object*> m_globalRefs;
+    std::unordered_map<std::string, Object*> m_packageModules;
+    Object* m_javaBase = nullptr;
+    Object* m_bootUnnamed = nullptr;
 };
 
 // Natives are registered per area of the class library.
@@ -66,6 +75,8 @@ void RegisterIoNatives(Natives& n);
 void RegisterMiscNatives(Natives& n);
 void RegisterReflectNatives(Natives& n);
 void RegisterZipNatives(Natives& n);
+void RegisterInvokeNatives(Natives& n);
+void RegisterNioFsNatives(Natives& n);
 
 // Helpers for native implementations.
 inline Object* ArgRef(const u64* args, u32 i) { return reinterpret_cast<Object*>(args[i]); }

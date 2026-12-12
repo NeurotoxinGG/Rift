@@ -487,7 +487,10 @@ Object* Vm::Mirror(VmThread& t, RClass* c) {
         m->At<u16>(FieldOffset(modifiers)) = u16(mods & ~AccSuper);
     if (accessFlags)
         m->At<u16>(FieldOffset(accessFlags)) = c->jc->access;
-    if (classLoader && m_systemLoader && c->jc->file && !m_cp.IsLibraryClass(c->jc->name))
+    RClass* element = c;
+    while (element->isArray)
+        element = element->component;
+    if (classLoader && m_systemLoader && element->jc->file && !m_cp.IsLibraryClass(element->jc->name))
         m->At<Object*>(FieldOffset(classLoader)) = m_systemLoader;
     m_natives->OnMirrorCreated(t, c, m);
     return m;
@@ -791,6 +794,12 @@ bool Vm::Boot(VmThread& t) {
     Call(t, Method("java/lang/System", "initPhase3", "()V"), nullptr, 0);
     if (t.exception)
         return false;
+    auto* loader = reinterpret_cast<Object*>(
+        Call(t, Method("java/lang/ClassLoader", "getSystemClassLoader", "()Ljava/lang/ClassLoader;"), nullptr, 0));
+    if (t.exception)
+        return false;
+    m_systemLoader = loader;
+    m_natives->SystemLoaderReady(t);
     m_booted = true;
     return true;
 }
