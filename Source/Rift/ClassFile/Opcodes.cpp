@@ -28,9 +28,11 @@ u32 InstructionLength(const u8* code, u32 pc, u32 codeLength) {
         return pc + len <= codeLength ? len : 0;
     }
     u32 base = (pc + 4) & ~3u;
-    if (base + 12 > codeLength)
+    if (base + 8 > codeLength)
         return 0;
     if (op == u8(Bc::TableSwitch)) {
+        if (base + 12 > codeLength)
+            return 0;
         i32 lo = i32(ReadU4(code + base + 4));
         i32 hi = i32(ReadU4(code + base + 8));
         if (hi < lo)
