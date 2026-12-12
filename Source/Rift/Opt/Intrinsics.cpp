@@ -578,6 +578,7 @@ IntrinsifyStats Intrinsify(Graph& g) {
             auto access = MatchUnsafe(u, g.V(v).Ptr<JMethod>());
             if (!access)
                 continue;
+            BlockId b = g.V(v).block;
             ops.clear();
             for (u32 i = 1; i < g.OperandCount(v); ++i)
                 ops.push_back(g.Operand(v, i));
@@ -587,6 +588,7 @@ IntrinsifyStats Intrinsify(Graph& g) {
             if (t != Type::Void)
                 g.ReplaceAllUses(v, r);
             g.Remove(v);
+            g.CollapseTryJump(b); // a raw access cannot throw, so a try region around it is gone
             ++stats.unsafe;
             continue;
         }
@@ -606,6 +608,7 @@ IntrinsifyStats Intrinsify(Graph& g) {
         g.V(r).bci = g.V(v).bci;
         g.ReplaceAllUses(v, r);
         g.Remove(v);
+        g.CollapseTryJump(b);
         ++stats.calls;
     }
     return stats;
