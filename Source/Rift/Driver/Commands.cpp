@@ -207,8 +207,11 @@ int Hir(const Args& args) {
     }
     std::string_view only = args.Get("method");
     u32 shown = 0;
-    for (JMethod& m : c->methods) {
-        if (!m.info->code || (!only.empty() && symbols.Str(m.name) != only))
+    bool synthetic = args.Has("synthetic");
+    std::vector<JClass*> classes{c};
+    for (usize ci = 0; ci < classes.size(); ++ci) {
+    for (JMethod& m : classes[ci]->methods) {
+        if (!m.info->code || (ci == 0 && !only.empty() && symbols.Str(m.name) != only))
             continue;
         ++shown;
         std::string err;
@@ -228,6 +231,11 @@ int Hir(const Args& args) {
         std::string text = HIR::Print(*g);
         Out(Terminal::Get().Colors(Stream::Out) ? HighlightHir(text) : text);
         Out("\n");
+    }
+    if (synthetic)
+        for (JClass* g : universe.SyntheticClasses())
+            if (std::find(classes.begin(), classes.end(), g) == classes.end())
+                classes.push_back(g);
     }
     if (!shown)
         Diagnostics::Get().Error(only.empty() ? std::format("'{}' has no methods with code", className)
@@ -271,19 +279,15 @@ int HirCheck(const Args& args) {
     bool trace = args.Has("trace");
     Opt::PipelineStats st;
     u64 optValues = 0, optBlocks = 0;
-    for (const std::string& name : names) {
-        task->SetMessage(name);
-        task->Advance();
-        JClass* c = universe.Lookup(name);
-        if (!c) {
-            ++reasons["class did not link"];
-            continue;
-        }
+    u32 generated = 0;
+    auto checkClass = [&](JClass* c) {
+        std::string_view name = symbols.Str(c->name);
         for (JMethod& m : c->methods) {
             if (!m.info->code)
                 continue;
             if (trace)
-                std::fprintf(stderr, "%s.%s%s\n", name.c_str(), symbols.Str(m.name).data(), symbols.Str(m.desc).data());
+                std::fprintf(stderr, "%.*s.%s%s\n", int(name.size()), name.data(), symbols.Str(m.name).data(),
+                             symbols.Str(m.desc).data());
             std::string err;
             auto g = HIR::BuildGraph(universe, &m, {}, err);
             if (!g) {
@@ -310,7 +314,17 @@ int HirCheck(const Args& args) {
                                                      symbols.Str(m.desc), errors[0]));
             }
         }
+    };
+    for (const std::string& name : names) {
+        task->SetMessage(name);
+        task->Advance();
+        if (JClass* c = universe.Lookup(name))
+            checkClass(c);
+        else
+            ++reasons["class did not link"];
     }
+    for (; generated < universe.SyntheticClasses().size(); ++generated)
+        checkClass(universe.SyntheticClasses()[generated]);
     invalid || failed ? task->Fail(std::format("{} methods, {} failed", FormatCount(built), FormatCount(failed)))
                       : task->Finish(std::format("{} methods", FormatCount(built)));
     progress.Stop();
@@ -319,6 +333,7 @@ int HirCheck(const Args& args) {
         double secs = SecondsSince(start);
         Table t({"metric", "value"}, {Table::Align::Left, Table::Align::Right});
         t.Row({"methods built", FormatCount(built)});
+        t.Row({"generated classes", FormatCount(generated)});
         t.Row({"failed", failed ? PaintOut(Theme::Warning, FormatCount(failed)) : PaintOut(Theme::Success, "0")});
         t.Row({"invalid", invalid ? PaintOut(Theme::Error, FormatCount(invalid)) : PaintOut(Theme::Success, "0")});
         auto delta = [](u64 before, u64 after) {
@@ -371,7 +386,9 @@ void RegisterCommands(App& app) {
              .summary = "Print the HIR graphs of a class",
              .options = WithClassPath({{.name = "method", .shortName = 'm', .kind = OptionKind::Value,
                                         .valueName = "name", .help = "Only print methods with this name"},
-                                       Optimize}),
+                                       Optimize,
+                                       {.name = "synthetic", .shortName = 's',
+                                        .help = "Also print classes generated while building"}}),
              .positionals = {{.name = "class", .help = "Class name, e.g. java.lang.String or net/minecraft/Foo"}},
              .examples = {"rift hir -cp Out/Smoke Hello -m sum"},
              .run = Hir});
