@@ -61,6 +61,7 @@ void InitThreadStack(VmThread& t) {
     ULONG_PTR low, high;
     GetCurrentThreadStackLimits(&low, &high);
     t.stackHigh = high;
+    t.stackLimit = low + std::min<u64>((high - low) / 4, u64(1) << 20);
 }
 
 Heap::Heap(Vm& vm) : m_vm(vm) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Rift/R6/CodeHeap.h"
+#include "Rift/Runtime/Interpreter.h"
 #include "Rift/Runtime/Vm.h"
 
 #include <deque>
@@ -16,7 +17,6 @@ namespace Rift::Runtime {
 
 struct ImageMethod;
 
-using JitEntry = u64 (*)(VmThread* thread, const u64* args);
 
 struct JitOptions {
     bool enabled = true;

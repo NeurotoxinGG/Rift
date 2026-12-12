@@ -101,6 +101,8 @@ struct VmThread {
     u64 savedRegs[15] = {};
     u64 savedRsp = 0;
     u64 stackHigh = 0;
+    // Compiled code throws StackOverflowError when its frame would sit below this address.
+    u64 stackLimit = 0;
 };
 
 // Keeps objects referenced from C++ locals alive across allocations.

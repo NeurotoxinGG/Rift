@@ -40,7 +40,9 @@ struct MethodCode {
 };
 
 class Jit;
-using JitEntry = u64 (*)(VmThread* thread, const u64* args);
+// Compiled code takes its first RegisterArgs argument slots in registers and the rest through a pointer.
+constexpr u32 RegisterArgs = 3;
+using JitEntry = u64 (*)(VmThread* thread, u64 a0, u64 a1, u64 a2, const u64* rest);
 
 class Interpreter {
 public:

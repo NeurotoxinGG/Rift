@@ -256,7 +256,7 @@ i64 Ptr(const void* p) { return i64(reinterpret_cast<uintptr_t>(p)); }
 constexpr i64 OffException = offsetof(VmThread, exception);
 constexpr i64 OffCaught = offsetof(VmThread, caught);
 constexpr i64 OffTop = offsetof(VmThread, top);
-constexpr i64 OffDepth = offsetof(VmThread, nativeDepth);
+constexpr i64 OffStackLimit = offsetof(VmThread, stackLimit);
 constexpr i64 OffFrameParent = offsetof(Frame, parent);
 constexpr i64 OffFrameCode = offsetof(Frame, code);
 constexpr i64 OffFrameSlots = offsetof(Frame, slots);
@@ -265,7 +265,6 @@ constexpr i64 OffKlass = offsetof(Object, klass);
 constexpr i64 OffLength = offsetof(Array, length);
 constexpr i64 OffInit = offsetof(RClass, init);
 constexpr i64 OffComponent = offsetof(RClass, component);
-constexpr u32 MaxDepth = 4000;
 
 Symbol CallSiteDescriptor(JMethod* m, u32 bci) {
     const Code* c = m->info ? m->info->code : nullptr;
@@ -472,6 +471,7 @@ private:
     }
     std::vector<MV> EdgeArgs(H::BlockId hb, u32 succ);
     MV StoreArgs(H::ValueId v, u32 first);
+    std::vector<MV> EntryArgs(MV target, H::ValueId v);
 
     bool LowerValue(H::ValueId v);
     MV LowerIntrinsic(H::ValueId v);
@@ -570,10 +570,6 @@ void Lowering::PushFrame() {
 
 void Lowering::PopFrame() {
     St(M::Mem::U64, m_thread, OffTop, Ld(M::Mem::U64, Ty::I64, m_frame, OffFrameParent));
-    if (m_leaf)
-        return;
-    MV d = Ld(M::Mem::U32, Ty::I32, m_thread, OffDepth);
-    St(M::Mem::U32, m_thread, OffDepth, E(M::Op::Sub, Ty::I32, {d, K(1, Ty::I32)}));
 }
 
 // A leaf calls nothing outside its cold throwing paths and never catches, so it needs neither a stack depth check
@@ -679,6 +675,26 @@ std::vector<M::ValueId> Lowering::EdgeArgs(H::BlockId hb, u32 succ) {
     out.reserve(args.size());
     for (H::ValueId a : args)
         out.push_back(Get(a));
+    return out;
+}
+
+// The operands of a call to compiled code: thread, the first RegisterArgs arguments in registers, and the argument
+// area holding the rest.
+std::vector<M::ValueId> Lowering::EntryArgs(MV target, H::ValueId v) {
+    std::vector<MV> out{target, m_thread};
+    u32 n = G.OperandCount(v);
+    for (u32 i = 0; i < n && i < RegisterArgs; ++i) {
+        H::ValueId o = G.Operand(v, i);
+        H::Type t = G.V(o).type;
+        out.push_back(t == H::Type::F32 || t == H::Type::F64 ? To64(t, Get(o)) : Get(o));
+    }
+    if (n > RegisterArgs) {
+        for (u32 i = RegisterArgs; i < n; ++i) {
+            H::ValueId o = G.Operand(v, i);
+            St(M::Mem::U64, m_argArea, 8 * i64(i - RegisterArgs), To64(G.V(o).type, Get(o)));
+        }
+        out.push_back(m_argArea);
+    }
     return out;
 }
 
@@ -1153,7 +1169,6 @@ bool Lowering::LowerValue(H::ValueId v) {
     case H::Op::InvokeDynamic:
     case H::Op::InvokeHandle: {
         auto* m = x.Ptr<JMethod>();
-        MV area = StoreArgs(v, 0);
         MV n = K(G.OperandCount(v));
         SetSite(x.bci);
         MV res;
@@ -1178,26 +1193,31 @@ bool Lowering::LowerValue(H::ValueId v) {
             m_cur = found;
             Branch(Cmp(M::Cond::Eq, e, K(0)), slow, fast);
             m_cur = fast;
-            F.Jump(m_cur, join, {F.EmitN(m_cur, M::Op::CallInd, Ty::I64, {e, m_thread, area})});
+            F.Jump(m_cur, join, {F.EmitN(m_cur, M::Op::CallInd, Ty::I64, EntryArgs(e, v))});
             m_cur = slow;
+            MV area = StoreArgs(v, 0);
             F.Jump(m_cur, join, {Call(Fn(&HInvokeVirtual), Ty::I64, {m_thread, KMethod(m), area, n, c})});
             m_cur = join;
         } else if (x.op == H::Op::InvokeHandle) {
             Symbol desc = CallSiteDescriptor(G.Method(), x.bci);
             Unrelocatable("method handle call");
+            MV area = StoreArgs(v, 0);
             res = Call(Fn(&HInvokeHandle), Ty::I64, {m_thread, K(Ptr(m)), K(desc.id), area, n});
         } else if (NativeFn fn = m_vm.Native().Find(m)) {
+            MV area = StoreArgs(v, 0);
             res = CallNamed(Fn(fn), "native:" + MethodKey(m), Ty::I64, {m_thread, area});
         } else if (m->IsNative() || m->IsAbstract() || m->id >= Jit::TableSize) {
+            MV area = StoreArgs(v, 0);
             res = Call(Fn(&HInvoke), Ty::I64, {m_thread, KMethod(m), area, n});
         } else {
             MV e = Ld(M::Mem::U64, Ty::I64, KS(m_table + m->id, "slot:" + MethodKey(m)), 0);
-            MB join = NewBlock(), fast = NewBlock(), slow = NewBlock();
+            MB join = NewBlock(), fast = NewBlock(), slow = NewBlock(true);
             res = F.AddParam(join, Ty::I64);
             Branch(Cmp(M::Cond::Eq, e, K(0)), slow, fast);
             m_cur = fast;
-            F.Jump(m_cur, join, {F.EmitN(m_cur, M::Op::CallInd, Ty::I64, {e, m_thread, area})});
+            F.Jump(m_cur, join, {F.EmitN(m_cur, M::Op::CallInd, Ty::I64, EntryArgs(e, v))});
             m_cur = slow;
+            MV area = StoreArgs(v, 0);
             F.Jump(m_cur, join, {Call(Fn(&HInvoke), Ty::I64, {m_thread, KMethod(m), area, n})});
             m_cur = join;
         }
@@ -1575,7 +1595,11 @@ bool Lowering::Run(std::string& error) {
     MB entry = NewBlock();
     m_cur = entry;
     m_thread = E(M::Op::Thread, Ty::I64);
-    MV args = E(M::Op::Args, Ty::I64);
+    const auto& entryParams = G.B(G.Entry()).params;
+    std::vector<MV> incoming;
+    for (u32 i = 0; i < std::min<u32>(u32(entryParams.size()), RegisterArgs); ++i)
+        incoming.push_back(E(M::Op::Args, Ty::I64, {}, i));
+    MV rest = entryParams.size() > RegisterArgs ? E(M::Op::Args, Ty::I64, {}, RegisterArgs) : M::None;
     m_frame = E(M::Op::StackAddr, Ty::I64, {}, sizeof(Frame));
     m_argArea = E(M::Op::StackAddr, Ty::I64, {}, 8 * i64(maxArgs));
     for (H::BlockId b : rpo) {
@@ -1590,13 +1614,9 @@ bool Lowering::Run(std::string& error) {
     m_leaf = IsLeaf(rpo);
     // Prologue: depth check, then push a frame whose pc indexes the call sites recorded in m_frameCode.
     if (!m_leaf) {
-    MV depth = Ld(M::Mem::U32, Ty::I32, m_thread, OffDepth);
-    MV depth1 = E(M::Op::Add, Ty::I32, {depth, K(1, Ty::I32)});
-    St(M::Mem::U32, m_thread, OffDepth, depth1);
     MB overflow = NewBlock(true), body = NewBlock();
-    Branch(Cmp(M::Cond::Above, depth1, K(MaxDepth, Ty::I32)), overflow, body);
+    Branch(Cmp(M::Cond::Below, m_frame, Ld(M::Mem::U64, Ty::I64, m_thread, OffStackLimit)), overflow, body);
     m_cur = overflow;
-    St(M::Mem::U32, m_thread, OffDepth, depth);
     Call(Fn(&HThrow), Ty::I64, {m_thread, K(i64(ThrowKind::StackOverflow)), K(0), K(0)});
     F.Ret(m_cur, K(0));
     m_cur = body;
@@ -1606,7 +1626,11 @@ bool Lowering::Run(std::string& error) {
     const auto& hparams = G.B(G.Entry()).params;
     for (u32 i = 0; i < hparams.size(); ++i) {
         H::Type t = G.V(hparams[i]).type;
-        params.push_back(Ld(LoadMem(t == H::Type::Bool ? H::Type::I32 : t), MirTy(t), args, 8 * i64(i)));
+        if (i < RegisterArgs)
+            params.push_back(From64(t, incoming[i]));
+        else
+            params.push_back(
+                Ld(LoadMem(t == H::Type::Bool ? H::Type::I32 : t), MirTy(t), rest, 8 * i64(i - RegisterArgs)));
     }
     F.Jump(m_cur, m_head[G.Entry()], params);
 
@@ -1791,6 +1815,12 @@ JitEntry Jit::Compile(VmThread& t, JMethod* m) {
     }
     if (!m_options.dump.empty() && name.find(m_options.dump) != std::string::npos)
         std::fprintf(stderr, "%s", f.Print().c_str());
+    if (const char* bytes = std::getenv("RIFT_JIT_BYTES"); bytes && name.find(bytes) != std::string::npos)
+        if (std::FILE* out = std::fopen(std::format("jit-{}.bin", m_compiled).c_str(), "wb")) {
+            std::fwrite(code.data(), 1, code.size(), out);
+            std::fclose(out);
+            std::fprintf(stderr, "[jit] wrote jit-%u.bin for %s\n", m_compiled, name.c_str());
+        }
     void* entry = m_heap.Install(code);
     if (!entry)
         return nullptr;
