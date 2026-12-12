@@ -126,6 +126,12 @@ public:
     u32 UseCount(ValueId v) const;
 
     void ReplaceAllUses(ValueId from, ValueId to);
+    // Replaces b's terminator with a Jump along successor 'keep', preserving its arguments.
+    void FoldToJump(BlockId b, u32 keep);
+    void RemoveParam(BlockId b, u32 index);
+    void RemoveUnreachableBlocks();
+    // Appends 'to' onto 'from' when 'from' ends in a Jump whose only predecessor edge targets 'to'.
+    bool MergeIntoPredecessor(BlockId from, BlockId to);
     void Remove(ValueId v);
     void Unlink(ValueId v);
     void RemoveBlockEdges(BlockId b);

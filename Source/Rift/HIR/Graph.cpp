@@ -141,6 +141,137 @@ void Graph::RemoveBlockEdges(BlockId b) {
     m_blocks[b].succs.clear();
 }
 
+void Graph::FoldToJump(BlockId b, u32 keep) {
+    ValueId term = Terminator(b);
+    std::vector<ValueId> args;
+    EdgeArgs(b, keep, args);
+    BlockId target = m_blocks[b].succs[keep].target;
+    u32 bci = m_values[term].bci;
+    Remove(term);
+    ValueId j = Terminate(b, Op::Jump, {}, {{target, args}});
+    m_values[j].bci = bci;
+}
+
+void Graph::RemoveParam(BlockId b, u32 index) {
+    Block& blk = m_blocks[b];
+    ValueId param = blk.params[index];
+    RIFT_ASSERT(!HasUses(param));
+    for (const PredEdge& p : blk.preds) {
+        ValueId term = Terminator(p.block);
+        Value& tv = m_values[term];
+        auto& succs = m_blocks[p.block].succs;
+        u32 slot = succs[p.succIndex].argBegin + index;
+        for (u32 i = slot; i < tv.operandCount; ++i)
+            RemoveUse(tv.operandBegin + i);
+        for (u32 i = slot; i + 1 < tv.operandCount; ++i)
+            m_operands[tv.operandBegin + i].value = m_operands[tv.operandBegin + i + 1].value;
+        --tv.operandCount;
+        for (u32 i = slot; i < tv.operandCount; ++i)
+            AddUse(tv.operandBegin + i);
+        --succs[p.succIndex].argCount;
+        for (Edge& e : succs)
+            if (e.argBegin > slot)
+                --e.argBegin;
+    }
+    blk.params.erase(blk.params.begin() + index);
+    for (u32 i = index; i < blk.params.size(); ++i)
+        m_values[blk.params[i]].aux = i;
+    m_values[param].op = Op::Nop;
+    m_values[param].block = NoIndex;
+}
+
+void Graph::RemoveUnreachableBlocks() {
+    std::vector<u8> reachable(m_blocks.size(), 0);
+    for (BlockId b : ReversePostOrder())
+        reachable[b] = 1;
+    for (BlockId b = 0; b < m_blocks.size(); ++b) {
+        if (reachable[b] || m_blocks[b].dead)
+            continue;
+        if (ValueId t = Terminator(b); t != NoIndex) {
+            RemoveBlockEdges(b);
+            Value& tv = m_values[t];
+            for (u32 i = 0; i < tv.operandCount; ++i)
+                RemoveUse(tv.operandBegin + i);
+            tv.operandCount = 0;
+        }
+    }
+    for (BlockId b = 0; b < m_blocks.size(); ++b) {
+        if (reachable[b] || m_blocks[b].dead)
+            continue;
+        for (ValueId v = m_blocks[b].first; v != NoIndex;) {
+            ValueId next = m_values[v].next;
+            Value& val = m_values[v];
+            for (u32 i = 0; i < val.operandCount; ++i)
+                RemoveUse(val.operandBegin + i);
+            val.operandCount = 0;
+            v = next;
+        }
+    }
+    for (BlockId b = 0; b < m_blocks.size(); ++b) {
+        if (reachable[b] || m_blocks[b].dead)
+            continue;
+        Block& blk = m_blocks[b];
+        for (ValueId v = blk.first; v != NoIndex;) {
+            ValueId next = m_values[v].next;
+            m_values[v].op = Op::Nop;
+            m_values[v].block = NoIndex;
+            m_values[v].firstUse = NoIndex;
+            v = next;
+        }
+        for (ValueId p : blk.params) {
+            m_values[p].op = Op::Nop;
+            m_values[p].block = NoIndex;
+            m_values[p].firstUse = NoIndex;
+        }
+        blk = Block{};
+        blk.dead = true;
+    }
+}
+
+bool Graph::MergeIntoPredecessor(BlockId from, BlockId to) {
+    if (from == to || to == 0)
+        return false;
+    ValueId jump = Terminator(from);
+    Block& tb = m_blocks[to];
+    if (jump == NoIndex || m_values[jump].op != Op::Jump || tb.preds.size() != 1 || tb.dead)
+        return false;
+    if (ValueId tt = Terminator(to); tt != NoIndex && m_values[tt].op == Op::TryJump)
+        for (ValueId v = m_blocks[from].first; v != jump; v = m_values[v].next)
+            if (MayThrow(m_values[v].op))
+                return false;
+    std::vector<ValueId> args;
+    EdgeArgs(from, 0, args);
+    for (u32 i = 0; i < tb.params.size(); ++i) {
+        ReplaceAllUses(tb.params[i], args[i]);
+        m_values[tb.params[i]].op = Op::Nop;
+        m_values[tb.params[i]].block = NoIndex;
+    }
+    tb.params.clear();
+    Remove(jump);
+    Block& fb = m_blocks[from];
+    for (ValueId v = tb.first; v != NoIndex; v = m_values[v].next)
+        m_values[v].block = from;
+    if (tb.first != NoIndex) {
+        m_values[tb.first].prev = fb.last;
+        if (fb.last == NoIndex)
+            fb.first = tb.first;
+        else
+            m_values[fb.last].next = tb.first;
+        fb.last = tb.last;
+    }
+    fb.succs = std::move(tb.succs);
+    for (u32 i = 0; i < fb.succs.size(); ++i)
+        for (PredEdge& p : m_blocks[fb.succs[i].target].preds)
+            if (p.block == to && p.succIndex == i)
+                p.block = from;
+    if (fb.bci == NoIndex)
+        fb.bci = tb.bci;
+    fb.exceptional |= tb.exceptional;
+    tb = Block{};
+    tb.dead = true;
+    return true;
+}
+
 ValueId Graph::AddParam(BlockId b, Type t) {
     ValueId v = NewValue(Op::Param, t, b, {}, m_blocks[b].params.size());
     m_blocks[b].params.push_back(v);
