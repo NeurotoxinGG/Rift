@@ -195,6 +195,11 @@ private:
         ValueId small = G.InsertBefore(at, Op::Compare, Type::Bool, {c.limit, k32(INT32_MIN + span)}, u64(Cond::Lt));
         ValueId sub = G.InsertBefore(at, Op::Sub, Type::I32, {c.limit, k32(span)});
         ValueId mainLimit = G.InsertBefore(at, Op::Select, Type::I32, {small, k32(INT32_MIN), sub});
+        // The main loop also stops short of INT_MAX, so i + c for the small offsets in its body never wraps; the
+        // remainder loop runs the iterations past that.
+        constexpr i64 Headroom = 4096;
+        ValueId big = G.InsertBefore(at, Op::Compare, Type::Bool, {mainLimit, k32(INT32_MAX - Headroom)}, u64(Cond::Gt));
+        mainLimit = G.InsertBefore(at, Op::Select, Type::I32, {big, k32(INT32_MAX - Headroom), mainLimit});
         (void)lb;
 
         ValueId ops[2];

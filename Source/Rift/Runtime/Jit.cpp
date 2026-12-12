@@ -13,6 +13,7 @@
 #include "Rift/Opt/RangeChecks.h"
 #include "Rift/Opt/Reassociate.h"
 #include "Rift/Opt/ScalarReplace.h"
+#include "Rift/Opt/Widen.h"
 #include "Rift/R6/CodeGen.h"
 #include "Rift/R6/Cpu.h"
 #include "Rift/Runtime/Heap.h"
@@ -1776,6 +1777,10 @@ std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot)
     if (Opt::LicmStats ls = Opt::OptimizeLoops(*g); ls.hoisted || ls.promoted)
         Opt::Optimize(*g, st);
     if (m_options.unroll && Opt::UnrollLoops(*g).loops)
+        Opt::Optimize(*g, st);
+    if (Opt::WidenStats ws = Opt::WidenConversions(*g); ws.conversions || ws.distributed)
+        Opt::Optimize(*g, st);
+    if (Opt::LinearizeSums(*g))
         Opt::Optimize(*g, st);
     if (Opt::Reassociate(*g).trees)
         Opt::Optimize(*g, st);
