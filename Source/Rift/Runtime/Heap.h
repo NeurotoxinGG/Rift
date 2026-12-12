@@ -1,7 +1,9 @@
 #pragma once
 
+#include "Rift/Runtime/GcWorkers.h"
 #include "Rift/Runtime/Object.h"
 
+#include <memory>
 #include <functional>
 #include <unordered_map>
 #include <vector>
@@ -78,6 +80,7 @@ private:
         std::vector<Range> free; // old: holes found by the last sweep
         u32 nextFree = 0;
         u32 span = 0; // large: regions the object covers
+        usize live = 0; // bytes found live by the last sweep
         Kind kind = Kind::Free;
         bool committed = false;
         bool zeroed = true;
@@ -122,9 +125,10 @@ private:
     void PinYoung(Object* o);
     void Evacuate(Object*& slot);
     void ScanWrittenPage(u8* page);
-    void Mark(Object* o);
-    void Drain();
+    void MarkParallel(std::vector<Object*>& roots);
+    void SweepRegion(Region& r);
     void Sweep();
+    void AdaptTenuring();
     void TrimFreeRegions(usize keep);
     void Verify(const char* when);
 
@@ -156,6 +160,8 @@ private:
     usize m_oldUsed = 0;
     usize m_oldTrigger = 0;
 
+    std::unique_ptr<GcWorkers> m_workers;
+    u32 m_maxTenureAge = 3;
     std::vector<Object*> m_queue;
     std::vector<Object*> m_pinnedNow;
     std::vector<Object*> m_foreverYoung;

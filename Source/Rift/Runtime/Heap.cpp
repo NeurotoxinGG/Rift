@@ -5,6 +5,7 @@
 #include "Rift/Runtime/Vm.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstdio>
@@ -71,7 +72,9 @@ Heap::Heap(Vm& vm) : m_vm(vm) {
     m_trace = std::getenv("RIFT_GC_TRACE") != nullptr;
     m_verify = std::getenv("RIFT_GC_VERIFY") != nullptr;
     m_oldTrigger = m_stress ? m_nursery * 4 : MinOldTrigger;
-    m_tenureAge = u32(std::min<usize>(EnvSize("RIFT_GC_TENURE", 3), 15));
+    m_maxTenureAge = m_tenureAge = u32(std::clamp<usize>(EnvSize("RIFT_GC_TENURE", 3), 1, 15));
+    u32 cores = std::max(1u, std::thread::hardware_concurrency());
+    m_workers = std::make_unique<GcWorkers>(u32(std::clamp<usize>(EnvSize("RIFT_GC_THREADS", std::min(8u, (cores + 1) / 2)), 1, 64)));
     m_survivorLimit = m_nursery / 2;
     m_nextCollection = m_nursery;
 
@@ -321,7 +324,7 @@ void* Heap::AllocateTenured(usize bytes) {
     bytes = (bytes + 7) & ~usize(7);
     if (bytes >= LargeObjectSize)
         return AllocateLarge(bytes);
-    if (m_oldUsed + bytes >= m_oldTrigger && !m_collecting)
+    if (Used() + bytes > m_limit && !m_collecting)
         CollectFull();
     return AllocateOld(bytes, true);
 }
@@ -372,7 +375,7 @@ void* Heap::AllocateOld(usize bytes, bool zero) {
 }
 
 void* Heap::AllocateLarge(usize bytes) {
-    if (!m_collecting && (m_oldUsed + bytes >= m_oldTrigger || Used() + bytes > m_limit))
+    if (!m_collecting && Used() + bytes > m_limit)
         CollectFull();
     if (Used() + bytes > m_limit + (usize(64) << 20))
         return nullptr;
@@ -683,6 +686,8 @@ void Heap::Scavenge(bool promoteAll) {
     m_survTop = m_survEnd = nullptr;
     m_used = 0;
     m_nextCollection = m_nursery;
+    if (!promoteAll)
+        AdaptTenuring();
     std::sort(m_rememberedNext.begin(), m_rememberedNext.end());
     m_rememberedNext.erase(std::unique(m_rememberedNext.begin(), m_rememberedNext.end()), m_rememberedNext.end());
     m_remembered.swap(m_rememberedNext);
@@ -698,6 +703,15 @@ void Heap::Scavenge(bool promoteAll) {
                      double(m_oldUsed) / (1 << 20), double(m_committed) / (1 << 20), Millis(start));
 }
 
+// Survivors are copied at every scavenge until they are old enough; when they fill the survivor space, objects are
+// promoted sooner, and when little survives they get more time to die.
+void Heap::AdaptTenuring() {
+    if (m_survived > m_survivorLimit / 4 * 3 && m_tenureAge > 1)
+        --m_tenureAge;
+    else if (m_survived < m_survivorLimit / 8 && m_tenureAge < m_maxTenureAge)
+        ++m_tenureAge;
+}
+
 void Heap::CollectYoung() {
     if (m_collecting)
         return;
@@ -711,21 +725,99 @@ void Heap::CollectYoung() {
 
 void Heap::Collect() { CollectFull(); }
 
-void Heap::Mark(Object* o) {
-    if (!o || (o->flags & MarkBit))
-        return;
-    o->flags |= MarkBit;
-    m_queue.push_back(o);
+namespace {
+
+bool TryMark(Object* o) {
+    std::atomic_ref<u32> flags(o->flags);
+    return !(flags.load(std::memory_order_relaxed) & MarkBit) && !(flags.fetch_or(MarkBit) & MarkBit);
 }
 
-void Heap::Drain() {
-    auto visit = [this](Object*& s) { Mark(s); };
-    while (!m_queue.empty()) {
-        Object* o = m_queue.back();
-        m_queue.pop_back();
-        if (o->klass)
-            ForEachSlot(o, nullptr, HighestAddress, visit);
-    }
+// Shared work for parallel marking: packets of grey objects, and the number of workers waiting for one.
+struct MarkPool {
+    std::mutex mutex;
+    std::vector<std::vector<Object*>> packets;
+    u32 idle = 0;
+    u32 workers;
+};
+
+} // namespace
+
+// Marks everything reachable from roots, which are already marked, on all GC workers.
+void Heap::MarkParallel(std::vector<Object*>& roots) {
+    constexpr usize PacketSize = 512;
+    MarkPool pool;
+    pool.workers = m_workers->Count();
+    for (usize i = 0; i < roots.size(); i += PacketSize)
+        pool.packets.emplace_back(roots.begin() + i, roots.begin() + std::min(roots.size(), i + PacketSize));
+    m_workers->Run([&](u32) {
+        std::vector<Object*> stack;
+        auto visit = [&](Object*& s) {
+            if (s && TryMark(s))
+                stack.push_back(s);
+        };
+        while (true) {
+            while (!stack.empty()) {
+                Object* o = stack.back();
+                stack.pop_back();
+                if (o->klass)
+                    ForEachSlot(o, nullptr, HighestAddress, visit);
+                if (stack.size() >= 2 * PacketSize) {
+                    std::lock_guard lock(pool.mutex);
+                    if (pool.packets.empty() || pool.idle) {
+                        pool.packets.emplace_back(stack.end() - PacketSize, stack.end());
+                        stack.resize(stack.size() - PacketSize);
+                    }
+                }
+            }
+            std::unique_lock lock(pool.mutex);
+            if (!pool.packets.empty()) {
+                stack = std::move(pool.packets.back());
+                pool.packets.pop_back();
+                continue;
+            }
+            ++pool.idle;
+            while (true) {
+                if (!pool.packets.empty()) {
+                    --pool.idle;
+                    stack = std::move(pool.packets.back());
+                    pool.packets.pop_back();
+                    break;
+                }
+                if (pool.idle == pool.workers)
+                    return;
+                lock.unlock();
+                std::this_thread::yield();
+                lock.lock();
+            }
+        }
+    });
+}
+
+// Drops the unmarked objects of an old region and records its holes and live bytes; touches nothing shared.
+void Heap::SweepRegion(Region& r) {
+    r.free.clear();
+    r.nextFree = 0;
+    u8* cursor = r.base;
+    usize live = 0;
+    for (usize w = 0; w < WordsPerRegion; ++w)
+        for (u64 bits = r.starts[w]; bits; bits &= bits - 1) {
+            u32 b = u32(std::countr_zero(bits));
+            u8* p = r.base + ((w * 64 + b) << 3);
+            auto* o = reinterpret_cast<Object*>(p);
+            if (!o->klass || !(o->flags & MarkBit)) {
+                r.starts[w] &= ~(u64(1) << b);
+                continue;
+            }
+            o->flags &= ~MarkBit;
+            if (usize(p - cursor) >= MinHole)
+                r.free.push_back({cursor, p});
+            usize size = SizeOf(o);
+            live += size;
+            cursor = p + size;
+        }
+    if (live && usize(r.base + RegionSize - cursor) >= MinHole)
+        r.free.push_back({cursor, r.base + RegionSize});
+    r.live = live;
 }
 
 void Heap::Sweep() {
@@ -741,49 +833,36 @@ void Heap::Sweep() {
             live += kept;
             m_young.push_back(i);
         }
-    for (u32 i = 0; i < m_highWater; ++i) {
+    std::vector<u32> old;
+    for (u32 i = 0; i < m_highWater; ++i)
+        if (m_regions[i].kind == Kind::Old)
+            old.push_back(i);
+    std::atomic<usize> next = 0;
+    m_workers->Run([&](u32) {
+        for (usize k; (k = next.fetch_add(1)) < old.size();)
+            SweepRegion(m_regions[old[k]]);
+    });
+    for (u32 i : old) {
         Region& r = m_regions[i];
-        if (r.kind == Kind::Large) {
-            auto* o = reinterpret_cast<Object*>(r.base);
-            if (o->flags & MarkBit) {
-                o->flags &= ~MarkBit;
-                live += usize(r.span) << RegionShift;
-            } else {
-                for (u32 j = i, end = i + r.span; j < end; ++j)
-                    FreeRegion(m_regions[j]);
-            }
-            continue;
-        }
-        if (r.kind != Kind::Old)
-            continue;
-        r.free.clear();
-        r.nextFree = 0;
-        u8* cursor = r.base;
-        usize regionLive = 0;
-        for (usize w = 0; w < WordsPerRegion; ++w)
-            for (u64 bits = r.starts[w]; bits; bits &= bits - 1) {
-                u32 b = u32(std::countr_zero(bits));
-                u8* p = r.base + ((w * 64 + b) << 3);
-                auto* o = reinterpret_cast<Object*>(p);
-                if (!o->klass || !(o->flags & MarkBit)) {
-                    r.starts[w] &= ~(u64(1) << b);
-                    continue;
-                }
-                o->flags &= ~MarkBit;
-                if (p > cursor)
-                    r.free.push_back({cursor, p});
-                usize size = SizeOf(o);
-                regionLive += size;
-                cursor = p + size;
-            }
-        if (regionLive == 0) {
+        if (!r.live) {
             FreeRegion(r);
             continue;
         }
-        if (cursor < r.base + RegionSize)
-            r.free.push_back({cursor, r.base + RegionSize});
-        live += regionLive;
+        live += r.live;
         m_old.push_back(i);
+    }
+    for (u32 i = 0; i < m_highWater; ++i) {
+        Region& r = m_regions[i];
+        if (r.kind != Kind::Large)
+            continue;
+        auto* o = reinterpret_cast<Object*>(r.base);
+        if (o->flags & MarkBit) {
+            o->flags &= ~MarkBit;
+            live += usize(r.span) << RegionShift;
+        } else {
+            for (u32 j = i, end = i + r.span; j < end; ++j)
+                FreeRegion(m_regions[j]);
+        }
     }
     m_oldUsed = live;
 }
@@ -796,14 +875,16 @@ void Heap::CollectFull() {
     Scavenge(true);
     auto start = std::chrono::steady_clock::now();
     usize before = m_oldUsed;
-    ScanThreads([this](const void* p) {
-        if (Object* o = ObjectContaining(p, false))
-            Mark(o);
-    });
+    std::vector<Object*> roots;
+    auto root = [&](Object* o) {
+        if (o && TryMark(o))
+            roots.push_back(o);
+    };
+    ScanThreads([&](const void* p) { root(ObjectContaining(p, false)); });
     for (auto& [o, n] : m_pins)
-        Mark(o);
-    m_vm.ForEachRoot([this](Object*& o) { Mark(o); });
-    Drain();
+        root(o);
+    m_vm.ForEachRoot([&](Object*& o) { root(o); });
+    MarkParallel(roots);
     m_vm.ProcessWeak([](Object* o) -> Object* { return (o->flags & MarkBit) ? o : nullptr; });
     Sweep();
     ResetOldAllocator();
@@ -813,9 +894,9 @@ void Heap::CollectFull() {
     if (m_verify)
         Verify("full");
     if (m_trace || m_vm.Tracing())
-        std::fprintf(stderr, "[rift] full gc #%u: old %.1f -> %.1f MB, committed %.1f MB, %.2f ms\n", m_collections,
-                     double(before) / (1 << 20), double(m_oldUsed) / (1 << 20), double(m_committed) / (1 << 20),
-                     Millis(start));
+        std::fprintf(stderr, "[rift] full gc #%u: old %.1f -> %.1f MB, committed %.1f MB, %u threads, %.2f ms\n",
+                     m_collections, double(before) / (1 << 20), double(m_oldUsed) / (1 << 20),
+                     double(m_committed) / (1 << 20), m_workers->Count(), Millis(start));
     m_collecting = false;
 }
 
