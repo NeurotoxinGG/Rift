@@ -249,6 +249,8 @@ InflateResult Decoder::Stored() {
 InflateResult Decoder::Codes() {
     for (;;) {
         Refill();
+        if (m_overrun > m_count) [[unlikely]]
+            return InflateResult::Truncated;
         u32 sym = Decode(m_lit);
         if (sym < 256) {
             if (m_out == m_outEnd) [[unlikely]]
@@ -335,7 +337,7 @@ InflateResult Inflate(std::span<const u8> in, std::vector<u8>& out, usize& consu
         out.resize(cap);
         Decoder d(in, out.data(), cap, false);
         InflateResult r = d.Run();
-        if (r == InflateResult::SizeMismatch && cap < (usize(1) << 34)) {
+        if (r == InflateResult::SizeMismatch && cap < (usize(1) << 31)) {
             cap *= 2;
             continue;
         }
