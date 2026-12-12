@@ -104,6 +104,8 @@ public:
     JMethod* InvokeDynamicTarget(JClass* caller, u16 cpIndex, std::string& error);
     u32 NextSyntheticId() { return m_syntheticId++; }
     std::span<JClass* const> SyntheticClasses() const { return m_synthetic; }
+    // False when initializing c and its supertypes runs no code.
+    bool NeedsInitialization(JClass* c);
 
     JField* ResolveField(JClass* c, Symbol name, Symbol desc);
     JMethod* ResolveMethod(JClass* c, Symbol name, Symbol desc);
@@ -145,6 +147,7 @@ private:
     std::unordered_map<u64, JMethod*> m_indySites;
     u32 m_syntheticId = 0;
     std::vector<JClass*> m_synthetic;
+    std::vector<i8> m_needsInit;
 };
 
 } // namespace Rift

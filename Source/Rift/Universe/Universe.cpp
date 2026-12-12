@@ -147,6 +147,22 @@ JClass* Universe::DefineClass(std::vector<u8> bytes, std::string& error) {
     return c;
 }
 
+bool Universe::NeedsInitialization(JClass* c) {
+    if (!c || c->IsArray() || c->isPrimitive)
+        return false;
+    if (m_needsInit.size() <= c->id)
+        m_needsInit.resize(usize(c->id) + 1, -1);
+    if (m_needsInit[c->id] >= 0)
+        return m_needsInit[c->id];
+    bool needs = c->file && c->file->FindMethod(m_names.clinit, m_symbols.Intern("()V"));
+    if (!needs && c->super)
+        needs = NeedsInitialization(c->super);
+    for (usize i = 0; !needs && i < c->interfaces.size(); ++i)
+        needs = NeedsInitialization(c->interfaces[i]);
+    m_needsInit[c->id] = needs;
+    return needs;
+}
+
 JMethod* Universe::InvokeDynamicTarget(JClass* caller, u16 cpIndex, std::string& error) {
     u64 key = u64(caller->id) << 16 | cpIndex;
     if (auto it = m_indySites.find(key); it != m_indySites.end())

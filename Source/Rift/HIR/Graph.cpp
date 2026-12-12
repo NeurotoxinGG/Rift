@@ -152,6 +152,19 @@ void Graph::FoldToJump(BlockId b, u32 keep) {
     m_values[j].bci = bci;
 }
 
+void Graph::SwapBranchTargets(BlockId b) {
+    ValueId term = Terminator(b);
+    std::vector<ValueId> a0, a1;
+    EdgeArgs(b, 0, a0);
+    EdgeArgs(b, 1, a1);
+    BlockId t0 = m_blocks[b].succs[0].target, t1 = m_blocks[b].succs[1].target;
+    ValueId cond = Operand(term, 0);
+    u32 bci = m_values[term].bci;
+    Remove(term);
+    ValueId t = Terminate(b, Op::Branch, std::span<const ValueId>(&cond, 1), {{t1, a1}, {t0, a0}});
+    m_values[t].bci = bci;
+}
+
 bool Graph::CollapseTryJump(BlockId b) {
     ValueId term = Terminator(b);
     if (term == NoIndex || m_values[term].op != Op::TryJump)

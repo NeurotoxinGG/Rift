@@ -475,6 +475,13 @@ ValueId Canonicalizer::SimplifyGuard(ValueId v) {
         break;
     }
     case Op::ClassInit:
+        if (!m_u.NeedsInitialization(x.Ptr<JClass>())) {
+            ++m_stats.guardsRemoved;
+            BlockId b = x.block;
+            m_g.Remove(v);
+            CollapseTryJump(b);
+            return NoIndex;
+        }
         for (ValueId p = x.prev; p != NoIndex; p = m_g.V(p).prev)
             if (m_g.V(p).op == Op::ClassInit && m_g.V(p).aux == x.aux) {
                 ++m_stats.guardsRemoved;
@@ -599,6 +606,23 @@ bool Canonicalizer::SimplifyTerminator(ValueId v) {
     BlockId b = x.block;
     if (x.op == Op::Branch) {
         ValueId c = m_g.Operand(v, 0);
+        const Value& cv = m_g.V(c);
+        if (cv.op == Op::Compare && (CompareCond(cv.aux) == Cond::Eq || CompareCond(cv.aux) == Cond::Ne)) {
+            ValueId a = m_g.Operand(c, 0), k = m_g.Operand(c, 1);
+            if (m_g.V(a).op == Op::Extend && m_g.V(m_g.Operand(a, 0)).type == Type::Bool && IsConst(k) &&
+                (IntOf(k) == 0 || IntOf(k) == 1)) {
+                bool negated = (IntOf(k) == 1) != (CompareCond(cv.aux) == Cond::Eq);
+                ValueId flag = m_g.Operand(a, 0);
+                if (negated)
+                    m_g.SwapBranchTargets(b);
+                ValueId t = m_g.Terminator(b);
+                m_g.SetOperand(t, 0, flag);
+                Push(c);
+                Push(t);
+                ++m_stats.simplified;
+                return false;
+            }
+        }
         if (IsConst(c)) {
             m_g.FoldToJump(b, IntOf(c) ? 0 : 1);
             ++m_stats.branchesFolded;
