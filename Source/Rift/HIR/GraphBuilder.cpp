@@ -1,5 +1,6 @@
 #include "Rift/HIR/GraphBuilder.h"
 
+#include "Rift/ClassFile/JsrInliner.h"
 #include "Rift/ClassFile/Opcodes.h"
 #include "Rift/Support/BitVector.h"
 #include "Rift/Universe/Universe.h"
@@ -741,7 +742,16 @@ std::unique_ptr<Graph> Builder::Run() {
         Fail("method has no code");
         return nullptr;
     }
+    m_g = std::make_unique<Graph>(m_u, m_method);
     m_code = info->code;
+    if (HasSubroutines(*m_code)) {
+        std::string why;
+        m_code = InlineSubroutines(*info->code, m_g->GetArena(), why);
+        if (!m_code) {
+            Fail("cannot inline subroutines: " + why);
+            return nullptr;
+        }
+    }
     m_cf = m_method->owner->file;
     m_bc = m_code->bytecode.data();
     m_len = u32(m_code->bytecode.size());
@@ -750,7 +760,6 @@ std::unique_ptr<Graph> Builder::Run() {
         Fail("max_locals smaller than arguments");
         return nullptr;
     }
-    m_g = std::make_unique<Graph>(m_u, m_method);
     if (!DiscoverBlocks())
         return nullptr;
     ComputeHandlerChains();
