@@ -231,6 +231,7 @@ public:
     void ForEachThread(const std::function<void(VmThread&)>& f);
     void ThreadExited(VmThread* t);
 
+    usize ClassCount() const { return m_classes.size(); }
     template <typename F> void ForEachClass(F&& f) {
         for (RClass* c : m_classes)
             if (c)

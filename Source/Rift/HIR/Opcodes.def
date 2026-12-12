@@ -45,6 +45,8 @@ X(ClassInit, Effect | MayThrow)
 X(LinkError, Effect | MayThrow)
 
 X(InstanceOf, Pure)
+// True when the reference operand is an instance of exactly the class in aux; false for null.
+X(ClassIs, Pure)
 X(ArrayLength, Read)
 X(GetField, Read)
 X(GetStatic, Read)

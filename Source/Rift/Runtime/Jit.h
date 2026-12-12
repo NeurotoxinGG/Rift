@@ -3,6 +3,7 @@
 #include "Rift/R6/CodeHeap.h"
 #include "Rift/Runtime/Vm.h"
 
+#include <map>
 #include <memory>
 #include <string>
 
@@ -40,6 +41,12 @@ public:
 private:
     Vm& m_vm;
     JitOptions m_options;
+    struct ReceiverSet {
+        usize loaded;
+        std::vector<std::pair<JClass*, JMethod*>> list;
+    };
+    std::map<std::pair<JClass*, JMethod*>, ReceiverSet> m_receivers;
+    std::vector<std::pair<JClass*, JMethod*>> Receivers(JClass* bound, JMethod* resolved, u32 limit);
     R6::CodeHeap m_heap;
     JitEntry* m_table = nullptr;
     u32 m_compiled = 0;

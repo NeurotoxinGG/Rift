@@ -668,6 +668,14 @@ ValueId Canonicalizer::Simplify(ValueId v) {
         ++m_stats.folded;
         return MakeBool(v, *r);
     }
+    case Op::ClassIs: {
+        const Stamp& s = m_g.StampOf(m_g.Operand(v, 0));
+        if (m_g.V(m_g.Operand(v, 0)).op == Op::ConstNull)
+            return ++m_stats.folded, MakeBool(v, false);
+        if (s.klass && s.IsExact() && s.IsNonNull())
+            return ++m_stats.folded, MakeBool(v, s.klass == x.Ptr<JClass>());
+        return NoIndex;
+    }
     case Op::ArrayLength: {
         ValueId arr = m_g.Operand(v, 0);
         if (m_g.V(arr).op == Op::NewArray)

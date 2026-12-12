@@ -305,6 +305,7 @@ MethodCode* Interpreter::Compile(VmThread& t, JMethod* m) {
             case Op::NewMultiArray:
             case Op::CheckCast:
             case Op::InstanceOf:
+            case Op::ClassIs:
             case Op::ClassInit:
                 in.aux = OfRef(m_vm.Class(x.Ptr<JClass>()));
                 if (x.op == Op::NewMultiArray) {
@@ -736,6 +737,11 @@ u64 Interpreter::Execute(VmThread& t, MethodCode& code, const u64* args, u32 arg
         case Op::InstanceOf: {
             Object* o = Ref(s[in.a]);
             *d = o && m_vm.IsAssignable(o->klass, reinterpret_cast<RClass*>(in.aux));
+            break;
+        }
+        case Op::ClassIs: {
+            Object* o = Ref(s[in.a]);
+            *d = o && o->klass == reinterpret_cast<RClass*>(in.aux);
             break;
         }
         case Op::ArrayLength:

@@ -5,6 +5,7 @@
 #include "Rift/Opt/Pipeline.h"
 #include "Rift/Universe/Universe.h"
 
+#include <algorithm>
 #include <string>
 #include <unordered_map>
 
@@ -43,6 +44,7 @@ private:
         return term != NoIndex && G.V(term).op == Op::TryJump;
     }
     void InlineAt(ValueId invoke, Graph& callee);
+    bool GuardedDispatch(ValueId invoke, std::vector<ValueId>& sites);
     BlockId SplitAfter(ValueId v);
 
     Graph& G;
@@ -239,6 +241,78 @@ void Inliner::InlineAt(ValueId invoke, Graph& C) {
     ++m_stats.inlined;
 }
 
+// Splits a virtual call into exact class tests, each running a direct call of that class's target, with the
+// virtual call kept for receivers of any other class.
+bool Inliner::GuardedDispatch(ValueId invoke, std::vector<ValueId>& sites) {
+    const Value inv = G.V(invoke);
+    if (!O.receivers || (inv.op != Op::InvokeVirtual && inv.op != Op::InvokeInterface))
+        return false;
+    auto* m = inv.Ptr<JMethod>();
+    ValueId recv = G.Operand(invoke, 0);
+    JClass* bound = G.StampOf(recv).klass ? G.StampOf(recv).klass : m->owner;
+    auto cands = O.receivers(bound, m, O.maxReceivers);
+    if (cands.empty())
+        return false;
+    std::vector<JMethod*> targets;
+    for (auto& [k, t] : cands) {
+        if (!t || t->IsAbstract())
+            return false;
+        if (std::find(targets.begin(), targets.end(), t) == targets.end())
+            targets.push_back(t);
+    }
+    std::vector<ValueId> args;
+    for (u32 i = 0; i < inv.operandCount; ++i)
+        args.push_back(G.Operand(invoke, i));
+    Stamp resultStamp = G.StampOf(invoke);
+    BlockId b = inv.block;
+    BlockId post = SplitAfter(invoke);
+    G.B(post).bci = inv.bci;
+    ValueId result = NoIndex;
+    if (inv.type != Type::Void) {
+        result = G.AddParam(post, inv.type);
+        G.StampOf(result) = resultStamp;
+        G.ReplaceAllUses(invoke, result);
+    }
+    G.Remove(invoke);
+    auto call = [&](BlockId into, Op op, JMethod* target) {
+        ValueId c = G.Append(into, op, inv.type, args, reinterpret_cast<u64>(target));
+        G.V(c).bci = inv.bci;
+        G.StampOf(c) = resultStamp;
+        std::vector<ValueId> out;
+        if (result != NoIndex)
+            out.push_back(c);
+        ValueId j = G.Terminate(into, Op::Jump, {}, {{post, out}});
+        G.V(j).bci = inv.bci;
+        return c;
+    };
+    std::vector<BlockId> arms;
+    for (JMethod* t : targets) {
+        BlockId a = G.NewBlock();
+        G.B(a).bci = inv.bci;
+        sites.push_back(call(a, Op::InvokeSpecial, t));
+        arms.push_back(a);
+    }
+    BlockId fallback = G.NewBlock();
+    G.B(fallback).bci = inv.bci;
+    call(fallback, inv.op, m);
+    BlockId cur = b;
+    for (usize i = 0; i < cands.size(); ++i) {
+        ValueId test = G.Append(cur, Op::ClassIs, Type::Bool, {recv}, reinterpret_cast<u64>(cands[i].first));
+        G.V(test).bci = inv.bci;
+        BlockId arm = arms[std::find(targets.begin(), targets.end(), cands[i].second) - targets.begin()];
+        BlockId next = fallback;
+        if (i + 1 < cands.size()) {
+            next = G.NewBlock();
+            G.B(next).bci = inv.bci;
+        }
+        ValueId br = G.Terminate(cur, Op::Branch, std::span<const ValueId>(&test, 1), {{arm, {}}, {next, {}}});
+        G.V(br).bci = inv.bci;
+        cur = next;
+    }
+    ++m_stats.guarded;
+    return true;
+}
+
 InlineStats Inliner::Run() {
     for (u32 round = 0; round < O.rounds; ++round) {
         m_round = round;
@@ -249,10 +323,13 @@ InlineStats Inliner::Run() {
                     sites.push_back(v);
             });
         u32 before = m_stats.inlined;
-        for (ValueId v : sites) {
+        for (usize i = 0; i < sites.size(); ++i) {
+            ValueId v = sites[i];
             JMethod* m = Target(v);
-            if (!m)
+            if (!m) {
+                GuardedDispatch(v, sites);
                 continue;
+            }
             auto callee = Callee(m);
             if (!callee || callee->B(callee->Entry()).params.size() != G.OperandCount(v))
                 continue;

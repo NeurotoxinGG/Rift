@@ -23,11 +23,16 @@ struct InlineOptions {
     std::function<bool(JMethod*)> allow;
     // The method a virtual call on an exact receiver class runs, or nullptr.
     std::function<JMethod*(JClass* receiver, JMethod* resolved)> dispatch;
+    // Every loaded concrete class below bound with the method a call of resolved runs on it, or nothing when
+    // there are more than limit of them.
+    std::function<std::vector<std::pair<JClass*, JMethod*>>(JClass* bound, JMethod* resolved, u32 limit)> receivers;
+    u32 maxReceivers = 3;
 };
 
 struct InlineStats {
     u32 inlined = 0;
     u32 devirtualized = 0;
+    u32 guarded = 0;
 };
 
 // Replaces calls with known targets outside exception handlers by copies of the callee's optimized graph.

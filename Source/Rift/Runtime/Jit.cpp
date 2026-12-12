@@ -939,6 +939,21 @@ bool Lowering::LowerValue(H::ValueId v) {
         m_cur = join;
         break;
     }
+    case H::Op::ClassIs: {
+        MV o = op(0);
+        MV target = K(Ptr(m_vm.Class(x.Ptr<JClass>())));
+        if (G.StampOf(G.Operand(v, 0)).IsNonNull()) {
+            r = Cmp(M::Cond::Eq, Ld(M::Mem::U64, Ty::I64, o, OffKlass), target);
+            break;
+        }
+        MB join = NewBlock(), check = NewBlock();
+        r = F.AddParam(join, Ty::I32);
+        F.Branch(m_cur, Cmp(M::Cond::Eq, o, K(0)), join, check, {K(0, Ty::I32)}, {});
+        m_cur = check;
+        F.Jump(m_cur, join, {Cmp(M::Cond::Eq, Ld(M::Mem::U64, Ty::I64, o, OffKlass), target)});
+        m_cur = join;
+        break;
+    }
     case H::Op::ArrayLength:
         r = Ld(M::Mem::I32, Ty::I32, op(0), OffLength);
         break;
@@ -1555,6 +1570,31 @@ Jit::Jit(Vm& vm) : m_vm(vm) {
         m_options.inlining = std::string_view(e) != "0";
 }
 
+std::vector<std::pair<JClass*, JMethod*>> Jit::Receivers(JClass* bound, JMethod* resolved, u32 limit) {
+    usize loaded = m_vm.ClassCount();
+    auto key = std::make_pair(bound, resolved);
+    if (auto it = m_receivers.find(key); it != m_receivers.end() && it->second.loaded == loaded)
+        return it->second.list;
+    RClass* rb = m_vm.Class(bound);
+    std::vector<std::pair<JClass*, JMethod*>> list;
+    bool over = false;
+    m_vm.ForEachClass([&](RClass& c) {
+        if (over || c.isArray || c.isPrimitive || !c.jc || c.jc->IsInterface() || c.jc->IsAbstract())
+            return;
+        if (!m_vm.IsAssignable(&c, rb))
+            return;
+        if (list.size() == limit) {
+            over = true;
+            return;
+        }
+        list.push_back({c.jc, m_vm.Dispatch(&c, resolved)});
+    });
+    if (over)
+        list.clear();
+    m_receivers[key] = {loaded, list};
+    return list;
+}
+
 Jit::~Jit() {
     VirtualFree(m_table, 0, MEM_RELEASE);
     if (m_options.trace)
@@ -1583,6 +1623,7 @@ JitEntry Jit::Compile(VmThread& t, JMethod* m) {
             JMethod* target = m_vm.Dispatch(m_vm.Class(receiver), resolved);
             return target && !target->IsAbstract() ? target : nullptr;
         };
+        io.receivers = [&](JClass* bound, JMethod* resolved, u32 limit) { return Receivers(bound, resolved, limit); };
         Opt::Inline(*g, io);
         if (Opt::Intrinsify(*g).calls)
             Opt::Optimize(*g, st);
