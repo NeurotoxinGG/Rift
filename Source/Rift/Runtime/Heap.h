@@ -23,7 +23,7 @@ void InitThreadStack(VmThread& t);
 // New objects are bump-allocated in nursery regions. A scavenge copies the reachable ones into survivor regions, or
 // into old space once they are old enough. Objects a native stack or register may point to (interior pointers
 // included), or that native code holds, are pinned: they stay where they are and count as old from then on, and new
-// objects are allocated in the holes around them. Old space is mark-swept; empty regions go back to the OS.
+// objects are allocated in the holes around them. Old space is mark-swept and its sparse regions compacted; empty regions go back to the OS.
 //
 // There is no write barrier. The heap is reserved with OS write watching, and the scavenger visits the reference
 // slots of old objects on pages written since the last collection, plus the pages it left holding references to
@@ -63,13 +63,20 @@ public:
 
     // Keeps o at its address for good, for objects compiled code embeds.
     void PinForever(Object* o);
+    // While a scope is open, allocations go to permanent regions, which are never compacted.
+    struct PermanentScope {
+        Heap& heap;
+        explicit PermanentScope(Heap& h) : heap(h) { ++heap.m_permanentDepth; }
+        ~PermanentScope() { --heap.m_permanentDepth; }
+    };
     // Keeps o at its address while native code holds a pointer into it.
     void Pin(Object* o);
     void Unpin(Object* o);
 
 private:
     // Survivor: a nursery region receiving survivors during a scavenge; it becomes Young afterwards.
-    enum class Kind : u8 { Free, Young, Survivor, Old, Large, LargeTail };
+    // Evacuating: an old region being compacted away during a full collection.
+    enum class Kind : u8 { Free, Young, Survivor, Old, Large, LargeTail, Evacuating };
     struct Range {
         u8* begin;
         u8* end;
@@ -85,6 +92,7 @@ private:
         bool committed = false;
         bool zeroed = true;
         bool pinned = false;
+        bool permanent = false;
     };
 
     u32 IndexOf(const void* p) const {
@@ -113,6 +121,7 @@ private:
     usize RetireNurseryRegion(Region& r, bool afterMark);
     void ExtendYoung(usize bytes);
     void* AllocateOld(usize bytes, bool zero);
+    void* AllocatePermanent(usize bytes);
     bool RefillOld(usize bytes);
     void* AllocateLarge(usize bytes);
     void ResetOldAllocator();
@@ -129,6 +138,8 @@ private:
     void SweepRegion(Region& r);
     void Sweep();
     void AdaptTenuring();
+    usize Compact();
+    template <typename F> void ForEachLiveObject(F&& f);
     void TrimFreeRegions(usize keep);
     void Verify(const char* when);
 
@@ -158,6 +169,10 @@ private:
     u8* m_oldEnd = nullptr;
     u32 m_oldCursor = 0;
     usize m_oldUsed = 0;
+    u32 m_permanentDepth = 0;
+    Region* m_permRegion = nullptr;
+    u8* m_permTop = nullptr;
+    u8* m_permEnd = nullptr;
     usize m_oldTrigger = 0;
 
     std::unique_ptr<GcWorkers> m_workers;

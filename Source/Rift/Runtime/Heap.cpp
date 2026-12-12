@@ -150,6 +150,9 @@ Heap::Region* Heap::TakeRegion(Kind kind) {
 }
 
 void Heap::FreeRegion(Region& r) {
+    r.permanent = false;
+    if (&r == m_permRegion)
+        m_permRegion = nullptr;
     std::memset(r.starts, 0, BitmapBytesPerRegion);
     r.kind = Kind::Free;
     r.free.clear();
@@ -286,6 +289,8 @@ void Heap::ExtendYoung(usize bytes) {
 
 void* Heap::Allocate(usize bytes) {
     bytes = (bytes + 7) & ~usize(7);
+    if (m_permanentDepth && bytes < LargeObjectSize)
+        return AllocatePermanent(bytes);
     if (bytes >= LargeObjectSize)
         return AllocateLarge(bytes);
     if (m_used + bytes >= m_nextCollection && !m_collecting)
@@ -327,6 +332,26 @@ void* Heap::AllocateTenured(usize bytes) {
     if (Used() + bytes > m_limit && !m_collecting)
         CollectFull();
     return AllocateOld(bytes, true);
+}
+
+void* Heap::AllocatePermanent(usize bytes) {
+    if (usize(m_permEnd - m_permTop) < bytes || !m_permRegion || m_permRegion->kind != Kind::Old) {
+        Region* r = TakeRegion(Kind::Old);
+        if (!r)
+            return nullptr;
+        r->permanent = true;
+        r->zeroed = false;
+        m_old.push_back(u32(r - m_regions.data()));
+        m_permRegion = r;
+        m_permTop = r->base;
+        m_permEnd = r->base + RegionSize;
+    }
+    u8* p = m_permTop;
+    m_permTop += bytes;
+    std::memset(p, 0, bytes);
+    SetStart(p);
+    m_oldUsed += bytes;
+    return p;
 }
 
 void Heap::ResetOldAllocator() {
@@ -822,6 +847,8 @@ void Heap::SweepRegion(Region& r) {
 
 void Heap::Sweep() {
     usize live = 0;
+    m_permRegion = nullptr;
+    m_permTop = m_permEnd = nullptr;
     m_old.clear();
     m_tenuredYoung.clear();
     m_holed.clear();
@@ -880,24 +907,134 @@ void Heap::CollectFull() {
         if (o && TryMark(o))
             roots.push_back(o);
     };
-    ScanThreads([&](const void* p) { root(ObjectContaining(p, false)); });
-    for (auto& [o, n] : m_pins)
+    auto pinRegion = [&](Object* o) {
+        if (o)
+            m_regions[IndexOf(o)].pinned = true;
         root(o);
+    };
+    ScanThreads([&](const void* p) { pinRegion(ObjectContaining(p, false)); });
+    for (auto& [o, n] : m_pins)
+        pinRegion(o);
+    m_vm.ForEachNativeHeld(pinRegion);
     m_vm.ForEachRoot([&](Object*& o) { root(o); });
     MarkParallel(roots);
     m_vm.ProcessWeak([](Object* o) -> Object* { return (o->flags & MarkBit) ? o : nullptr; });
     Sweep();
     ResetOldAllocator();
+    usize compacted = Compact();
+    for (Region& r : m_regions)
+        r.pinned = false;
     m_oldTrigger = std::max(m_stress ? m_nursery * 4 : MinOldTrigger, m_oldUsed / 100 * m_growth);
     TrimFreeRegions(m_nursery + (usize(8) << RegionShift));
     VM::ResetWritten(m_base, usize(m_highWater) << RegionShift, m_watched);
     if (m_verify)
         Verify("full");
     if (m_trace || m_vm.Tracing())
-        std::fprintf(stderr, "[rift] full gc #%u: old %.1f -> %.1f MB, committed %.1f MB, %u threads, %.2f ms\n",
+        std::fprintf(stderr,
+                     "[rift] full gc #%u: old %.1f -> %.1f MB, %.1f MB compacted, committed %.1f MB, %u threads, "
+                     "%.2f ms\n",
                      m_collections, double(before) / (1 << 20), double(m_oldUsed) / (1 << 20),
-                     double(m_committed) / (1 << 20), m_workers->Count(), Millis(start));
+                     double(compacted) / (1 << 20), double(m_committed) / (1 << 20), m_workers->Count(),
+                     Millis(start));
     m_collecting = false;
+}
+
+template <typename F> void Heap::ForEachLiveObject(F&& f) {
+    for (u32 i = 0; i < m_highWater; ++i) {
+        Region& r = m_regions[i];
+        if (r.kind == Kind::Large) {
+            f(reinterpret_cast<Object*>(r.base));
+            continue;
+        }
+        if (r.kind != Kind::Old && r.kind != Kind::Young)
+            continue;
+        for (usize w = 0; w < WordsPerRegion; ++w)
+            for (u64 bits = r.starts[w]; bits; bits &= bits - 1)
+                f(reinterpret_cast<Object*>(r.base + ((w * 64 + usize(std::countr_zero(bits))) << 3)));
+    }
+}
+
+// Moves the live objects of sparse old regions into the rest of old space and frees those regions. Regions holding
+// an object something outside the heap points to directly (stacks, native code, compiled code) stay. Returns the
+// bytes moved.
+usize Heap::Compact() {
+    if (!m_stress && (m_old.size() < 8 || m_old.size() * RegionSize < m_oldUsed / 100 * 130))
+        return 0;
+    constexpr usize MaxMoved = usize(96) << 20;
+    usize sparse = RegionSize / 100 * (m_stress ? 95 : 40);
+    std::vector<u32> candidates;
+    for (u32 i : m_old)
+        if (!m_regions[i].pinned && !m_regions[i].permanent && m_regions[i].live < sparse)
+            candidates.push_back(i);
+    std::sort(candidates.begin(), candidates.end(),
+              [&](u32 a, u32 b) { return m_regions[a].live < m_regions[b].live; });
+    std::vector<u32> victims;
+    usize moving = 0;
+    for (u32 i : candidates) {
+        Region& r = m_regions[i];
+        if (moving + r.live > MaxMoved)
+            break;
+        bool permanent = false;
+        for (usize w = 0; w < WordsPerRegion && !permanent; ++w)
+            for (u64 bits = r.starts[w]; bits && !permanent; bits &= bits - 1)
+                permanent = reinterpret_cast<Object*>(r.base + ((w * 64 + usize(std::countr_zero(bits))) << 3))
+                                ->flags &
+                            PermanentBit;
+        if (permanent)
+            continue;
+        r.kind = Kind::Evacuating;
+        moving += r.live;
+        victims.push_back(i);
+    }
+    if (victims.size() < (m_stress ? 1u : 2u)) {
+        for (u32 i : victims)
+            m_regions[i].kind = Kind::Old;
+        return 0;
+    }
+    std::erase_if(m_old, [&](u32 i) { return m_regions[i].kind == Kind::Evacuating; });
+    ResetOldAllocator();
+    usize moved = 0;
+    for (u32 i : victims) {
+        Region& r = m_regions[i];
+        for (usize w = 0; w < WordsPerRegion; ++w)
+            for (u64 bits = r.starts[w]; bits; bits &= bits - 1) {
+                auto* o = reinterpret_cast<Object*>(r.base + ((w * 64 + usize(std::countr_zero(bits))) << 3));
+                usize size = SizeOf(o);
+                auto* n = static_cast<Object*>(AllocateOld(size, false));
+                if (!n) {
+                    std::fprintf(stderr, "rift: out of memory while compacting\n");
+                    std::abort();
+                }
+                std::memcpy(n, o, size);
+                o->klass = reinterpret_cast<RClass*>(n);
+                o->flags |= ForwardedBit;
+                moved += size;
+            }
+        m_oldUsed -= r.live;
+    }
+    auto forward = [this](Object*& s) {
+        if (s && m_regions[IndexOf(s)].kind == Kind::Evacuating)
+            s = reinterpret_cast<Object*>(s->klass);
+    };
+    m_vm.ForEachRoot(forward);
+    std::vector<Object*> objects;
+    ForEachLiveObject([&](Object* o) { objects.push_back(o); });
+    std::atomic<usize> next = 0;
+    m_workers->Run([&](u32) {
+        constexpr usize Chunk = 1024;
+        for (usize k; (k = next.fetch_add(Chunk)) < objects.size();)
+            for (usize e = std::min(objects.size(), k + Chunk); k < e; ++k)
+                if (objects[k]->klass)
+                    ForEachSlot(objects[k], nullptr, HighestAddress, forward);
+    });
+    m_vm.ProcessWeak([this](Object* o) -> Object* {
+        return m_regions[IndexOf(o)].kind == Kind::Evacuating ? reinterpret_cast<Object*>(o->klass) : o;
+    });
+    for (u32 i : victims) {
+        m_regions[i].kind = Kind::Old;
+        FreeRegion(m_regions[i]);
+    }
+    return moved;
 }
 
 // RIFT_GC_VERIFY: after each collection every reference in roots and heap objects must name an object start, and

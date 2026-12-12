@@ -447,6 +447,7 @@ Object* Vm::ConstantString(VmThread& t, Symbol sym) {
     if (it != m_interned.end()) {
         s = it->second;
     } else {
+        Heap::PermanentScope permanent(*m_heap);
         s = NewString(t, chars);
         if (!s)
             return nullptr;
@@ -461,6 +462,7 @@ Object* Vm::Mirror(VmThread& t, RClass* c) {
     if (c->mirror)
         return c->mirror;
     RootScope roots(t);
+    Heap::PermanentScope permanent(*m_heap);
     Object* m = roots(New(t, wk.klass));
     if (!m)
         return nullptr;
