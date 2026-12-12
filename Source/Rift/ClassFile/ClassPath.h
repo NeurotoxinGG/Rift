@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Rift/Archive/JImage.h"
 #include "Rift/Archive/ZipArchive.h"
 #include "Rift/ClassFile/ClassFileParser.h"
 #include "Rift/Support/Arena.h"
@@ -15,11 +16,17 @@ public:
 
     bool AddJar(const std::string& path, std::string& error);
     bool AddDirectory(const std::string& path);
+    bool AddJImage(const std::string& path, std::string& error);
 
     const ClassFile* Load(Symbol internalName);
     const ClassFile* Load(std::string_view internalName) { return Load(m_symbols.Intern(internalName)); }
 
     template <typename F> void ForEachClassName(F&& f) const {
+        for (const auto& image : m_images)
+            image->ForEach([&](std::string_view n) {
+                if (n.ends_with(".class") && n != "module-info.class")
+                    f(n.substr(0, n.size() - 6));
+            });
         for (const auto& jar : m_jars)
             for (const ZipEntry& e : jar->Entries())
                 if (e.name.size() > 6 && e.name.ends_with(".class") && e.name.find("META-INF/") == std::string_view::npos)
@@ -36,6 +43,7 @@ private:
     SymbolTable& m_symbols;
     Arena m_arena{1 << 20};
     ClassFileParser m_parser;
+    std::vector<std::unique_ptr<JImage>> m_images;
     std::vector<std::unique_ptr<ZipArchive>> m_jars;
     std::vector<std::string> m_directories;
     std::unordered_map<u32, const ClassFile*> m_loaded;

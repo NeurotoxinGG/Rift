@@ -16,6 +16,16 @@ bool ClassPath::AddJar(const std::string& path, std::string& error) {
     return true;
 }
 
+bool ClassPath::AddJImage(const std::string& path, std::string& error) {
+    auto image = std::make_unique<JImage>();
+    if (!image->Open(path)) {
+        error = image->Error();
+        return false;
+    }
+    m_images.push_back(std::move(image));
+    return true;
+}
+
 bool ClassPath::AddDirectory(const std::string& path) {
     m_directories.push_back(path);
     return true;
@@ -34,7 +44,11 @@ const ClassFile* ClassPath::Load(Symbol name) {
     file += ".class";
     std::vector<u8> bytes;
     bool found = false;
-    for (const auto& jar : m_jars) {
+    for (const auto& image : m_images)
+        if ((found = image->Read(file, bytes)))
+            break;
+    for (usize i = 0; !found && i < m_jars.size(); ++i) {
+        const auto& jar = m_jars[i];
         if (const ZipEntry* e = jar->Find(file)) {
             found = jar->Extract(*e, bytes);
             break;
@@ -43,6 +57,7 @@ const ClassFile* ClassPath::Load(Symbol name) {
     for (usize i = 0; !found && i < m_directories.size(); ++i)
         found = ReadFile(m_directories[i] + "/" + file, bytes);
     const ClassFile* cf = nullptr;
+    m_lastError.clear();
     if (found) {
         const u8* stored = Store(bytes);
         ClassFileError err;
