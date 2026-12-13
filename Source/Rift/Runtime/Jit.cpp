@@ -1053,8 +1053,15 @@ bool Lowering::LowerValue(H::ValueId v) {
         MB done = NewBlock(), check = NewBlock(), slow = NewBlock();
         Branch(Cmp(M::Cond::Eq, val, K(0)), done, check);
         m_cur = check;
+        // Exact element class, Object[] (which takes anything) or the last supertype a check found: no call.
         MV comp = Ld(M::Mem::U64, Ty::I64, Ld(M::Mem::U64, Ty::I64, arr, OffKlass), OffComponent);
-        Branch(Cmp(M::Cond::Eq, Ld(M::Mem::U64, Ty::I64, val, OffKlass), comp), done, slow);
+        MV vk = Ld(M::Mem::U64, Ty::I64, val, OffKlass);
+        MB notExact = NewBlock(), notObject = NewBlock();
+        Branch(Cmp(M::Cond::Eq, vk, comp), done, notExact);
+        m_cur = notExact;
+        Branch(Cmp(M::Cond::Eq, comp, KClass(m_vm.Class(m_vm.U().Object()))), done, notObject);
+        m_cur = notObject;
+        Branch(Cmp(M::Cond::Eq, Ld(M::Mem::U64, Ty::I64, vk, OffLastSuper), comp), done, slow);
         m_cur = slow;
         SetSite(x.bci);
         Call(Fn(&HArrayStoreCheck), Ty::I64, {m_thread, arr, val});
