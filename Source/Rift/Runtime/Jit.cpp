@@ -2457,6 +2457,11 @@ JitEntry Jit::CompileOsr(VmThread& t, JMethod* m, u32 bci, std::span<const u16> 
 }
 
 JitEntry Jit::CompileTier(VmThread& t, JMethod* m, bool quick, const H::BuildOptions* osr) {
+#ifdef RIFT_RUNTIME_ONLY
+    // Built executables run only what was compiled ahead of time.
+    (void)t, (void)m, (void)quick, (void)osr;
+    return nullptr;
+#endif
     if (m_compiled >= m_options.limit)
         return nullptr;
     std::string name = MethodName(m_vm, m);

@@ -213,11 +213,20 @@ std::vector<u8> JarOf(const std::vector<std::pair<std::string, std::vector<u8>>>
     return out;
 }
 
-bool WriteExecutable(const std::string& path, std::span<const u8> payload, std::string& error) {
 #ifdef _WIN32
+// Built executables are the runtime alone with the program added: riftrt beside this executable, or this one.
+std::filesystem::path RuntimeBase() {
     wchar_t self[MAX_PATH];
     GetModuleFileNameW(nullptr, self, MAX_PATH);
-    std::ifstream in(self, std::ios::binary);
+    std::filesystem::path runtime = std::filesystem::path(self).parent_path() / "riftrt.exe";
+    std::error_code ec;
+    return std::filesystem::is_regular_file(runtime, ec) ? runtime : std::filesystem::path(self);
+}
+#endif
+
+bool WriteExecutable(const std::string& path, std::span<const u8> payload, std::string& error) {
+#ifdef _WIN32
+    std::ifstream in(RuntimeBase(), std::ios::binary);
     std::vector<u8> exe((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     u32 pe = Read<u32>(exe, 0x3c);
     if (Read<u32>(exe, pe) != 0x4550) {
@@ -282,9 +291,7 @@ bool WriteExecutable(const std::string& path, std::span<const u8> payload, std::
 bool WriteLinkedExecutable(const std::string& path, Link::Linker& linker, std::span<const u8> payload,
                            std::string& error) {
 #ifdef _WIN32
-    wchar_t self[MAX_PATH];
-    GetModuleFileNameW(nullptr, self, MAX_PATH);
-    std::ifstream in(self, std::ios::binary);
+    std::ifstream in(RuntimeBase(), std::ios::binary);
     std::vector<u8> exe((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     Link::PeImage pe;
     if (!pe.Load(exe, error))

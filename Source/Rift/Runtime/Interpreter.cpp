@@ -246,6 +246,9 @@ JitEntry Interpreter::Tier(VmThread& t, JMethod* m) {
         return e; // compiled by the JIT or installed from an image
     if (JitEntry e = m_jit->FromImage(t, m))
         return e;
+#ifdef RIFT_RUNTIME_ONLY
+    return nullptr;
+#else
     if (m_threshold == ~0u)
         return nullptr;
     if (m_hotness.size() <= m->id)
@@ -257,6 +260,7 @@ JitEntry Interpreter::Tier(VmThread& t, JMethod* m) {
     JitEntry e = m_jit->Compile(t, m);
     m_jit->SetEntry(m, e);
     return e;
+#endif
 }
 
 MethodCode* Interpreter::Code(VmThread& t, JMethod* m) {
@@ -268,7 +272,12 @@ MethodCode* Interpreter::Code(VmThread& t, JMethod* m) {
         return c;
     if (m_failed[m->id])
         return nullptr;
-    if (m_closedWorld) {
+#ifdef RIFT_RUNTIME_ONLY
+    constexpr bool closedWorld = true;
+#else
+    bool closedWorld = m_closedWorld;
+#endif
+    if (closedWorld) {
         m_failed[m->id] = 1;
         m_vm.Throw(t, "java/lang/InternalError",
                    std::format("closed world: {}.{}{} was not compiled ahead of time; name what loads it in a "
@@ -276,6 +285,9 @@ MethodCode* Interpreter::Code(VmThread& t, JMethod* m) {
                                m_vm.Sym().Str(m->owner->name), m_vm.Sym().Str(m->name), m_vm.Sym().Str(m->desc)));
         return nullptr;
     }
+#ifdef RIFT_RUNTIME_ONLY
+    return nullptr;
+#else
     MethodCode* c = Compile(t, m);
     static const bool trace = std::getenv("RIFT_INTERP_TRACE") != nullptr;
     if (trace)
@@ -286,6 +298,7 @@ MethodCode* Interpreter::Code(VmThread& t, JMethod* m) {
     else
         m_codes[m->id] = c;
     return c;
+#endif
 }
 
 MethodCode* Interpreter::Compile(VmThread& t, JMethod* m) {
@@ -485,7 +498,11 @@ u64 Interpreter::Invoke(VmThread& t, JMethod* m, const u64* args, u32 argc) {
                                    m_vm.Sym().Str(m->desc)));
         return 0;
     }
+#ifdef RIFT_RUNTIME_ONLY
+    return 0;
+#else
     return Execute(t, *code, args, argc);
+#endif
 }
 
 usize Interpreter::CodeBytes() const {

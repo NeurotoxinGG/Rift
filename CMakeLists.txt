@@ -28,8 +28,17 @@ set(RIFT_JDK "C:/Program Files/Java/27" CACHE PATH "JDK whose jni.h the runtime 
 target_include_directories(RiftCore PRIVATE "${RIFT_JDK}/include" "${RIFT_JDK}/include/win32")
 
 file(GLOB RIFT_DRIVER_SOURCES CONFIGURE_DEPENDS Source/Rift/Driver/*.cpp)
+list(FILTER RIFT_DRIVER_SOURCES EXCLUDE REGEX "Source/Rift/Driver/RuntimeMain.cpp")
 add_executable(rift ${RIFT_DRIVER_SOURCES})
 target_link_libraries(rift PRIVATE RiftCore)
+
+# The base of built executables: the runtime alone, its own copies of the files that would reach the compilers.
+add_executable(riftrt Source/Rift/Driver/RuntimeMain.cpp Source/Rift/Driver/Bundle.cpp
+               Source/Rift/Driver/ClassPathOptions.cpp Source/Rift/Runtime/Interpreter.cpp Source/Rift/Runtime/Jit.cpp)
+target_compile_definitions(riftrt PRIVATE RIFT_RUNTIME_ONLY)
+target_include_directories(riftrt PRIVATE "${RIFT_JDK}/include" "${RIFT_JDK}/include/win32")
+target_link_libraries(riftrt PRIVATE RiftCore)
+add_dependencies(rift riftrt)
 if(WIN32)
   target_link_libraries(RiftCore PUBLIC dbghelp ws2_32 synchronization bcrypt iphlpapi psapi winmm)
 endif()
