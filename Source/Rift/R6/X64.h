@@ -19,10 +19,12 @@ struct Mem {
     Gpr index = Gpr::None;
     u8 scale = 1;
     i32 disp = 0;
+    bool rip = false; // [rip + disp32], the displacement filled in later
 };
 
 inline Mem At(Gpr base, i32 disp = 0) { return {base, Gpr::None, 1, disp}; }
 inline Mem At(Gpr base, Gpr index, u8 scale, i32 disp = 0) { return {base, index, scale, disp}; }
+inline Mem Rip() { return {Gpr::None, Gpr::None, 1, 0, true}; }
 
 struct Label {
     u32 id = ~0u;

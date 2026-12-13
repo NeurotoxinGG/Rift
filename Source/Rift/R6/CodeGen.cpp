@@ -10,6 +10,7 @@
 #include <bit>
 #include <format>
 #include <cstring>
+#include <map>
 #include <unordered_map>
 
 namespace Rift::R6 {
@@ -110,13 +111,8 @@ private:
     void EmitEdge(BlockId from, u32 succ);
     void EmitReturn();
 
-    // Constants are rebuilt at each use, except a 64-bit one used more than once, which keeps a register.
-    bool Remat(ValueId v) const {
-        const Inst& in = F.I(v);
-        if (in.op == Op::StackAddr)
-            return true;
-        return in.op == Op::Const && (in.ty != Ty::I64 || FitsI32(in.imm) || m_uses[v] <= 1);
-    }
+    // Constants are rebuilt at each use, a wide one from the literals.
+    bool Remat(ValueId v) const { return F.I(v).op == Op::StackAddr || F.I(v).op == Op::Const; }
     bool Needed(ValueId v) const { return F.I(v).ty != Ty::Void && !Remat(v); }
     Loc L(ValueId v) const {
         if (m_inInst && !m_local.empty())
@@ -171,13 +167,31 @@ private:
     // displacement to its entry.
     std::vector<std::pair<i64, u32>> m_literals;
     std::vector<std::pair<u32, u32>> m_literalUses;
-    void CallLiteral(i64 target, u32 sym) {
-        u32 index = 0;
-        while (index < m_literals.size() && m_literals[index] != std::pair{target, sym})
-            ++index;
-        if (index == m_literals.size())
-            m_literals.push_back({target, sym});
-        m_literalUses.push_back({A.CallRip(), index});
+    std::map<std::pair<i64, u32>, u32> m_literalIndex;
+    u32 Literal(i64 value, u32 sym) {
+        auto [it, fresh] = m_literalIndex.try_emplace({value, sym}, u32(m_literals.size()));
+        if (fresh)
+            m_literals.push_back({value, sym});
+        return it->second;
+    }
+    void CallLiteral(i64 target, u32 sym) { m_literalUses.push_back({A.CallRip(), Literal(target, sym)}); }
+    // Points the [rip] operand of the instruction just emitted, which ends in its displacement, at a literal.
+    void UseLiteral(i64 value, u32 sym = None) { m_literalUses.push_back({A.Offset() - 4, Literal(value, sym)}); }
+    // A 64-bit constant or symbol the function needs more than once comes from the literals: a literal used once
+    // would cost more than a movabs.
+    std::map<std::pair<i64, u32>, u32> m_constCount;
+    bool Pooled(i64 value, u32 sym = None) const {
+        auto it = m_constCount.find({value, sym});
+        return it != m_constCount.end() && it->second >= 2;
+    }
+    static bool Wide(i64 v) { return v < INT32_MIN || v > i64(0xffffffff); }
+    void MovImm(Gpr dst, i64 imm) {
+        if (Wide(imm) && Pooled(imm)) {
+            A.Load64(dst, Rip());
+            UseLiteral(imm);
+        } else {
+            A.MovRI(dst, imm);
+        }
     }
     Assembler A;
     std::vector<BlockId> m_order;
@@ -1018,7 +1032,7 @@ void Gen::ToGpr(Gpr dst, const Loc& src) {
         A.Load64(dst, StackMem(src.off));
         break;
     case Loc::Imm:
-        A.MovRI(dst, src.imm);
+        MovImm(dst, src.imm);
         break;
     case Loc::Area:
         A.Lea(dst, StackMem(src.off));
@@ -1049,8 +1063,15 @@ void Gen::ToXmm(Xmm dst, const Loc& src, bool dbl) {
         A.MovdToX(true, dst, Gpr(src.reg));
         break;
     default:
-        A.MovRI(Scratch1, src.imm);
-        A.MovdToX(true, dst, Scratch1);
+        if (src.imm == 0) {
+            A.Xorps(dst, dst);
+        } else if (Pooled(src.imm)) {
+            A.LoadX(true, dst, Rip());
+            UseLiteral(src.imm);
+        } else {
+            A.MovRI(Scratch1, src.imm);
+            A.MovdToX(true, dst, Scratch1);
+        }
         break;
     }
 }
@@ -1204,7 +1225,10 @@ Cc Gen::Compare(ValueId c, bool& floatEq, bool& floatNe) {
             A.AluRI(Alu::Cmp, w64, ra, i32(lb.imm));
         else if (lb.kind == Loc::Stack)
             A.AluRM(Alu::Cmp, w64, ra, StackMem(lb.off));
-        else
+        else if (lb.kind == Loc::Imm && Pooled(lb.imm)) {
+            A.AluRM(Alu::Cmp, w64, ra, Rip());
+            UseLiteral(lb.imm);
+        } else
             A.AluRR(Alu::Cmp, w64, ra, GprOf(b, Scratch1));
         return IntCc(in.cond);
     }
@@ -1245,7 +1269,7 @@ void Gen::EmitInst(ValueId v) {
     case Op::Const:
         if (!Remat(v)) {
             Gpr d = DestGpr(v);
-            A.MovRI64(d, in.imm);
+            MovImm(d, in.imm);
             FinishGpr(v, d);
         }
         break;
@@ -1256,7 +1280,12 @@ void Gen::EmitInst(ValueId v) {
         break;
     case Op::Sym: {
         Gpr d = DestGpr(v);
-        m_relocs.push_back({A.MovRI64(d, in.imm), in.sym});
+        if (Pooled(in.imm, in.sym)) {
+            A.Load64(d, Rip());
+            UseLiteral(in.imm, in.sym);
+        } else {
+            m_relocs.push_back({A.MovRI64(d, in.imm), in.sym});
+        }
         FinishGpr(v, d);
         break;
     }
@@ -1328,7 +1357,10 @@ void Gen::EmitInst(ValueId v) {
                 A.AluRI(alu, w64, d, i32(lb.imm));
             else if (lb.kind == Loc::Stack)
                 A.AluRM(alu, w64, d, StackMem(lb.off));
-            else
+            else if (lb.kind == Loc::Imm && Pooled(lb.imm)) {
+                A.AluRM(alu, w64, d, Rip());
+                UseLiteral(lb.imm);
+            } else
                 A.AluRR(alu, w64, d, GprOf(b, Scratch1));
         }
         FinishGpr(v, d);
@@ -2148,6 +2180,12 @@ void Gen::EmitBlock(BlockId b, BlockId next) {
 }
 
 void Gen::Emit() {
+    for (BlockId b : m_order)
+        for (ValueId v : F.B(b).insts)
+            if (F.I(v).op == Op::Const)
+                m_constCount[{m_loc[v].imm, None}] += m_uses[v];
+            else if (F.I(v).op == Op::Sym)
+                ++m_constCount[{F.I(v).imm, F.I(v).sym}];
     m_entry = A.NewLabel();
     A.Bind(m_entry);
     for (Gpr g : m_pushed)

@@ -238,6 +238,11 @@ void Assembler::ModRmReg(u8 reg, u8 rm) { Byte(u8(0xc0 | Low(reg) << 3 | Low(rm)
 
 void Assembler::ModRmMem(u8 reg, const Mem& m) {
     reg = Low(reg);
+    if (m.rip) {
+        Byte(u8(reg << 3 | 5));
+        Bytes32(u32(m.disp));
+        return;
+    }
     if (m.base == Gpr::None) {
         // Absolute disp32 through a SIB with no base.
         if (m.index == Gpr::None) {
