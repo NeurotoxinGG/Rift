@@ -1,5 +1,6 @@
 #include "Rift/Opt/Inline.h"
 
+#include "Rift/ClassFile/Descriptor.h"
 #include "Rift/HIR/Graph.h"
 #include "Rift/HIR/GraphBuilder.h"
 #include "Rift/HIR/Verifier.h"
@@ -70,6 +71,8 @@ private:
     }
     void InlineAt(ValueId invoke, Graph& callee);
     bool GuardedDispatch(ValueId invoke, std::vector<ValueId>& sites);
+    bool VarHandleAccess(ValueId invoke, std::vector<ValueId>& sites);
+    std::unordered_set<ValueId> m_handles; // VarHandle accesses kept for other handle classes
     BlockId SplitAfter(ValueId v);
 
     Graph& G;
@@ -515,8 +518,21 @@ bool Inliner::GuardedDispatch(ValueId invoke, std::vector<ValueId>& sites) {
     std::optional<std::pair<JMethod*, u32>> from;
     if (origin != m_origin.end())
         from = origin->second;
-    auto call = [&](BlockId into, Op op, JMethod* target) {
-        ValueId c = G.Append(into, op, inv.type, args, reinterpret_cast<u64>(target));
+    auto call = [&](BlockId into, Op op, JMethod* target, JClass* narrow = nullptr, bool exact = false) {
+        std::vector<ValueId> ops = args;
+        if (narrow && (!G.StampOf(recv).klass || (exact ? U.IsAssignable(narrow, G.StampOf(recv).klass)
+                                                       : narrow != G.StampOf(recv).klass &&
+                                                             U.IsAssignable(narrow, G.StampOf(recv).klass)))) {
+            // The arm's receiver carries what the class test proved, for the code inlined there.
+            ValueId pi = G.Append(into, Op::Pi, Type::Ref, {recv});
+            G.V(pi).bci = inv.bci;
+            Stamp st = G.StampOf(recv);
+            st.klass = narrow;
+            st.flags = u8((st.flags & ~Stamp::Exact) | Stamp::NonNull | (exact ? Stamp::Exact : 0));
+            G.StampOf(pi) = st;
+            ops[0] = pi;
+        }
+        ValueId c = G.Append(into, op, inv.type, ops, reinterpret_cast<u64>(target));
         G.V(c).bci = inv.bci;
         if (from)
             m_origin[c] = *from;
@@ -532,7 +548,14 @@ bool Inliner::GuardedDispatch(ValueId invoke, std::vector<ValueId>& sites) {
     for (JMethod* t : targets) {
         BlockId a = G.NewBlock();
         G.B(a).bci = inv.bci;
-        ValueId c = call(a, Op::InvokeSpecial, t);
+        JClass* only = nullptr;
+        u32 classes = 0;
+        for (auto& [k, target] : cands)
+            if (target == t) {
+                only = k;
+                ++classes;
+            }
+        ValueId c = classes == 1 ? call(a, Op::InvokeSpecial, t, only, true) : call(a, Op::InvokeSpecial, t, t->owner);
         bool profiled = seen.empty();
         for (auto& [k, target] : cands)
             profiled |= target == t && std::find(seen.begin(), seen.end(), k) != seen.end();
@@ -559,6 +582,91 @@ bool Inliner::GuardedDispatch(ValueId invoke, std::vector<ValueId>& sites) {
         G.V(br).bci = inv.bci;
         cur = next;
     }
+    ++m_stats.guarded;
+    return true;
+}
+
+// An access through a VarHandle of a known class: a class test, then a direct call of the implementation's static
+// method of the same name (what the runtime would run), with the generic access kept for any other handle.
+bool Inliner::VarHandleAccess(ValueId invoke, std::vector<ValueId>& sites) {
+    const Value inv = G.V(invoke);
+    if (inv.op != Op::InvokeHandle || !O.varHandleClass || m_handles.count(invoke))
+        return false;
+    auto* m = inv.Ptr<JMethod>();
+    const SymbolTable& sym = U.Symbols();
+    if (m->owner->name != U.Names().javaLangInvokeVarHandle || inv.operandCount == 0)
+        return false;
+    ValueId recv = G.Operand(invoke, 0), from = recv;
+    while (G.V(from).op == Op::NullCheck || G.V(from).op == Op::Pi)
+        from = G.Operand(from, 0);
+    const Value& src = G.V(from);
+    if (src.op != Op::GetStatic || !src.Ptr<JField>()->IsFinal())
+        return false;
+    JClass* k = O.varHandleClass(src.Ptr<JField>());
+    if (!k)
+        return false;
+    JMethod* target = nullptr;
+    for (JClass* c = k; c && !target; c = c->super)
+        for (JMethod& cand : c->methods)
+            if (cand.name == m->name && cand.IsStatic() && cand.info && cand.info->code &&
+                sym.Str(cand.desc).starts_with("(Ljava/lang/invoke/VarHandle;")) {
+                target = &cand;
+                break;
+            }
+    if (!target)
+        return false;
+    // Only signatures that match without boxing: references pass as they are.
+    MethodDescIterator want(sym.Str(target->desc));
+    TypeDesc wt;
+    want.Next(wt);
+    for (u32 i = 1; i < inv.operandCount; ++i)
+        if (!want.Next(wt) || FromBasicType(wt.type) != G.V(G.Operand(invoke, i)).type)
+            return false;
+    if (want.Next(wt) || FromBasicType(want.Return().type) != inv.type)
+        return false;
+    std::vector<ValueId> args;
+    for (u32 i = 0; i < inv.operandCount; ++i)
+        args.push_back(G.Operand(invoke, i));
+    Stamp resultStamp = G.StampOf(invoke);
+    BlockId b = inv.block;
+    BlockId post = SplitAfter(invoke);
+    G.B(post).bci = inv.bci;
+    ValueId result = NoIndex;
+    if (inv.type != Type::Void) {
+        result = G.AddParam(post, inv.type);
+        G.StampOf(result) = resultStamp;
+        G.ReplaceAllUses(invoke, result);
+    }
+    G.Remove(invoke);
+    auto origin = m_origin.find(invoke);
+    auto call = [&](BlockId into, Op op, JMethod* t) {
+        ValueId c = G.Append(into, op, inv.type, args, reinterpret_cast<u64>(t));
+        G.V(c).bci = inv.bci;
+        if (origin != m_origin.end())
+            m_origin[c] = origin->second;
+        G.StampOf(c) = resultStamp;
+        std::vector<ValueId> out;
+        if (result != NoIndex)
+            out.push_back(c);
+        ValueId j = G.Terminate(into, Op::Jump, {}, {{post, out}});
+        G.V(j).bci = inv.bci;
+        return c;
+    };
+    BlockId arm = G.NewBlock(), fallback = G.NewBlock();
+    G.B(arm).bci = G.B(fallback).bci = inv.bci;
+    {
+        ValueId pi = G.Append(arm, Op::Pi, Type::Ref, {recv});
+        G.V(pi).bci = inv.bci;
+        G.StampOf(pi) = Stamp{k, Stamp::NonNull | Stamp::Exact};
+        args[0] = pi;
+    }
+    sites.push_back(call(arm, Op::InvokeStatic, target));
+    args[0] = recv;
+    m_handles.insert(call(fallback, Op::InvokeHandle, m));
+    ValueId test = G.Append(b, Op::ClassIs, Type::Bool, {recv}, reinterpret_cast<u64>(k));
+    G.V(test).bci = inv.bci;
+    ValueId br = G.Terminate(b, Op::Branch, std::span<const ValueId>(&test, 1), {{arm, {}}, {fallback, {}}});
+    G.V(br).bci = inv.bci;
     ++m_stats.guarded;
     return true;
 }
@@ -621,7 +729,9 @@ InlineStats Inliner::Run() {
             JMethod* m = Target(v);
             if (!m) {
                 JMethod* r = G.V(v).Ptr<JMethod>();
-                if (GuardedDispatch(v, sites))
+                if (VarHandleAccess(v, sites))
+                    Check("var handle access", r);
+                else if (GuardedDispatch(v, sites))
                     Check("guarded dispatch", r);
                 continue;
             }
@@ -654,6 +764,18 @@ InlineStats Inliner::Run() {
         Optimize(G, st);
         Check("optimizing after inlining", G.Method());
     }
+    // Virtual calls with one possible target that stayed calls become direct calls: no inline cache or vtable load,
+    // and a native target is called straight. Receivers are null-checked before every invoke.
+    for (BlockId b : G.ReversePostOrder())
+        G.ForEachValue(b, [&](ValueId v) {
+            Value& x = G.V(v);
+            if (x.op != Op::InvokeVirtual && x.op != Op::InvokeInterface)
+                return;
+            if (JMethod* t = Target(v); t && !t->IsAbstract()) {
+                G.V(v).op = Op::InvokeSpecial;
+                G.V(v).aux = reinterpret_cast<u64>(t);
+            }
+        });
     return m_stats;
 }
 

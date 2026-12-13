@@ -2568,6 +2568,14 @@ std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot,
             return target && !target->IsAbstract() ? target : nullptr;
         };
         io.receivers = [&](JClass* bound, JMethod* resolved, u32 limit) { return Receivers(bound, resolved, limit); };
+        // A static final of an initialized class keeps its handle: its class picks the implementation.
+        io.varHandleClass = [&](JField* f) -> JClass* {
+            RClass* c = m_vm.Class(f->owner);
+            if (!f->IsStatic() || f->type != BasicType::Object || !c || c->init != InitState::Initialized)
+                return nullptr;
+            auto* h = std::atomic_ref(*reinterpret_cast<Object**>(m_vm.StaticAddress(f))).load(std::memory_order_acquire);
+            return h ? h->klass->jc : nullptr;
+        };
         if (!aot) {
             static const u32 growth = [] {
                 const char* e = std::getenv("RIFT_INLINE_GROWTH");
