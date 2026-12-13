@@ -186,6 +186,156 @@ private:
         }
         if (!s.calls && !s.mayThrow && !s.exceptionEdges)
             Promote(loop, in, pre);
+        else if (!s.exceptionEdges)
+            Cache(loop, in, pre);
+    }
+
+    // Whether v may change fields the loop keeps in SSA values, so they are read again after it.
+    bool Clobbers(ValueId v) const {
+        const Value& x = G.V(v);
+        switch (x.op) {
+        case Op::RawStore:
+        case Op::RawCas:
+        case Op::ClassInit:
+        case Op::MonitorEnter:
+        case Op::MonitorExit:
+        case Op::LinkError:
+            return true;
+        case Op::GetField:
+        case Op::GetStatic:
+        case Op::PutField:
+        case Op::PutStatic:
+            return x.Ptr<JField>()->IsVolatile();
+        default:
+            return IsInvoke(x.op);
+        }
+    }
+
+    // In a loop that calls or throws, a field of an invariant object (or a static one) the loop reads is kept in SSA
+    // values too: loaded before the loop, set by the loop's own stores, which stay, and loaded again after whatever
+    // else may change it. Memory always holds the same value, so calls and exceptions see nothing different.
+    void Cache(const Analysis::Loop& loop, const std::unordered_set<BlockId>& in, BlockId pre) {
+        struct Key {
+            ValueId base = NoIndex; // of the loads; NoIndex for a static field
+            ValueId raw = NoIndex;  // a loaded reference to it from outside the loop
+            bool loaded = false;
+            bool bad = false;
+        };
+        std::map<const JField*, Key> keys;
+        bool inits = false;
+        for (BlockId b : in)
+            for (ValueId v = G.B(b).first; v != NoIndex; v = G.V(v).next) {
+                const Value& x = G.V(v);
+                inits |= x.op == Op::ClassInit;
+                if (x.op != Op::GetField && x.op != Op::GetStatic && x.op != Op::PutField && x.op != Op::PutStatic)
+                    continue;
+                const JField* f = x.Ptr<JField>();
+                Key& k = keys[f];
+                if (f->IsVolatile())
+                    k.bad = true;
+                if (x.op == Op::GetStatic) {
+                    k.loaded = true;
+                } else if (x.op == Op::GetField) {
+                    // Loads from one invariant object only; stores to others are read past.
+                    ValueId base = Strip(G.Operand(v, 0)), raw = G.Operand(v, 0);
+                    if (in.count(G.V(base).block) || !HasField(raw, f) || (k.loaded && k.base != base))
+                        k.bad = true;
+                    k.loaded = true;
+                    k.base = base;
+                    // Loaded ahead of the loop, where nothing proves the object non-null.
+                    if (k.raw == NoIndex && !in.count(G.V(raw).block) && NonNull(raw))
+                        k.raw = raw;
+                }
+            }
+        if (!Threadable(loop, in, pre))
+            return;
+        u32 cached = 0;
+        for (auto& [f, k] : keys) {
+            if (k.bad || !k.loaded || cached >= 4 || (f->IsStatic() ? inits : k.raw == NoIndex))
+                continue;
+            CacheOne(loop, in, pre, k.base, k.raw, f);
+            ++cached;
+            ++m_stats.promoted;
+        }
+    }
+
+    void CacheOne(const Analysis::Loop& loop, const std::unordered_set<BlockId>& in, BlockId pre, ValueId base,
+                  ValueId baseRef, const JField* field) {
+        Analysis::Dominators dom(G);
+        Type vt = FromBasicType(field->type);
+        bool isStatic = base == NoIndex;
+        auto load = [&](ValueId before) {
+            ValueId r = isStatic ? G.InsertBefore(before, Op::GetStatic, vt, {}, reinterpret_cast<u64>(field))
+                                 : G.InsertBefore(before, Op::GetField, vt, {baseRef}, reinterpret_cast<u64>(field));
+            G.V(r).bci = G.V(before).bci;
+            return r;
+        };
+        auto same = [&](ValueId v) {
+            const Value& x = G.V(v);
+            if (x.Ptr<JField>() != field)
+                return false;
+            if (isStatic)
+                return x.op == Op::GetStatic || x.op == Op::PutStatic;
+            return (x.op == Op::GetField || x.op == Op::PutField) && Strip(G.Operand(v, 0)) == base;
+        };
+        Stamp stamp;
+        ValueId init = load(G.Terminator(pre));
+        std::unordered_map<BlockId, ValueId> param;
+        for (BlockId b : loop.blocks)
+            if (b == loop.header || G.B(b).preds.size() > 1)
+                param[b] = G.AddParam(b, vt);
+        std::unordered_map<BlockId, ValueId> out;
+        std::vector<ValueId> loads;
+        std::vector<std::pair<BlockId, ValueId>> stack{{loop.header, init}};
+        while (!stack.empty()) {
+            auto [b, cur] = stack.back();
+            stack.pop_back();
+            if (auto it = param.find(b); it != param.end())
+                cur = it->second;
+            for (ValueId v = G.B(b).first; v != NoIndex;) {
+                ValueId next = G.V(v).next;
+                const Value& x = G.V(v);
+                bool access = x.op == Op::GetField || x.op == Op::PutField || x.op == Op::GetStatic || x.op == Op::PutStatic;
+                if (access && same(v)) {
+                    if (x.op == Op::GetField || x.op == Op::GetStatic) {
+                        if (vt == Type::Ref && !stamp.klass)
+                            stamp = G.StampOf(v);
+                        G.ReplaceAllUses(v, cur);
+                        G.Remove(v);
+                    } else {
+                        ValueId val = G.Operand(v, isStatic ? 0 : 1);
+                        if (G.V(val).type != vt)
+                            val = G.InsertBefore(v, Op::Narrow, vt, {val});
+                        cur = val;
+                    }
+                } else if (Clobbers(v) || (x.op == Op::PutField && x.Ptr<JField>() == field)) {
+                    cur = load(next);
+                    loads.push_back(cur);
+                }
+                v = next;
+            }
+            out[b] = cur;
+            for (BlockId c : dom.Children(b))
+                if (in.count(c))
+                    stack.push_back({c, cur});
+        }
+        if (vt == Type::Ref) {
+            stamp.flags &= ~Stamp::NonNull;
+            G.StampOf(init) = stamp;
+            for (ValueId l : loads)
+                G.StampOf(l) = stamp;
+            for (auto [b, p] : param)
+                G.StampOf(p) = stamp;
+        }
+        auto feed = [&](BlockId from, ValueId value) {
+            const auto succs = G.B(from).succs;
+            for (u32 s = 0; s < succs.size(); ++s)
+                if (param.count(succs[s].target))
+                    G.AppendEdgeArgs(from, s, std::span<const ValueId>(&value, 1));
+        };
+        feed(pre, init);
+        for (BlockId b : loop.blocks)
+            feed(b, out[b]);
     }
 
     void Hoist(const Analysis::Loop& loop, const std::unordered_set<BlockId>& in, BlockId pre, const Summary& s,
@@ -330,6 +480,17 @@ private:
         return pre;
     }
 
+    // Whether every way into the loop's merges comes from the loop's own blocks or the preheader, so a value
+    // threaded through new parameters reaches each of them. Blocks split off inner loops are not in the list.
+    bool Threadable(const Analysis::Loop& loop, const std::unordered_set<BlockId>& in, BlockId pre) const {
+        for (BlockId b : loop.blocks)
+            if (b == loop.header || G.B(b).preds.size() > 1)
+                for (const PredEdge& p : G.B(b).preds)
+                    if (!in.count(p.block) && p.block != pre)
+                        return false;
+        return true;
+    }
+
     // Keeps a field of a loop-invariant object in SSA values across the loop: one load before it, one store on
     // each exit. Only for loops that neither call nor throw, so no one can observe the field meanwhile.
     void Promote(const Analysis::Loop& loop, const std::unordered_set<BlockId>& in, BlockId pre) {
@@ -357,6 +518,8 @@ private:
                 if (x.op == Op::PutField)
                     keys[{base, f}] = true;
             }
+        if (!Threadable(loop, in, pre))
+            return;
         for (auto& [key, stored] : keys) {
             if (bad.count(key.second) || !rawOf.count(key.second))
                 continue;
