@@ -2,6 +2,7 @@
 
 #include "Rift/Analysis/Dominators.h"
 #include "Rift/HIR/Graph.h"
+#include "Rift/Opt/Kernels.h"
 #include "Rift/Universe/Universe.h"
 
 #include <algorithm>
@@ -26,6 +27,41 @@ private:
             v = G.Operand(v, G.V(v).op == Op::NullCheck ? 0 : 1);
         return v;
     }
+    enum class Writes { Nothing, Elements, Anything };
+    // What memory v may write that a load before it could have read; a new object is nothing anyone read.
+    Writes WritesOf(ValueId v) const {
+        const Value& x = G.V(v);
+        switch (x.op) {
+        case Op::New:
+        case Op::NewArray:
+        case Op::NewMultiArray:
+        case Op::ProfileReceiver:
+            return Writes::Nothing;
+        case Op::ArrayStore:
+        case Op::VecStore:
+            return Writes::Elements;
+        case Op::InvokeStatic:
+        case Op::InvokeSpecial:
+        case Op::InvokeVirtual: {
+            const JMethod* m = x.Ptr<JMethod>();
+            const SymbolTable& s = G.GetUniverse().Symbols();
+            std::string_view owner = s.Str(m->owner->name), name = s.Str(m->name);
+            if (x.op == Op::InvokeStatic && owner == "java/lang/System" && name == "arraycopy")
+                return Writes::Elements;
+            if (Kernel k; x.op == Op::InvokeStatic && FindKernel(G.GetUniverse(), m, k))
+                return KernelWritesElements(k) ? Writes::Elements : Writes::Nothing;
+            // Object.clone copies into a new object; an array's cannot be overridden.
+            if (x.op != Op::InvokeStatic && owner == "java/lang/Object" && name == "clone") {
+                JClass* k = G.StampOf(G.Operand(v, 0)).klass;
+                if (x.op == Op::InvokeSpecial || (k && k->IsArray()))
+                    return Writes::Nothing;
+            }
+            return Writes::Anything;
+        }
+        default:
+            return HasEffect(x.op) && !IsGuard(x.op) ? Writes::Anything : Writes::Nothing;
+        }
+    }
     bool ConstI32(ValueId v, i32& out) const {
         if (G.V(v).op != Op::Const || G.V(v).type != Type::I32)
             return false;
@@ -40,7 +76,13 @@ private:
     }
     bool Guarded(ValueId idx, BlockId at, ValueId arr, bool needNonNegative) const;
     void EliminateBoundsChecks();
-    void ForwardLoads(BlockId b);
+    // Key: (kind, base, index or field). Kinds: 0 array element, 1 instance field, 2 static field.
+    using Key = std::tuple<u8, ValueId, u64>;
+    using Known = std::map<Key, ValueId>;
+    void ForwardLoads(BlockId b, Known& known);
+    Known EntryKnown(BlockId b, const std::vector<Known>& exits, const std::vector<u8>& done) const;
+    // Drops from known what the loop headed by h may write.
+    void ClobberLoop(BlockId h, Known& known) const;
 
     Graph& G;
     Analysis::Dominators m_dom;
@@ -186,10 +228,80 @@ void MemoryOptimizer::EliminateBoundsChecks() {
     }
 }
 
-void MemoryOptimizer::ForwardLoads(BlockId b) {
-    // Key: (kind, base, index or field). Kinds: 0 array element, 1 instance field, 2 static field.
-    using Key = std::tuple<u8, ValueId, u64>;
-    std::map<Key, ValueId> known;
+// What every predecessor of b leaves known; nothing when one is not done yet (a back edge) or ends in a try, whose
+// handler edge leaves before the throwing op. Each value left dominates b, since it is on every path into it.
+MemoryOptimizer::Known MemoryOptimizer::EntryKnown(BlockId b, const std::vector<Known>& exits,
+                                                   const std::vector<u8>& done) const {
+    const Block& blk = G.B(b);
+    if (blk.preds.empty())
+        return {};
+    // A loop header takes what its entries know, less what the loop writes: its back edges are not done yet.
+    bool header = !m_loops.HasIrreducible() && m_loops.IsHeader(b);
+    std::vector<BlockId> from;
+    for (const PredEdge& p : blk.preds) {
+        ValueId term = G.Terminator(p.block);
+        if (term == NoIndex || G.V(term).op == Op::TryJump)
+            return {};
+        if (!done[p.block]) {
+            if (!header)
+                return {};
+            continue;
+        }
+        from.push_back(p.block);
+    }
+    if (from.empty())
+        return {};
+    Known known = exits[from[0]];
+    for (usize i = 1; i < from.size() && !known.empty(); ++i) {
+        const Known& other = exits[from[i]];
+        for (auto it = known.begin(); it != known.end();) {
+            auto o = other.find(it->first);
+            if (o == other.end() || o->second != it->second)
+                it = known.erase(it);
+            else
+                ++it;
+        }
+    }
+    if (header && !known.empty())
+        ClobberLoop(b, known);
+    return known;
+}
+
+void MemoryOptimizer::ClobberLoop(BlockId h, Known& known) const {
+    const Analysis::Loop& loop = m_loops.Loops()[m_loops.LoopOf(h)];
+    auto drop = [&](u8 kind, u64 field) {
+        for (auto it = known.begin(); it != known.end();)
+            if (std::get<0>(it->first) == kind && (kind == 0 || std::get<2>(it->first) == field))
+                it = known.erase(it);
+            else
+                ++it;
+    };
+    for (BlockId b : loop.blocks)
+        for (ValueId v = G.B(b).first; v != NoIndex && !known.empty(); v = G.V(v).next) {
+            const Value& x = G.V(v);
+            switch (x.op) {
+            case Op::PutField:
+            case Op::PutStatic:
+                if (x.Ptr<JField>()->IsVolatile())
+                    return known.clear();
+                drop(x.op == Op::PutField ? 1 : 2, x.aux);
+                break;
+            case Op::GetField:
+            case Op::GetStatic:
+                if (x.Ptr<JField>()->IsVolatile())
+                    return known.clear();
+                break;
+            default:
+                if (Writes w = WritesOf(v); w == Writes::Anything)
+                    return known.clear();
+                else if (w == Writes::Elements)
+                    drop(0, 0);
+                break;
+            }
+        }
+}
+
+void MemoryOptimizer::ForwardLoads(BlockId b, Known& known) {
     auto clearKind = [&](u8 kind, u64 field) {
         for (auto it = known.begin(); it != known.end();)
             if (std::get<0>(it->first) == kind && (kind == 0 || std::get<2>(it->first) == field))
@@ -247,13 +359,12 @@ void MemoryOptimizer::ForwardLoads(BlockId b) {
             clearKind(2, x.aux);
             known[Key{2, NoIndex, x.aux}] = G.Operand(v, 0);
             break;
-        case Op::New:
-        case Op::NewArray:
-        case Op::NewMultiArray:
-            break;
         default:
-            if (HasEffect(x.op) && x.op != Op::ProfileReceiver)
+            // A guard writes nothing: when it fails, nothing after it runs.
+            if (Writes w = WritesOf(v); w == Writes::Anything)
                 known.clear();
+            else if (w == Writes::Elements)
+                clearKind(0, 0);
             break;
         }
     }
@@ -266,8 +377,15 @@ void MemoryOptimizer::ForwardLoads(BlockId b) {
 MemoryStats MemoryOptimizer::Run() {
     if (!m_loops.HasIrreducible())
         EliminateBoundsChecks();
-    for (BlockId b : m_dom.ReversePostOrder())
-        ForwardLoads(b);
+    std::vector<Known> exits(G.BlockCount());
+    std::vector<u8> done(G.BlockCount(), 0);
+    for (BlockId b : m_dom.ReversePostOrder()) {
+        Known known = EntryKnown(b, exits, done);
+        ForwardLoads(b, known);
+        // A block whose successors all have other predecessors too still passes its facts on through them.
+        exits[b] = std::move(known);
+        done[b] = 1;
+    }
     // A try region may have been there only for an op removed here; collapsed last, the dominator tree stays valid
     // while the passes above use it.
     for (BlockId b : m_touched)
