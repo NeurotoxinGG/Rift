@@ -83,6 +83,8 @@ private:
     std::unordered_map<JMethod*, u32> m_size; // optimized size of callees too big for a cold call
     std::unordered_map<ValueId, i64> m_frequency;
     std::unordered_set<ValueId> m_fallbacks;
+    // Direct calls for receiver classes the profile never saw: devirtualized, but not worth inlining.
+    std::unordered_set<ValueId> m_unprofiled;
     // The method and bci an invoke copied from a callee came from.
     std::unordered_map<ValueId, std::pair<JMethod*, u32>> m_origin;
 
@@ -461,7 +463,14 @@ bool Inliner::GuardedDispatch(ValueId invoke, std::vector<ValueId>& sites) {
     for (JMethod* t : targets) {
         BlockId a = G.NewBlock();
         G.B(a).bci = inv.bci;
-        sites.push_back(call(a, Op::InvokeSpecial, t));
+        ValueId c = call(a, Op::InvokeSpecial, t);
+        bool profiled = seen.empty();
+        for (auto& [k, target] : cands)
+            profiled |= target == t && std::find(seen.begin(), seen.end(), k) != seen.end();
+        if (profiled)
+            sites.push_back(c);
+        else
+            m_unprofiled.insert(c);
         arms.push_back(a);
     }
     BlockId fallback = G.NewBlock();
@@ -500,7 +509,7 @@ InlineStats Inliner::Run() {
         std::vector<BlockId> rpo = G.ReversePostOrder();
         for (BlockId b : rpo)
             G.ForEachValue(b, [&](ValueId v) {
-                if (IsInvoke(G.V(v).op) && !InTryBlock(v))
+                if (IsInvoke(G.V(v).op) && !InTryBlock(v) && !m_unprofiled.count(v))
                     sites.push_back(v);
             });
         std::vector<u8> cold = ColdBlocks(rpo);
