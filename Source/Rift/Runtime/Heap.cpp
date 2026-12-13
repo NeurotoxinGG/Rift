@@ -626,7 +626,7 @@ void Heap::Evacuate(Object*& slot, ScavengeWorker& w) {
             if (flags.compare_exchange_strong(f, f | PinnedBit)) {
                 r.pinned = true;
                 w.pinned.push_back(o);
-                w.stack.push_back(o);
+                PushSlots(o, w);
                 return;
             }
             continue;
@@ -661,12 +661,28 @@ void Heap::Evacuate(Object*& slot, ScavengeWorker& w) {
         else
             std::atomic_ref<u64>(m_starts[Bit(p) >> 6]).fetch_or(u64(1) << (Bit(p) & 63), std::memory_order_release);
         (survivor ? w.survived : w.promoted) += size;
-        w.stack.push_back(n);
-        break;
+        slot = n;
+        if (survivor)
+            RememberIn(w.remembered, &slot);
+        PushSlots(n, w);
+        return;
     }
     slot = n;
     if (m_regions[IndexOf(n)].kind == Kind::Survivor)
         RememberIn(w.remembered, &slot);
+}
+
+// The first field is taken first, so an object's first child is copied right after it.
+void Heap::PushSlots(Object* o, ScavengeWorker& w) {
+    usize before = w.stack.size();
+    ForEachStrongSlot(
+        o, nullptr, HighestAddress,
+        [&](Object*& s) {
+            if (IsYoung(s))
+                w.stack.push_back(&s);
+        },
+        [&](Object* ref) { w.discovered.push_back(ref); });
+    std::reverse(w.stack.begin() + before, w.stack.end());
 }
 
 void Heap::ScanWrittenPage(u8* page, ScavengeWorker& w) {
@@ -675,7 +691,10 @@ void Heap::ScanWrittenPage(u8* page, ScavengeWorker& w) {
         return;
     const u8* lo = page;
     const u8* hi = page + VM::PageSize;
-    auto visit = [&](Object*& s) { Evacuate(s, w); };
+    auto visit = [&](Object*& s) {
+        if (IsYoung(s))
+            w.stack.push_back(&s);
+    };
     auto discover = [&](Object* ref) { w.discovered.push_back(ref); };
     if (m_regions[i].kind == Kind::LargeTail)
         while (m_regions[i].kind == Kind::LargeTail)
@@ -1004,9 +1023,10 @@ bool TryMark(Object* o) {
 }
 
 // Shared work for parallel marking: packets of grey objects, and the number of workers waiting for one.
-struct MarkPool {
+template <class T>
+struct WorkPool {
     std::mutex mutex;
-    std::vector<std::vector<Object*>> packets;
+    std::vector<std::vector<T>> packets;
     u32 idle = 0;
     u32 workers;
     // Whether a packet would be taken soon: the pool is empty or a worker waits. Read without the lock, so busy
@@ -1029,17 +1049,20 @@ void Heap::ScavengeParallel(const std::vector<Object**>& roots, usize nursery) {
     for (ScavengeWorker& w : workers)
         w.alone = count == 1;
     std::atomic<usize> rootCursor{0}, pageCursor{0}, keptCursor{0};
-    MarkPool pool;
+    WorkPool<Object**> pool;
     pool.workers = count;
     auto work = [&](u32 id) {
         ScavengeWorker& w = workers[id];
-        auto visit = [&](Object*& s) { Evacuate(s, w); };
+        auto visit = [&](Object*& s) {
+            if (IsYoung(s))
+                w.stack.push_back(&s);
+        };
         auto discover = [&](Object* ref) { w.discovered.push_back(ref); };
         auto drain = [&] {
             while (!w.stack.empty()) {
-                Object* o = w.stack.back();
+                Object** s = w.stack.back();
                 w.stack.pop_back();
-                ForEachStrongSlot(o, nullptr, HighestAddress, visit, discover);
+                Evacuate(*s, w);
                 if (count > 1 && w.stack.size() >= 2 * PacketSize && pool.hungry.load(std::memory_order_relaxed)) {
                     std::lock_guard lock(pool.mutex);
                     if (pool.packets.empty() || pool.idle) {
@@ -1052,7 +1075,7 @@ void Heap::ScavengeParallel(const std::vector<Object**>& roots, usize nursery) {
         };
         for (usize i; (i = rootCursor.fetch_add(PacketSize)) < roots.size();) {
             for (usize j = i, end = std::min(roots.size(), i + PacketSize); j < end; ++j)
-                Evacuate(*roots[j], w);
+                visit(*roots[j]);
             drain();
         }
         for (usize i; (i = pageCursor.fetch_add(8)) < m_pages.size();) {
@@ -1111,7 +1134,7 @@ void Heap::ScavengeParallel(const std::vector<Object**>& roots, usize nursery) {
 // Marks everything reachable from roots, which are already marked, on all GC workers.
 void Heap::MarkParallel(std::vector<Object*>& roots) {
     constexpr usize PacketSize = 512;
-    MarkPool pool;
+    WorkPool<Object*> pool;
     pool.workers = m_workers->Count();
     for (usize i = 0; i < roots.size(); i += PacketSize)
         pool.packets.emplace_back(roots.begin() + i, roots.begin() + std::min(roots.size(), i + PacketSize));

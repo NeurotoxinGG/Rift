@@ -141,7 +141,7 @@ private:
     // What one GC worker of a parallel scavenge owns: its grey objects, the space it copies into, and what it
     // found for the collector to merge afterwards.
     struct ScavengeWorker {
-        std::vector<Object*> stack;
+        std::vector<Object**> stack; // slots still to copy; copying when a slot is taken keeps children near parents
         std::vector<u8*> remembered;
         std::vector<Object*> discovered;
         std::vector<Object*> pinned;
@@ -154,6 +154,7 @@ private:
         bool alone = true; // no other worker copies at the same time
     };
     void Evacuate(Object*& slot, ScavengeWorker& w);
+    void PushSlots(Object* o, ScavengeWorker& w);
     void ScanWrittenPage(u8* page, ScavengeWorker& w);
     void ScavengeParallel(const std::vector<Object**>& roots, usize nursery);
     u8* SurvivorLab(ScavengeWorker& w, usize bytes);
