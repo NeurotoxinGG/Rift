@@ -566,9 +566,42 @@ void Gen::Allocate() {
                 hints[v].push_back(F.Operand(v, 0));
         }
     }
+    // Fixed registers that save a move: call arguments dying at the call, results of calls and divisions, and an
+    // indirect call target kept out of the argument registers.
+    std::vector<u8> prefer(n, 0xff);
+    std::vector<u32> avoid(n, 0);
+    for (BlockId b : m_order)
+        for (ValueId v : F.B(b).insts) {
+            const Inst& in = F.I(v);
+            static constexpr Gpr ArgRegs[] = {Gpr::Rcx, Gpr::Rdx, Gpr::R8, Gpr::R9};
+            if (in.op == Op::Call || in.op == Op::CallInd) {
+                u32 first = in.op == Op::CallInd;
+                u32 count = std::min(in.operandCount - first, 4u);
+                for (u32 i = 0; i < count; ++i) {
+                    ValueId o = F.Operand(v, first + i);
+                    if (Needed(o) && prefer[o] == 0xff && m_end[o] == m_pos[v] && !IsFloat(F.I(o).ty))
+                        prefer[o] = u8(ArgRegs[i]);
+                    if (first)
+                        avoid[F.Operand(v, 0)] |= 1u << u32(ArgRegs[i]);
+                }
+                if (Needed(v))
+                    prefer[v] = u8(Gpr::Rax);
+            } else if (in.op == Op::SDiv || in.op == Op::UDiv) {
+                prefer[v] = u8(Gpr::Rax);
+            } else if (in.op == Op::SRem || in.op == Op::URem || in.op == Op::MulHigh || in.op == Op::UMulHigh) {
+                prefer[v] = u8(Gpr::Rdx);
+            }
+        }
     // What keeping each value in a register saves: its definition and uses, ten times more per loop around them, with
     // loops read off the layout's back edges and cold blocks next to free.
     std::vector<float> weight(n, 0.0f);
+    struct UseAt {
+        u32 pos;
+        float w;
+        bool reg;
+    };
+    std::vector<std::vector<UseAt>> usesOf(n);
+    std::vector<std::pair<u32, u32>> loops; // layout spans of back edges
     {
         std::vector<u32> layout(F.BlockCount(), ~0u), depth(m_order.size(), 0);
         for (u32 i = 0; i < m_order.size(); ++i)
@@ -617,7 +650,11 @@ void Gen::Allocate() {
         u64 bad = forbidden(v);
         u32 badMask = vec ? 0 : fp ? u32(bad >> 32) : u32(bad);
         i32 pick = -1;
+        if (!fp && prefer[v] != 0xff && !((badMask | busy) >> prefer[v] & 1))
+            pick = prefer[v];
         for (ValueId h : hints[v]) {
+            if (pick >= 0)
+                break;
             const Loc& l = m_loc[h];
             if ((l.kind == Loc::Fp) != fp || (l.kind != Loc::Gp && l.kind != Loc::Fp))
                 continue;
@@ -636,13 +673,14 @@ void Gen::Allocate() {
                     break;
                 }
         } else {
-            for (Gpr g : GprOrder) {
-                u32 r = u32(g);
-                if (!((badMask | busy) >> r & 1)) {
-                    pick = i32(r);
-                    break;
+            for (u32 pass = 0; pass < 2 && pick < 0; ++pass)
+                for (Gpr g : GprOrder) {
+                    u32 r = u32(g);
+                    if (!((badMask | busy | (pass ? 0 : avoid[v])) >> r & 1)) {
+                        pick = i32(r);
+                        break;
+                    }
                 }
-            }
         }
         if (pick < 0) {
             // Spill the cheapest of this value and the overlapping ones that alone hold a register it could take;
@@ -651,6 +689,7 @@ void Gen::Allocate() {
                 return weight[a] < weight[b] || (weight[a] == weight[b] && m_end[a] > m_end[b]);
             };
             ValueId victim = None;
+            float victimCost = 0;
             for (ValueId a : active) {
                 const Loc& l = m_loc[a];
                 if ((l.kind == Loc::Fp) != fp || (badMask >> l.reg & 1) || holders[l.reg] != 1 || !Overlaps(a, v))
@@ -1833,7 +1872,8 @@ void Gen::EmitInst(ValueId v) {
             A.MovZx(2, d, s);
             break;
         case Op::Bool:
-            A.MovRR(false, d, s);
+            if (d != s)
+                A.MovRR(false, d, s);
             A.AluRI(Alu::And, false, d, 1);
             break;
         case Op::SExt32:
