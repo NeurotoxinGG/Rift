@@ -710,6 +710,22 @@ int Build(const Args& args) {
                         if (JClass* a = universe.Lookup(d.substr(1, d.size() - 2)); a && a->IsInterface()) {
                             more |= addProxy({a});
                             todo.push_back(a);
+                            // Enum elements are parsed through Enum.valueOf, which reads the constants by values().
+                            for (JMethod& em : a->methods) {
+                                std::string_view r = symbols.Str(em.desc);
+                                r = r.substr(r.find(')') + 1);
+                                while (r.starts_with('['))
+                                    r.remove_prefix(1);
+                                if (r.size() < 3 || r.front() != 'L')
+                                    continue;
+                                JClass* e = universe.Lookup(r.substr(1, r.size() - 2));
+                                if (!e || !e->super || symbols.Str(e->super->name) != "java/lang/Enum" ||
+                                    !enumsRooted.insert(e).second)
+                                    continue;
+                                for (JMethod& m : e->methods)
+                                    if (m.IsStatic() && symbols.Str(m.name) == "values" && m.info && m.info->code)
+                                        pta.AddRoot(&m), more = true;
+                            }
                         }
                     }
                 }
@@ -735,6 +751,19 @@ int Build(const Args& args) {
                             varHandleRooted.insert(&m).second)
                             pta.AddRoot(&m), more = true;
             }
+            // Record accessors are called through RecordComponent.getAccessor once components are reflected, as
+            // serialization and record-aware libraries do.
+            bool recordReflection = false;
+            for (const auto& m : pta.Methods())
+                if (symbols.Str(m->method->name) == "getRecordComponents" &&
+                    symbols.Str(m->method->owner->name) == "java/lang/Class")
+                    recordReflection = true;
+            if (recordReflection)
+                for (JClass* k : pta.Instantiated())
+                    if (k->file && k->file->isRecord && recordsRooted.insert(k).second)
+                        for (const RecordComponent& rc : k->file->recordComponents)
+                            if (JMethod* m = k->DeclaredMethod(rc.name, symbols.Intern("()" + std::string(symbols.Str(rc.desc)))))
+                                pta.AddRoot(m), more = true;
             // Enum constants are read through values() by reflection, as EnumSet and valueOf do.
             for (JClass* k : pta.Instantiated())
                 for (JClass* c = k; c && c->super; c = c->super)

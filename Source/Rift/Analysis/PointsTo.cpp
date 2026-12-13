@@ -1406,6 +1406,8 @@ void PointsTo::AddRuntimeRoots() {
         {"java/lang/reflect/Method", "<init>",
          "(Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/Class;Ljava/lang/Class;[Ljava/lang/Class;IILjava/lang/String;[B[B[B)V"},
         {"java/lang/reflect/InvocationTargetException", "<init>", "(Ljava/lang/Throwable;)V"},
+        // Class.getRecordComponents0 makes these and fills their fields in.
+        {"java/lang/reflect/RecordComponent", "<init>", "()V"},
         {"java/net/InetAddress", "getAddress", "()[B"},
         {"java/net/InetSocketAddress", "<init>", "(Ljava/net/InetAddress;I)V"},
         {"java/net/NetworkInterface", "<init>", "(Ljava/lang/String;I[Ljava/net/InetAddress;)V"},

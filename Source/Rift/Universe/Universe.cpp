@@ -125,6 +125,8 @@ JClass* Universe::FindLoadedDescriptor(std::string_view desc) const {
 }
 
 JClass* Universe::FromDescriptor(std::string_view desc) {
+    if (desc == "V")
+        return Primitive(BasicType::Void);
     TypeDesc t;
     if (!ParseFieldDescriptor(desc, t))
         return nullptr;

@@ -196,6 +196,38 @@ u64 Interrupt0(VmThread& t, const u64* a) {
 i64 g_nextThreadId = 1 << 16;
 u64 NextThreadIdOffset(VmThread&, const u64*) { return RetLong(i64(reinterpret_cast<intptr_t>(&g_nextThreadId))); }
 
+// Thread.dumpThreads: the calling thread's own stack; other threads' stacks are not walked, so theirs are empty.
+u64 DumpThreads(VmThread& t, const u64* a) {
+    Vm& vm = V(t);
+    auto* threads = static_cast<Array*>(ArgRef(a, 0));
+    RClass* steArray = vm.ArrayClass(vm.Class("java/lang/StackTraceElement"));
+    RootScope roots(t);
+    roots(threads);
+    auto* out = static_cast<Array*>(roots(vm.NewArray(t, vm.ArrayClass(steArray), threads->length)));
+    if (!out)
+        return 0;
+    for (i32 i = 0; i < threads->length; ++i) {
+        Object* trace;
+        if (threads->Elements<Object*>()[i] == t.javaThread) {
+            RClass* throwable = vm.Class("java/lang/Throwable");
+            Object* e = roots(vm.New(t, throwable));
+            if (!e)
+                return 0;
+            vm.Call(t, vm.Method("java/lang/Throwable", "<init>", "()V"), {Ret(e)});
+            if (t.exception)
+                return 0;
+            trace = reinterpret_cast<Object*>(vm.Call(
+                t, vm.Method("java/lang/Throwable", "getStackTrace", "()[Ljava/lang/StackTraceElement;"), {Ret(e)}));
+        } else {
+            trace = vm.NewArray(t, steArray, 0);
+        }
+        if (t.exception)
+            return 0;
+        out->Elements<Object*>()[i] = trace;
+    }
+    return Ret(out);
+}
+
 u64 GetThreads(VmThread& t, const u64*) {
     Vm& vm = V(t);
     std::vector<Object*> threads;
@@ -628,6 +660,7 @@ void RegisterLangNatives(Natives& n) {
     n.Register("java/lang/Thread", "setNativeName", "(Ljava/lang/String;)V", Noop);
     n.Register("java/lang/Thread", "getNextThreadIdOffset", "()J", NextThreadIdOffset);
     n.Register("java/lang/Thread", "getThreads", "()[Ljava/lang/Thread;", GetThreads);
+    n.Register("java/lang/Thread", "dumpThreads", "([Ljava/lang/Thread;)[[Ljava/lang/StackTraceElement;", DumpThreads);
 
     n.Register("java/lang/Throwable", "fillInStackTrace", "(I)Ljava/lang/Throwable;", FillInStackTrace);
     n.Register("java/lang/StackTraceElement", "initStackTraceElements",

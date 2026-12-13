@@ -225,14 +225,13 @@ u64 GetDeclaredFields0(VmThread& t, const u64* a) {
     return Ret(arr);
 }
 
+Object* NewMethodObject(VmThread& t, u64 mirror, RClass* c, u32 slot);
+
 u64 GetDeclaredMethods0(VmThread& t, const u64* a) {
     Vm& vm = VM(t);
     RClass* c = Of(t, ArgRef(a, 0));
     bool publicOnly = a[1] & 1;
     RClass* methodClass = vm.Class("java/lang/reflect/Method");
-    JMethod* init = vm.Method("java/lang/reflect/Method", "<init>",
-                              "(Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/Class;Ljava/lang/Class;"
-                              "[Ljava/lang/Class;IILjava/lang/String;[B[B[B)V");
     std::vector<u32> slots;
     if (!c->isArray && !c->isPrimitive)
         for (u32 i = 0; i < c->jc->methods.size(); ++i) {
@@ -248,7 +247,23 @@ u64 GetDeclaredMethods0(VmThread& t, const u64* a) {
     if (!arr)
         return 0;
     for (usize i = 0; i < slots.size(); ++i) {
-        JMethod& m = c->jc->methods[slots[i]];
+        Object* o = NewMethodObject(t, a[0], c, slots[i]);
+        if (!o)
+            return 0;
+        arr->Elements<Object*>()[i] = o;
+    }
+    return Ret(arr);
+}
+
+// A java.lang.reflect.Method for the method at slot of c, whose mirror is mirror.
+Object* NewMethodObject(VmThread& t, u64 mirror, RClass* c, u32 slot) {
+    Vm& vm = VM(t);
+    RClass* methodClass = vm.Class("java/lang/reflect/Method");
+    JMethod* init = vm.Method("java/lang/reflect/Method", "<init>",
+                              "(Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/Class;Ljava/lang/Class;"
+                              "[Ljava/lang/Class;IILjava/lang/String;[B[B[B)V");
+    {
+        JMethod& m = c->jc->methods[slot];
         RootScope inner(t);
         JClass* rt = nullptr;
         auto params = ParamClasses(t, vm.Sym().Str(m.desc), &rt);
@@ -261,12 +276,60 @@ u64 GetDeclaredMethods0(VmThread& t, const u64* a) {
         Object* ann = inner(m.info ? ByteArray(t, m.info->Extras().annotations) : nullptr);
         Object* pann = inner(m.info ? ByteArray(t, m.info->Extras().parameterAnnotations) : nullptr);
         Object* adef = inner(m.info ? ByteArray(t, m.info->Extras().annotationDefault) : nullptr);
-        u64 args[] = {Ret(o),   a[0],          Ret(name), Ret(ptypes), Ret(rtype), Ret(exc),
-                      u64(i64(MethodModifiers(m))), u64(slots[i]), Ret(sig), Ret(ann), Ret(pann), Ret(adef)};
+        u64 args[] = {Ret(o),   mirror,        Ret(name), Ret(ptypes), Ret(rtype), Ret(exc),
+                      u64(i64(MethodModifiers(m))), u64(slot), Ret(sig), Ret(ann), Ret(pann), Ret(adef)};
         vm.Call(t, init, args, 12);
-        if (t.exception)
+        return t.exception ? nullptr : o;
+    }
+}
+
+// ObjectStreamClass.hasStaticInitializer: whether the class declares a static initializer.
+u64 HasStaticInitializer(VmThread& t, const u64* a) {
+    RClass* c = Of(t, ArgRef(a, 0));
+    if (c->isArray || c->isPrimitive)
+        return 0;
+    for (const JMethod& m : c->jc->methods)
+        if (VM(t).Sym().Str(m.name) == "<clinit>")
+            return 1;
+    return 0;
+}
+
+u64 GetRecordComponents0(VmThread& t, const u64* a) {
+    Vm& vm = VM(t);
+    RClass* c = Of(t, ArgRef(a, 0));
+    if (c->isArray || c->isPrimitive || !c->jc->file || !c->jc->file->isRecord)
+        return 0;
+    const auto& comps = c->jc->file->recordComponents;
+    JClass* rcClass = vm.U().Lookup("java/lang/reflect/RecordComponent");
+    RClass* rc = vm.Class(rcClass);
+    auto off = [&](const char* name) { return vm.FieldOffset(vm.FindField(rcClass, name)); };
+    RootScope roots(t);
+    auto* arr = static_cast<Array*>(roots(vm.NewArray(t, vm.ArrayClass(rc), i32(comps.size()))));
+    if (!arr)
+        return 0;
+    for (usize i = 0; i < comps.size(); ++i) {
+        const RecordComponent& r = comps[i];
+        RootScope inner(t);
+        Object* o = inner(vm.New(t, rc));
+        if (!o)
             return 0;
         arr->Elements<Object*>()[i] = o;
+        o->At<Object*>(off("clazz")) = ArgRef(a, 0);
+        o->At<Object*>(off("name")) = inner(vm.Intern(t, Str(t, vm.Sym().Str(r.name))));
+        o->At<Object*>(off("type")) = MirrorOf(t, ClassFromDesc(t, vm.Sym().Str(r.desc)));
+        o->At<Object*>(off("signature")) = inner(SignatureString(t, r.signature));
+        o->At<Object*>(off("annotations")) = inner(ByteArray(t, r.annotations));
+        std::string accessorDesc = "()" + std::string(vm.Sym().Str(r.desc));
+        for (u32 s = 0; s < c->jc->methods.size(); ++s) {
+            JMethod& m = c->jc->methods[s];
+            if (m.name == r.name && vm.Sym().Str(m.desc) == accessorDesc) {
+                Object* method = NewMethodObject(t, a[0], c, s);
+                if (!method)
+                    return 0;
+                o->At<Object*>(off("accessor")) = method;
+                break;
+            }
+        }
     }
     return Ret(arr);
 }
@@ -847,7 +910,9 @@ void RegisterReflectNatives(Natives& n) {
     n.Register(C, "getDeclaredMethods0", "(Z)[Ljava/lang/reflect/Method;", GetDeclaredMethods0);
     n.Register(C, "getDeclaredConstructors0", "(Z)[Ljava/lang/reflect/Constructor;", GetDeclaredConstructors0);
     n.Register(C, "getDeclaredClasses0", "()[Ljava/lang/Class;", GetDeclaredClasses0);
-    n.Register(C, "getRecordComponents0", "()[Ljava/lang/reflect/RecordComponent;", Null);
+    n.Register(C, "getRecordComponents0", "()[Ljava/lang/reflect/RecordComponent;", GetRecordComponents0);
+    n.Register("java/io/ObjectStreamClass", "initNative", "()V", Noop);
+    n.Register("java/io/ObjectStreamClass", "hasStaticInitializer", "(Ljava/lang/Class;)Z", HasStaticInitializer);
     n.Register(C, "isRecord0", "()Z", IsRecord0);
     n.Register(C, "desiredAssertionStatus0", "(Ljava/lang/Class;)Z", False);
     n.Register(C, "getNestHost0", "()Ljava/lang/Class;", GetNestHost0);
