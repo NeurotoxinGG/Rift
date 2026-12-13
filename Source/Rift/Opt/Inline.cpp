@@ -160,7 +160,8 @@ std::unique_ptr<Graph> Inliner::Callee(JMethod* m, bool hot) {
     }
     PipelineStats st;
     Optimize(*g, st);
-    if (std::getenv("RIFT_VERIFY_HIR")) {
+    static const bool verify = std::getenv("RIFT_VERIFY_HIR") != nullptr;
+    if (verify) {
         std::vector<std::string> errors;
         if (!HIR::Verify(*g, errors))
             std::fprintf(stderr, "[verify] callee %s.%s%s: %s\n", std::string(U.Symbols().Str(m->owner->name)).c_str(),

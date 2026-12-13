@@ -42,9 +42,13 @@ struct Header {
 };
 static_assert(sizeof(Header) == 16);
 
+// Read once, on the first allocation; a plain flag, since every allocation asks.
+int g_enabled = -1;
+
 bool Enabled() {
-    static const bool on = std::getenv("RIFT_HEAP_PROFILE") != nullptr;
-    return on;
+    if (g_enabled < 0)
+        g_enabled = std::getenv("RIFT_HEAP_PROFILE") != nullptr;
+    return g_enabled;
 }
 
 u32 SiteOf() {

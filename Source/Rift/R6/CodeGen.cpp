@@ -393,7 +393,14 @@ void Gen::Liveness() {
 bool Gen::Overlaps(ValueId a, ValueId v) const {
     const auto& ra = m_ranges[a];
     const auto& rv = m_ranges[v];
+    if (ra.empty() || rv.empty())
+        return false;
+    // v starts after a: a long list of a's ranges is searched for the first one v can meet.
     usize i = 0, j = 0;
+    if (ra.size() > 8)
+        i = usize(std::lower_bound(ra.begin(), ra.end(), rv.front().first,
+                                   [](const auto& x, u32 f) { return x.second < f; }) -
+                  ra.begin());
     while (i < ra.size() && j < rv.size()) {
         auto [alo, ahi] = ra[i];
         auto [vlo, vhi] = rv[j];
