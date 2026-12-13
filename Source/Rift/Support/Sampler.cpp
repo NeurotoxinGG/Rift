@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <format>
 #include <map>
 #include <string>
 #include <vector>
@@ -42,7 +43,12 @@ std::string Name(DWORD64 pc) {
     auto it = g_code->upper_bound(pc);
     bool found = it != g_code->begin() && pc < (--it)->first + it->second.first;
     std::string code = found ? it->second.second : std::string();
+    DWORD64 offset = found ? pc - it->first : 0;
     ReleaseSRWLockShared(&g_codeLock);
+    // RIFT_SAMPLE_PC=<text>: report generated code whose name holds the text by offset, in 16-byte buckets.
+    static const char* byPc = std::getenv("RIFT_SAMPLE_PC");
+    if (found && byPc && code.find(byPc) != std::string::npos)
+        return std::format("{}+{:x}", code, offset & ~DWORD64(15));
     if (found)
         return code;
     DWORD64 disp = 0;
