@@ -68,7 +68,8 @@ void InitThreadStack(VmThread& t) {
     ULONG_PTR low, high;
     GetCurrentThreadStackLimits(&low, &high);
     t.stackHigh = high;
-    t.stackLimit = low + std::min<u64>((high - low) / 4, u64(1) << 20);
+    // Java code may use up to 64 MiB, and the rest of the reservation is left for throwing StackOverflowError.
+    t.stackLimit = std::max<u64>(low + std::min<u64>((high - low) / 4, u64(1) << 20), high - (u64(64) << 20));
 }
 
 Heap::Heap(Vm& vm) : m_vm(vm) {

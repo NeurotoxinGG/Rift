@@ -205,6 +205,17 @@ void WakeLockWaiter(std::atomic<u32>& word);
 
 enum class ThreadState : u32 { Safe, InVm, InJava };
 
+// Thread status words as jdk.internal.misc.VM.toThreadState reads them (JVMTI state bits).
+namespace ThreadStatus {
+constexpr i32 Runnable = 0x5;
+constexpr i32 Terminated = 0x2;
+constexpr i32 Sleeping = 0xE1;
+constexpr i32 ObjectWait = 0x191;
+constexpr i32 TimedObjectWait = 0x1A1;
+constexpr i32 Parked = 0x291;
+constexpr i32 TimedParked = 0x2A1;
+} // namespace ThreadStatus
+
 inline thread_local VmThread* CurrentThread = nullptr;
 
 // The VM lock: held by a thread running VM code (the interpreter, natives, runtime helpers), never while compiled
@@ -420,6 +431,10 @@ public:
     bool Wait(VmThread& t, Object* o, i64 millis);
     bool Notify(VmThread& t, Object* o, bool all);
     void Interrupt(VmThread& target);
+    // Clears a thread's interrupt, the VM's flag and Thread.interrupted, as a thrown InterruptedException does.
+    void ClearInterrupt(VmThread& t);
+    // Thread.getState's source, FieldHolder.threadStatus, in JVMTI bits (see ThreadStatus).
+    void SetThreadStatus(Object* javaThread, i32 status);
     bool HoldsLock(VmThread& t, Object* o);
     VmLock& Lock() { return m_lock; }
     void YieldLock(VmThread& t);

@@ -95,9 +95,17 @@ u64 HThrow(VmThread* t, u64 kind, u64 a, u64 b) {
     case ThrowKind::Instantiation:
         vm.Throw(*t, "java/lang/InstantiationError", std::string(reinterpret_cast<RClass*>(a)->Name()));
         break;
-    case ThrowKind::StackOverflow:
+    case ThrowKind::StackOverflow: {
+        // Making the error runs Java code past the limit; like HotSpot's reserved zone, the limit steps aside
+        // meanwhile, so that code does not overflow again.
+        u64 limit = t->stackLimit;
+        ULONG_PTR low, high;
+        GetCurrentThreadStackLimits(&low, &high);
+        t->stackLimit = low + (u64(256) << 10);
         vm.Throw(*t, "java/lang/StackOverflowError");
+        t->stackLimit = limit;
         break;
+    }
     case ThrowKind::Overflow:
         vm.Throw(*t, "java/lang/ArithmeticException",
                  a == 0   ? "integer overflow"

@@ -163,11 +163,13 @@ u64 SleepNanos0(VmThread& t, const u64* a) {
     if (nanos > 0 && !t.interrupted) {
         auto until = std::chrono::steady_clock::now() + std::chrono::nanoseconds(nanos);
         t.blockedOn = &t.sleepCv;
+        V(t).SetThreadStatus(t.javaThread, ThreadStatus::Sleeping);
         t.sleepCv.wait_until(V(t).Lock(), until, [&] { return t.interrupted.load(); });
+        V(t).SetThreadStatus(t.javaThread, ThreadStatus::Runnable);
         t.blockedOn = nullptr;
     }
     if (t.interrupted) {
-        t.interrupted = false;
+        V(t).ClearInterrupt(t);
         return Throw(t, "java/lang/InterruptedException", "sleep interrupted");
     }
     return 0;

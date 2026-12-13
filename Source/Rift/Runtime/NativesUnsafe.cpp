@@ -209,6 +209,7 @@ u64 Park(VmThread& t, const u64* a) {
         return 0;
     using namespace std::chrono;
     t.blockedOn = &t.parkCv;
+    vm.SetThreadStatus(t.javaThread, absolute || time > 0 ? ThreadStatus::TimedParked : ThreadStatus::Parked);
     if (absolute) {
         auto until = system_clock::time_point(milliseconds(time));
         t.parkCv.wait_until(vm.Lock(), until);
@@ -218,6 +219,7 @@ u64 Park(VmThread& t, const u64* a) {
         t.parkCv.wait(vm.Lock());
     }
     t.blockedOn = nullptr;
+    vm.SetThreadStatus(t.javaThread, ThreadStatus::Runnable);
     t.parkPermit = false;
     return 0;
 }

@@ -662,6 +662,11 @@ Array* Vm::NewArray(VmThread& t, RClass* arrayClass, i32 length) {
         Throw(t, "java/lang/NegativeArraySizeException", std::to_string(length));
         return nullptr;
     }
+    // HotSpot's limit: the largest length whose array still fits a 32-bit word count after its header.
+    if (length > 0x7FFFFFFF - 2) {
+        Throw(t, "java/lang/OutOfMemoryError", "Requested array size exceeds VM limit");
+        return nullptr;
+    }
     usize bytes = ArrayHeaderSize + (usize(length) << arrayClass->elemShift);
     void* p = Allocate(t, bytes);
     if (!p)
@@ -1261,7 +1266,7 @@ bool Vm::Wait(VmThread& t, Object* o, i64 millis) {
     if (!m || m->owner.load() != &t)
         return Throw(t, "java/lang/IllegalMonitorStateException", "current thread is not owner");
     if (t.interrupted) {
-        t.interrupted = false;
+        ClearInterrupt(t);
         return Throw(t, "java/lang/InterruptedException");
     }
     {
@@ -1273,6 +1278,7 @@ bool Vm::Wait(VmThread& t, Object* o, i64 millis) {
         m->entry.notify_all();
         t.blockedMu = &m->mu;
         t.blockedOn = &m->waiters;
+        SetThreadStatus(t.javaThread, millis > 0 ? ThreadStatus::TimedObjectWait : ThreadStatus::ObjectWait);
         ThreadState prev = EnterSafe(t);
         if (!t.interrupted) {
             if (millis > 0)
@@ -1287,11 +1293,12 @@ bool Vm::Wait(VmThread& t, Object* o, i64 millis) {
         m->owner.store(&t, std::memory_order_relaxed);
         m->count = count;
         --m->users;
+        SetThreadStatus(t.javaThread, ThreadStatus::Runnable);
         lock.unlock();
         LeaveSafe(t, prev);
     }
     if (t.interrupted) {
-        t.interrupted = false;
+        ClearInterrupt(t);
         return Throw(t, "java/lang/InterruptedException");
     }
     return true;
@@ -1310,6 +1317,22 @@ bool Vm::Notify(VmThread& t, Object* o, bool all) {
     else
         m->waiters.notify_one();
     return true;
+}
+
+void Vm::ClearInterrupt(VmThread& t) {
+    t.interrupted = false;
+    static JField* field = FindField(wk.thread->jc, "interrupted");
+    if (t.javaThread && field)
+        std::atomic_ref<u8>(t.javaThread->At<u8>(FieldOffset(field))).store(0);
+}
+
+void Vm::SetThreadStatus(Object* javaThread, i32 status) {
+    static JField* holder = FindField(wk.thread->jc, "holder");
+    static JField* field = FindField(m_u.Lookup("java/lang/Thread$FieldHolder"), "threadStatus");
+    if (!javaThread || !holder || !field)
+        return;
+    if (Object* h = javaThread->At<Object*>(FieldOffset(holder)))
+        std::atomic_ref<i32>(h->At<i32>(FieldOffset(field))).store(status);
 }
 
 void Vm::Interrupt(VmThread& target) {
@@ -1418,6 +1441,7 @@ unsigned __stdcall ThreadMain(void* arg) {
     Object* jt = t->javaThread;
     vm.MonitorEnter(*t, jt);
     jt->At<i64>(vm.FieldOffset(vm.FindField(jt->klass->jc, "eetop"))) = 0;
+    vm.SetThreadStatus(jt, ThreadStatus::Terminated);
     vm.Notify(*t, jt, true);
     vm.MonitorExit(*t, jt);
     CurrentThread = nullptr;
@@ -1433,6 +1457,7 @@ void Vm::StartThread(VmThread& parent, Object* javaThread) {
     t->javaThread = javaThread;
     static JField* daemon = nullptr;
     javaThread->At<i64>(FieldOffset(FindField(javaThread->klass->jc, "eetop"))) = i64(reinterpret_cast<intptr_t>(t));
+    SetThreadStatus(javaThread, ThreadStatus::Runnable);
     (void)daemon;
     (void)parent;
     auto* start = new ThreadStart{this, t};
@@ -1548,6 +1573,7 @@ bool Vm::Boot(VmThread& t) {
          {Ret(thread), Ret(mainGroup), Ret(NewStringUtf8(t, "main"))});
     if (t.exception)
         return false;
+    SetThreadStatus(thread, ThreadStatus::Runnable);
     // The archive goes in before the library's own code runs, so no class it holds objects of is initializing.
     if (!m_heapBytes.empty() && Initialize(t, Class("java/lang/Boolean")) && Initialize(t, Class("java/lang/Enum")))
         Archive(t);
