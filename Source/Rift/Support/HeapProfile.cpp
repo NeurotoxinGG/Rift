@@ -1,5 +1,6 @@
 #include "Rift/Support/HeapProfile.h"
 
+#include "Rift/Support/SmallHeap.h"
 #include "Rift/Support/Types.h"
 
 #include <algorithm>
@@ -73,11 +74,8 @@ u32 SiteOf() {
 }
 
 void* Allocate(usize n) {
-    if (!Enabled()) {
-        if (void* p = std::malloc(n ? n : 1))
-            return p;
-        throw std::bad_alloc();
-    }
+    if (!Enabled())
+        return SmallAllocate(n);
     auto* h = static_cast<Header*>(std::malloc(n + sizeof(Header)));
     if (!h)
         throw std::bad_alloc();
@@ -92,7 +90,7 @@ void Free(void* p) {
     if (!p)
         return;
     if (!Enabled()) {
-        std::free(p);
+        SmallFree(p);
         return;
     }
     Header* h = static_cast<Header*>(p) - 1;
