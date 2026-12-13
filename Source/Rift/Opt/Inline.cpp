@@ -36,6 +36,24 @@ bool CallerSensitivePackage(std::string_view owner) {
     return false;
 }
 
+// Methods of those packages that never look at who called them.
+bool CallerBlind(std::string_view owner, std::string_view name) {
+    static constexpr std::pair<std::string_view, std::string_view> methods[] = {
+        {"java/lang/System", "arraycopy"},     {"java/lang/System", "nanoTime"},
+        {"java/lang/System", "currentTimeMillis"}, {"java/lang/System", "identityHashCode"},
+        {"java/lang/Thread", "currentThread"}, {"java/lang/Class", "isInstance"},
+        {"java/lang/Class", "isArray"},        {"java/lang/Class", "isPrimitive"},
+        {"java/lang/Class", "getComponentType"}, {"java/lang/Class", "cast"},
+        {"java/lang/Class", "isInterface"},    {"java/lang/Class", "getName"},
+        {"java/lang/Class", "isAssignableFrom"}, {"java/lang/Class", "desiredAssertionStatus"},
+        {"java/lang/Class", "getModifiers"},   {"java/lang/Class", "isHidden"},
+    };
+    for (auto [o, n] : methods)
+        if (owner == o && name == n)
+            return true;
+    return false;
+}
+
 class Inliner {
 public:
     Inliner(Graph& g, const InlineOptions& o) : G(g), O(o), U(g.GetUniverse()) {}
@@ -185,8 +203,12 @@ std::unique_ptr<Graph> Inliner::Callee(JMethod* m, bool hot) {
                 ok = false; // resolved against the frame's own method and bytecode index
                 break;
             default:
-                if (IsInvoke(x.op) && CallerSensitivePackage(U.Symbols().Str(x.Ptr<JMethod>()->owner->name)))
-                    ok = false;
+                if (IsInvoke(x.op)) {
+                    JMethod* c = x.Ptr<JMethod>();
+                    std::string_view owner = U.Symbols().Str(c->owner->name);
+                    if (CallerSensitivePackage(owner) && !CallerBlind(owner, U.Symbols().Str(c->name)))
+                        ok = false;
+                }
                 break;
             }
         });
