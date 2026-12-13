@@ -190,8 +190,12 @@ struct PointsTo::State {
             Instantiate(javaLangClass);
             classObjects.push_back(id);
             FeedCones(javaLangClass, id);
-            for (u64 r : std::vector<u64>(coneReflects.begin(), coneReflects.end()))
+            for (u64 r : std::vector<u64>(coneReflects.begin(), coneReflects.end())) {
+                JMethod* saved = edgeFrom;
+                edgeFrom = coneReflectOwner[r];
                 Reflect(mirrored, ReflectApi(r >> 32), Symbol{u32(r)});
+                edgeFrom = saved;
+            }
         }
         Add(n, std::span<const u32>(&id, 1));
     }
@@ -312,7 +316,9 @@ struct PointsTo::State {
             return;
         std::vector<u32> args = cs.args;
         u32 result = cs.result;
+        edgeFrom = cs.method ? cs.method->method : nullptr;
         LinkDirect(target, args, result, false, nullptr);
+        edgeFrom = nullptr;
     }
 
     std::pair<u32, u32> ConeArrays(u32 cone) {
@@ -352,6 +358,7 @@ struct PointsTo::State {
         case SiteKind::Reflect:
             // A member asked for by a constant name, on a class not known here: every class whose Class object
             // the program has can answer it.
+            coneReflectOwner.try_emplace(u64(site.a) << 32 | site.b, siteOwner[siteIndex]);
             if (site.b != 0 && site.b != NoIndex && coneReflects.insert(u64(site.a) << 32 | site.b).second)
                 for (u32 id : std::vector<u32>(classObjects))
                     Reflect(u.Classes()[id & ~ClassObjectBit], ReflectApi(site.a), Symbol{site.b});
@@ -389,7 +396,11 @@ struct PointsTo::State {
         }
     }
 
+    std::vector<JMethod*> siteOwner; // the method whose code made each site, for the call graph dump
+    std::unordered_map<u64, JMethod*> coneReflectOwner;
+
     u32 NewSite(SiteKind kind, u32 a, u32 b = NoIndex) {
+        siteOwner.push_back(current);
         sites.push_back({kind, a, b});
         return u32(sites.size() - 1);
     }
@@ -469,12 +480,33 @@ struct PointsTo::State {
         }
     }
 
+    // RIFT_CALLGRAPH: every edge the analysis follows, caller then callee, for offline dominator analysis.
+    std::FILE* graphOut = [] {
+        const char* p = std::getenv("RIFT_CALLGRAPH");
+        return p ? std::fopen(p, "w") : nullptr;
+    }();
+    JMethod* edgeFrom = nullptr;
+    std::unordered_set<u64> graphEdges;
+
+    void RecordEdge(JMethod* to) {
+        JMethod* from = edgeFrom ? edgeFrom : current;
+        if (!graphOut || !graphEdges.insert(u64(from ? from->id + 1 : 0) << 32 | to->id).second)
+            return;
+        auto name = [&](JMethod* m) {
+            return m ? std::string(sym.Str(m->owner->name)) + "." + std::string(sym.Str(m->name)) +
+                           std::string(sym.Str(m->desc))
+                     : std::string("ROOT");
+        };
+        std::fprintf(graphOut, "%s %s\n", name(from).c_str(), name(to).c_str());
+    }
+
     ReachableMethod* Reach(JMethod* m) {
+        RecordEdge(m);
         if (auto it = methodIndex.find(m); it != methodIndex.end())
             return it->second;
         auto rm = std::make_unique<ReachableMethod>();
         rm->method = m;
-        reachedFrom.emplace(m, current);
+        reachedFrom.emplace(m, edgeFrom ? edgeFrom : current);
         std::string_view desc = sym.Str(m->desc);
         if (!m->IsStatic())
             rm->params.push_back(NewNode(nullptr, m->owner));
@@ -511,6 +543,14 @@ struct PointsTo::State {
 
     void HandleSite(u32 siteIndex, u32 node, std::span<const u32> delta) {
         Site site = sites[siteIndex];
+        JMethod* savedFrom = edgeFrom;
+        if (!edgeFrom)
+            edgeFrom = siteOwner[siteIndex];
+        struct Restore {
+            JMethod*& slot;
+            JMethod* value;
+            ~Restore() { slot = value; }
+        } restore{edgeFrom, savedFrom};
         for (u32 t : delta) {
             JClass* k = ClassOf(t);
             switch (site.kind) {
@@ -525,7 +565,9 @@ struct PointsTo::State {
                 if (std::find(cs.targets.begin(), cs.targets.end(), target) == cs.targets.end())
                     cs.targets.push_back(target);
                 std::vector<u32> args = calls[site.a].args;
+                edgeFrom = cs.method ? cs.method->method : nullptr;
                 LinkDirect(target, args, calls[site.a].result, true, k);
+                edgeFrom = nullptr;
                 break;
             }
             case SiteKind::ArrayLoad:
@@ -947,6 +989,19 @@ bool ReplacedByRuntime(std::string_view owner, std::string_view name) {
 }
 
 bool NeverRuns(std::string_view owner, std::string_view name) {
+    if (const char* x = std::getenv("RIFT_EXPERIMENT_DEAD")) {
+        std::string_view list(x);
+        for (usize at = 0; at < list.size();) {
+            usize end = list.find(',', at);
+            std::string_view item = list.substr(at, end == std::string_view::npos ? std::string_view::npos : end - at);
+            usize dot = item.rfind('.');
+            if (dot != std::string_view::npos && item.substr(0, dot) == owner && item.substr(dot + 1) == name)
+                return true;
+            if (end == std::string_view::npos)
+                break;
+            at = end + 1;
+        }
+    }
     return (owner == "java/lang/invoke/LambdaForm" && name == "compileToBytecode") ||
            owner == "java/lang/invoke/InvokerBytecodeGenerator" ||
            owner == "jdk/internal/foreign/abi/BindingSpecializer" ||
