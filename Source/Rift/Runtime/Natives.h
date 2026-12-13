@@ -59,6 +59,12 @@ private:
     };
 
     bool CallJni(VmThread& t, JMethod* m, const u64* args, u32 argc, u64& result);
+
+public:
+    // A JNI native compiled code calls again: once its first call bound it, it runs without the VM lock.
+    static bool TryCallBound(VmThread& t, JMethod* m, const u64* args, u32 argc, u64& result);
+
+private:
     void* FindJniEntry(JMethod* m);
     bool OnLibraryLoaded(VmThread& t, void* library);
 

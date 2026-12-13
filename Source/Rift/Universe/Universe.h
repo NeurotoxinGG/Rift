@@ -42,6 +42,8 @@ struct JMethod {
     BasicType returnType;
     bool signaturePolymorphic;
     const MethodInfo* info;
+    // A JNI native's binding once its first call resolved it, read without the VM lock (see Natives::CallBound).
+    void* jni = nullptr;
 
     bool IsStatic() const { return access & AccStatic; }
     bool IsAbstract() const { return access & AccAbstract; }

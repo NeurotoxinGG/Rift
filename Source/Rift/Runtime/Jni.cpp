@@ -874,6 +874,7 @@ jint JNICALL RegisterNatives(JNIEnv* e, jclass c, const JNINativeMethod* methods
         }
         g_registered[m->id] = methods[i].fnPtr;
         g_bound.erase(m->id);
+        std::atomic_ref(m->jni).store(nullptr);
     }
     return JNI_OK;
 }
@@ -885,6 +886,7 @@ jint JNICALL UnregisterNatives(JNIEnv* e, jclass c) {
         for (JMethod& m : rc->jc->methods) {
             g_registered.erase(m.id);
             g_bound.erase(m.id);
+            std::atomic_ref(m.jni).store(nullptr);
         }
     return JNI_OK;
 }
@@ -1202,11 +1204,98 @@ void* Natives::FindJniEntry(JMethod* m) {
     return nullptr;
 }
 
+namespace {
+
+// What a bound JNI native's calls need, fixed at its first call. Bindings are never freed: a re-registration
+// leaves the old one to threads that may still read it.
+struct JniBinding {
+    void* fn;
+    Object* mirror; // a static method's class mirror, pinned forever
+    u64 refs;       // which arguments are references
+    u32 argc;
+    BasicType ret;
+};
+
+u64 JniResult(BasicType rt, u64 r) {
+    switch (rt) {
+    case BasicType::Object:
+    case BasicType::Array:
+        return reinterpret_cast<u64>(D(reinterpret_cast<jobject>(r)));
+    case BasicType::Boolean:
+        return (r & 0xff) != 0;
+    case BasicType::Byte:
+        return u64(i64(i8(r)));
+    case BasicType::Char:
+        return u16(r);
+    case BasicType::Short:
+        return u64(i64(i16(r)));
+    case BasicType::Int:
+        return u64(i64(i32(r)));
+    case BasicType::Float:
+        return u32(r);
+    case BasicType::Void:
+        return 0;
+    default:
+        return r;
+    }
+}
+
+} // namespace
+
+bool Natives::TryCallBound(VmThread& t, JMethod* m, const u64* args, u32 argc, u64& result) {
+    auto* b = static_cast<const JniBinding*>(std::atomic_ref(m->jni).load(std::memory_order_acquire));
+    if (!b || b->argc != argc || t.state.load(std::memory_order_relaxed) != u32(ThreadState::InJava))
+        return false;
+    Vm& vm = *t.vm;
+    u64 a[64] = {};
+    usize n = 0;
+    a[n++] = reinterpret_cast<u64>(EnvOf(t));
+    if (b->mirror)
+        a[n++] = reinterpret_cast<u64>(b->mirror);
+    std::copy(args, args + argc, a + n);
+    n += argc;
+    // The thread's own lists, which a collection reads only while the thread is stopped or safe.
+    usize localMark = t.jniLocals.size(), frameMark = t.jniFrames.size();
+    for (u64 refs = b->refs; refs; refs &= refs - 1)
+        if (u64 o = args[std::countr_zero(refs)])
+            t.jniLocals.push_back(reinterpret_cast<Object*>(o));
+    bool fp = b->ret == BasicType::Float || b->ret == BasicType::Double;
+    ThreadState prev = vm.EnterSafe(t);
+    t.inNative = true;
+    u64 r = CallNative(b->fn, a, n, fp);
+    t.inNative = false;
+    vm.LeaveSafe(t, prev);
+    r = JniResult(b->ret, r);
+    t.jniLocals.resize(localMark);
+    t.jniFrames.resize(frameMark);
+    result = t.exception ? 0 : r;
+    return true;
+}
+
 bool Natives::CallJni(VmThread& t, JMethod* m, const u64* args, u32 argc, u64& result) {
     Setup(m_vm);
     void* fn = FindJniEntry(m);
     if (!fn)
         return false;
+    if (!std::atomic_ref(m->jni).load() && !m->IsSynchronized() && argc <= 60) {
+        auto* b = new JniBinding{fn, nullptr, 0, argc, m->returnType};
+        if (m->access & AccStatic)
+            b->mirror = m_vm.Mirror(t, m_vm.Class(m->owner));
+        u32 i = m->IsStatic() ? 0 : 1;
+        if (!m->IsStatic())
+            b->refs |= 1;
+        MethodDescIterator it(m_vm.Sym().Str(m->desc));
+        TypeDesc d{};
+        while (it.Next(d) && i < 64) {
+            if (IsReference(d.type))
+                b->refs |= u64(1) << i;
+            ++i; // one argument per value, longs and doubles included
+        }
+        if (i == argc && (b->mirror || !m->IsStatic()))
+            std::atomic_ref(m->jni).store(b, std::memory_order_release);
+        else
+            delete b;
+    }
     u64 a[64] = {};
     usize n = 0;
     a[n++] = reinterpret_cast<u64>(EnvOf(t));

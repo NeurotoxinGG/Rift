@@ -55,12 +55,12 @@ NativeFn Natives::Find(JMethod* m) {
 }
 
 u64 Natives::CallUnbound(VmThread& t, JMethod* m, const u64* args, u32 argc) {
-    SymbolTable& sym = m_vm.Sym();
-    std::string name = std::format("{}.{}{}", sym.Str(m->owner->name), sym.Str(m->name), sym.Str(m->desc));
     if (u64 r; CallJni(t, m, args, argc, r))
         return r;
     if (t.exception)
         return 0;
+    SymbolTable& sym = m_vm.Sym();
+    std::string name = std::format("{}.{}{}", sym.Str(m->owner->name), sym.Str(m->name), sym.Str(m->desc));
     if (m_reportedMissing.insert(name).second && m_vm.Tracing())
         std::fprintf(stderr, "rift: missing native %s\n", name.c_str());
     m_vm.Throw(t, "java/lang/UnsatisfiedLinkError", name);
