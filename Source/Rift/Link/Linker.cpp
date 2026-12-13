@@ -1,10 +1,12 @@
 #include "Rift/Link/Linker.h"
 
+#include "Rift/Runtime/Interpreter.h"
+
 #include <algorithm>
-#include <format>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <format>
 #include <unordered_map>
 
 namespace Rift::Link {
@@ -43,7 +45,8 @@ bool Linker::Layout(const Image& image, std::string& err) {
     std::unordered_map<std::pair<u32, u64>, u32, PairHash> checkIndex;
     std::vector<LinkedCheck> checks;
     std::vector<LinkedMethod> methods;
-    std::vector<u32> slotRefs, sites, checkRefs, callReturns, callSites, inlinedSites, inlinedFrames;
+    std::vector<u32> slotRefs, checkRefs, callReturns, inlinedSites;
+    std::vector<u16> sites, callSites, inlinedFrames;
     std::vector<Runtime::LinkedInlined> inlined;
     methods.reserve(image.methods.size());
     for (const ImageMethod& im : image.methods) {
@@ -109,20 +112,24 @@ bool Linker::Layout(const Image& image, std::string& err) {
         lm.callCount = u32(im.callSites.size());
         for (auto [ret, site] : im.callSites) {
             callReturns.push_back(ret);
-            callSites.push_back(site);
+            callSites.push_back(u16(std::min<u32>(site, Runtime::FrameInfo::ExplicitSite)));
         }
         lm.sites = u32(sites.size());
         lm.siteCount = u32(im.siteBcis.size());
-        sites.insert(sites.end(), im.siteBcis.begin(), im.siteBcis.end());
+        for (u32 bci : im.siteBcis)
+            sites.push_back(u16(bci));
+        // Inlined frames name their parents in 16 bits: a method with more of them keeps none.
+        bool frames = im.inlined.size() <= 0xffff;
         lm.inlined = u32(inlined.size());
-        lm.inlinedCount = u32(im.inlined.size());
-        for (const ImageMethod::Inlined& f : im.inlined)
-            inlined.push_back({str(f.method), f.bci, f.parent});
+        lm.inlinedCount = frames ? u32(im.inlined.size()) : 0;
+        for (usize i = 0; frames && i < im.inlined.size(); ++i)
+            inlined.push_back({str(im.inlined[i].method), u16(im.inlined[i].bci), u16(im.inlined[i].parent)});
         lm.inlinedSites = u32(inlinedSites.size());
-        lm.inlinedSiteCount = u32(im.inlinedSites.size());
-        for (auto [site, frame] : im.inlinedSites) {
+        lm.inlinedSiteCount = frames ? u32(im.inlinedSites.size()) : 0;
+        for (usize i = 0; frames && i < im.inlinedSites.size(); ++i) {
+            auto [site, frame] = im.inlinedSites[i];
             inlinedSites.push_back(site);
-            inlinedFrames.push_back(frame);
+            inlinedFrames.push_back(u16(frame));
         }
         // The executable carries the classes and the runtime the code was compiled against, so layouts cannot
         // change under it: only the CPU it runs on can.
@@ -153,8 +160,8 @@ bool Linker::Layout(const Image& image, std::string& err) {
                      "linked metadata KiB: methods %u, slot names %u, slot refs %u, sites %u, calls %u, inlined %u, "
                      "inlined sites %u, strings %u\n",
                      kb(methods.size() * sizeof(LinkedMethod)), kb(slotNames.size() * 4), kb(slotRefs.size() * 4),
-                     kb(sites.size() * 4), kb(callReturns.size() * 8), kb(inlined.size() * sizeof(Runtime::LinkedInlined)),
-                     kb(inlinedSites.size() * 8), kb(strings.size()));
+                     kb(sites.size() * 2), kb(callReturns.size() * 6), kb(inlined.size() * sizeof(Runtime::LinkedInlined)),
+                     kb(inlinedSites.size() * 6), kb(strings.size()));
     }
     metadata.resize(sizeof h);
     std::memcpy(metadata.data(), &h, sizeof h);
