@@ -273,32 +273,48 @@ void Gen::Number() {
 
 void Gen::Liveness() {
     u32 n = F.InstCount();
-    u32 words = (n + 63) / 64;
     u32 nb = F.BlockCount();
-    std::vector<u64> liveIn(usize(nb) * words, 0), liveOut(usize(nb) * words, 0), gen(usize(nb) * words, 0),
-        kill(usize(nb) * words, 0);
-    auto set = [&](std::vector<u64>& s, BlockId b, ValueId v) { s[usize(b) * words + v / 64] |= 1ull << (v % 64); };
-    auto has = [&](const std::vector<u64>& s, BlockId b, ValueId v) {
-        return (s[usize(b) * words + v / 64] >> (v % 64)) & 1;
+    // Only values used outside the block defining them take part in the dataflow; they are numbered densely, so
+    // the sets stay small however large the function is. A use in another block is always upward exposed.
+    std::vector<u32> global(n, None);
+    std::vector<ValueId> globals;
+    auto use = [&](ValueId o, BlockId b) {
+        if (m_defBlock[o] != b && global[o] == None && Needed(o)) {
+            global[o] = u32(globals.size());
+            globals.push_back(o);
+        }
     };
     for (BlockId b : m_order) {
         const Block& blk = F.B(b);
+        for (ValueId v : blk.insts)
+            for (u32 i = 0; i < F.OperandCount(v); ++i)
+                use(F.Operand(v, i), b);
+        for (const Succ& s : blk.succs)
+            for (u32 i = 0; i < s.argCount; ++i)
+                use(F.EdgeArg(s, i), b);
+    }
+    u32 words = (u32(globals.size()) + 63) / 64;
+    std::vector<u64> liveIn(usize(nb) * words, 0), liveOut(usize(nb) * words, 0), gen(usize(nb) * words, 0),
+        kill(usize(nb) * words, 0);
+    auto set = [&](std::vector<u64>& s, BlockId b, u32 g) { s[usize(b) * words + g / 64] |= 1ull << (g % 64); };
+    for (BlockId b : m_order) {
+        const Block& blk = F.B(b);
+        auto mark = [&](ValueId o) {
+            if (global[o] != None && m_defBlock[o] != b)
+                set(gen, b, global[o]);
+        };
         for (ValueId v : blk.params)
-            set(kill, b, v);
+            if (global[v] != None)
+                set(kill, b, global[v]);
         for (ValueId v : blk.insts) {
-            for (u32 i = 0; i < F.OperandCount(v); ++i) {
-                ValueId o = F.Operand(v, i);
-                if (Needed(o) && !has(kill, b, o))
-                    set(gen, b, o);
-            }
-            set(kill, b, v);
+            for (u32 i = 0; i < F.OperandCount(v); ++i)
+                mark(F.Operand(v, i));
+            if (global[v] != None)
+                set(kill, b, global[v]);
         }
         for (const Succ& s : blk.succs)
-            for (u32 i = 0; i < s.argCount; ++i) {
-                ValueId o = F.EdgeArg(s, i);
-                if (Needed(o) && !has(kill, b, o))
-                    set(gen, b, o);
-            }
+            for (u32 i = 0; i < s.argCount; ++i)
+                mark(F.EdgeArg(s, i));
     }
     bool changed = true;
     while (changed) {
@@ -350,7 +366,7 @@ void Gen::Liveness() {
                 touch(F.EdgeArg(s, i), m_blockEnd[b]);
         for (u32 w = 0; w < words; ++w)
             for (u64 bits = liveOut[usize(b) * words + w]; bits; bits &= bits - 1)
-                touch(w * 64 + u32(std::countr_zero(bits)), m_blockEnd[b] + 1);
+                touch(globals[w * 64 + u32(std::countr_zero(bits))], m_blockEnd[b] + 1);
         for (ValueId o : touched) {
             u32 lo = m_defBlock[o] == b ? m_pos[o] : m_blockStart[b];
             auto& r = m_ranges[o];
