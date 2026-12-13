@@ -94,6 +94,8 @@ void Printer::Aux(const Value& v) {
         m_out += '.';
         Str(m->name);
         Str(m->desc);
+        if (m->clone)
+            m_out += "#" + std::to_string(m->clone);
         break;
     }
     case Op::InvokeDynamic:

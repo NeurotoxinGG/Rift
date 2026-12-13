@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Rift/HIR/GraphBuilder.h"
+#include "Rift/Opt/Specialize.h"
 #include "Rift/R6/CodeHeap.h"
 #include "Rift/Runtime/Image.h"
 #include "Rift/Runtime/LinkedImage.h"
@@ -70,8 +71,9 @@ public:
 
     // Ahead-of-time compilation: code with relocations instead of addresses, and installing it in a later run.
     bool CompileForImage(VmThread& t, JMethod* m, ImageMethod& out, std::string& err);
-    bool Install(VmThread& t, const ImageMethod& im, std::string& err);
-    bool InstallLinked(VmThread& t, u32 index, std::string& err);
+    // A specialized copy goes into cell rather than its method's entry.
+    bool Install(VmThread& t, const ImageMethod& im, std::string& err, JitEntry* cell = nullptr);
+    bool InstallLinked(VmThread& t, u32 index, std::string& err, JitEntry* cell = nullptr);
     bool CheckFact(std::string_view key, u64 value, std::string_view method, std::string& err);
     // Keeps an image whose methods are installed when first called. bytes holds what the methods' code views point
     // into, unless that outlives the VM already.
@@ -81,6 +83,10 @@ public:
     // Code linked into the executable: runs in place, reading addresses from table.
     void AddLinked(LinkedImage image, const u8* text, u64* table);
     u32 Compiled() const { return m_compiled; }
+    // Ahead of time: calls with arguments of exact classes may go to copies of their callees made for them.
+    void EnableSpecialization(u32 maxCopies, std::function<bool(JMethod*)> root = {});
+    // The next such copy to compile, or null.
+    JMethod* NextCopy() { return m_specializer ? m_specializer->Next() : nullptr; }
 
 private:
     Vm& m_vm;
@@ -122,6 +128,11 @@ private:
     u64* m_linkedTable = nullptr;
     std::vector<u8> m_slotFilled;
     FILE* m_record = nullptr; // RIFT_RECORD: methods run without image code, for a later build's --methods
+    std::unique_ptr<Opt::Specializer> m_specializer;
+    // Image code of specialized copies by key: each calls through its own cell, filled when first resolved.
+    std::unordered_map<std::string, JitEntry*> m_copyCells;
+    std::deque<JitEntry> m_copyCellStore;
+    bool InstallCopy(VmThread& t, std::string_view key, JitEntry* cell, std::string& err);
 };
 
 } // namespace Rift::Runtime

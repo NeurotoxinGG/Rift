@@ -1495,6 +1495,34 @@ JClass* PointsTo::ExactParam(const JMethod* m, u32 i) const {
     return s.Exact(it->second->params[i]);
 }
 
+std::vector<JClass*> PointsTo::SiteReceivers(const JMethod* m, u32 bci, u32 limit) const {
+    State& s = *m_s;
+    auto it = s.methodIndex.find(const_cast<JMethod*>(m));
+    if (it == s.methodIndex.end() || !it->second->graph)
+        return {};
+    const ReachableMethod& rm = *it->second;
+    const HIR::Graph& g = *rm.graph;
+    std::vector<JClass*> out;
+    for (HIR::ValueId v = 0; v < g.ValueCount(); ++v) {
+        const HIR::Value& x = g.V(v);
+        if ((x.op != HIR::Op::InvokeVirtual && x.op != HIR::Op::InvokeInterface) || x.bci != bci || !x.operandCount)
+            continue;
+        HIR::ValueId r = g.Operand(v, 0);
+        if (r >= rm.nodeOf.size() || rm.nodeOf[r] == NoIndex)
+            return {};
+        const auto& n = s.nodes[s.Rep(rm.nodeOf[r])];
+        if (n.isCone || n.types.size() > limit)
+            return {};
+        for (u32 t : n.types) {
+            if (t & ClassObjectBit)
+                return {};
+            out.push_back(s.ClassOf(t));
+        }
+        return out;
+    }
+    return {};
+}
+
 std::span<const u32> PointsTo::TypesOf(const ReachableMethod& m, ValueId v) const {
     if (v >= m.nodeOf.size() || m.nodeOf[v] == NoIndex)
         return {};

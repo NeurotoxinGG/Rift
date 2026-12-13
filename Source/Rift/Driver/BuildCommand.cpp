@@ -746,6 +746,7 @@ int Build(const Args& args) {
         universe.exactField = [&](const JField* f) { return pta.ExactField(f); };
         universe.exactReturn = [&](const JMethod* m) { return pta.ExactReturn(m); };
         universe.exactParam = [&](const JMethod* m, u32 i) { return pta.ExactParam(m, i); };
+        universe.siteReceivers = [&](const JMethod* m, u32 bci) { return pta.SiteReceivers(m, bci, 4); };
     }
     Runtime::Vm vm(universe, cp, entries);
     return vm.RunTask([&](Runtime::VmThread& t) {
@@ -758,7 +759,23 @@ int Build(const Args& args) {
         u32 failed = 0;
         Progress progress;
         Task* task = progress.Add("Compiling", u32(methods.size()), "methods");
-        for (JMethod* m : methods) {
+        static const u32 copies = [&] {
+            const char* e = std::getenv("RIFT_COPIES");
+            return e ? u32(std::atoi(e)) : std::max(256u, u32(methods.size() / 32));
+        }();
+        if (copies)
+            jit.EnableSpecialization(copies, [&](JMethod* m) { return !cp.IsLibraryClass(m->owner->name); });
+        // The program's own code first: the copies it calls for take the budget before the class library's.
+        std::stable_partition(methods.begin(), methods.end(),
+                              [&](JMethod* m) { return !cp.IsLibraryClass(m->owner->name); });
+        // Specialized copies the compiled code calls come right after it, so a chain of copies is made whole before
+        // other code spends the budget.
+        for (usize i = 0; i < methods.size(); ++i) {
+            if (i)
+                for (usize at = i; JMethod* c = jit.NextCopy(); ++at)
+                    methods.insert(methods.begin() + at, c);
+            task->SetTotal(methods.size());
+            JMethod* m = methods[i];
             task->Advance();
             if (!vm.Class(m->owner))
                 continue;
