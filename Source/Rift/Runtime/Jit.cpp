@@ -660,9 +660,26 @@ private:
     JitEntry* m_table;
     u32* m_counter; // first-tier code counts entries and loop iterations here
     u32 m_tierUp;
+    // Counting stops at the tier-up threshold: past it, threads running the same loop only read the counter, and
+    // its cache line stays shared.
     void Count() {
         MV addr = K(Ptr(m_counter));
-        St(M::Mem::U32, addr, 0, E(M::Op::Add, Ty::I32, {Ld(M::Mem::U32, Ty::I32, addr, 0), K(1, Ty::I32)}));
+        MV n = Ld(M::Mem::U32, Ty::I32, addr, 0);
+        MB inc = NewBlock(), done = NewBlock();
+        Branch(Cmp(M::Cond::Below, n, K(i64(m_tierUp), Ty::I32)), inc, done);
+        m_cur = inc;
+        St(M::Mem::U32, addr, 0, E(M::Op::Add, Ty::I32, {n, K(1, Ty::I32)}));
+        F.Jump(m_cur, done);
+        m_cur = done;
+    }
+    // Profiles stop with the counter, for the same reason.
+    MB Profiling(MB done) {
+        if (!m_counter)
+            return done;
+        MB on = NewBlock();
+        Branch(Cmp(M::Cond::Below, Ld(M::Mem::U32, Ty::I32, K(Ptr(m_counter)), 0), K(i64(m_tierUp), Ty::I32)), on, done);
+        m_cur = on;
+        return on;
     }
     bool m_aot = false;
     std::string m_aotError;
@@ -1409,6 +1426,7 @@ bool Lowering::LowerValue(H::ValueId v) {
         auto* c = x.Ptr<SiteCache>();
         MV cache = K(Ptr(c));
         MB nonNull = NewBlock(), second = NewBlock(), slow = NewBlock(true), done = NewBlock();
+        Profiling(done);
         Branch(Cmp(M::Cond::Eq, op(0), K(0)), done, nonNull);
         m_cur = nonNull;
         MV k = Ld(M::Mem::U64, Ty::I64, op(0), OffKlass);
