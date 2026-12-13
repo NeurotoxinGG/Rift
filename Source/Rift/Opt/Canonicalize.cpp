@@ -536,6 +536,23 @@ ValueId Canonicalizer::SimplifyCompare(ValueId v) {
         if ((k == 1) == (c == Cond::Eq))
             return ++m_stats.simplified, flag;
     }
+    // A select of two constants compared with a constant: the select's own condition, or its negation.
+    if (IsInt(t) && inner == Op::Select && IsConst(b) && IsConst(m_g.Operand(a, 1)) && IsConst(m_g.Operand(a, 2))) {
+        ValueId cond = m_g.Operand(a, 0);
+        bool onTrue = CompareInts(c, IntOf(m_g.Operand(a, 1)), IntOf(b));
+        bool onFalse = CompareInts(c, IntOf(m_g.Operand(a, 2)), IntOf(b));
+        if (onTrue == onFalse)
+            return ++m_stats.folded, MakeBool(v, onTrue);
+        if (onTrue)
+            return ++m_stats.simplified, cond;
+        const Value& cv = m_g.V(cond);
+        if (cv.op == Op::Compare && !IsFloat(m_g.V(m_g.Operand(cond, 0)).type)) {
+            ValueId ops[] = {m_g.Operand(cond, 0), m_g.Operand(cond, 1)};
+            ValueId n = m_g.InsertBefore(v, Op::Compare, Type::Bool, ops, u64(Negate(CompareCond(cv.aux))));
+            Track(n, 1);
+            return ++m_stats.simplified, n;
+        }
+    }
     return NoIndex;
 }
 
