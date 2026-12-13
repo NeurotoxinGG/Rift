@@ -2553,9 +2553,14 @@ std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot,
         if (aot) {
             // No profile says which code is hot: small callees everywhere, bigger ones in loops, and code size stays
             // proportional to the caller.
-            io.growthFactor = 2;
-            io.maxCalleeSize = 15;
-            io.maxHotCalleeSize = 60;
+            static const u32 budget[3] = {
+                [] { const char* e = std::getenv("RIFT_AOT_FACTOR"); return e ? u32(std::atoi(e)) : 4u; }(),
+                [] { const char* e = std::getenv("RIFT_AOT_CALLEE"); return e ? u32(std::atoi(e)) : 40u; }(),
+                [] { const char* e = std::getenv("RIFT_AOT_HOT"); return e ? u32(std::atoi(e)) : 150u; }(),
+            };
+            io.growthFactor = budget[0];
+            io.maxCalleeSize = budget[1];
+            io.maxHotCalleeSize = budget[2];
             io.loopsAreHot = true;
         }
         io.allow = [&](JMethod* callee) {
@@ -2570,8 +2575,14 @@ std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot,
         io.receivers = [&](JClass* bound, JMethod* resolved, u32 limit) { return Receivers(bound, resolved, limit); };
         // A static final of an initialized class keeps its handle: its class picks the implementation.
         io.varHandleClass = [&](JField* f) -> JClass* {
+            if (!f->IsStatic() || f->type != BasicType::Object)
+                return nullptr;
+            // Ahead of time the whole program says which handle class the field can hold.
+            if (m_vm.U().exactField)
+                if (JClass* k = m_vm.U().exactField(f))
+                    return k;
             RClass* c = m_vm.Class(f->owner);
-            if (!f->IsStatic() || f->type != BasicType::Object || !c || c->init != InitState::Initialized)
+            if (!c || c->init != InitState::Initialized)
                 return nullptr;
             auto* h = std::atomic_ref(*reinterpret_cast<Object**>(m_vm.StaticAddress(f))).load(std::memory_order_acquire);
             return h ? h->klass->jc : nullptr;
@@ -2607,6 +2618,13 @@ std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot,
                 return p.known ? i64(p.count) : -1;
             };
         }
+        if (aot) {
+            u32 size = 0;
+            for (H::BlockId b : g->ReversePostOrder())
+                g->ForEachValue(b, [&](H::ValueId) { ++size; });
+            // Later rounds share the budget of the first.
+            io.sizeLimit = size + std::min(io.maxGrowth, std::max(io.minGrowth, size * io.growthFactor));
+        }
         Opt::Inline(*g, io);
         if (Opt::Intrinsify(*g).calls)
             Opt::Optimize(*g, st);
@@ -2620,6 +2638,22 @@ std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot,
     if (Opt::MemoryStats ms = Opt::OptimizeMemory(*g); ms.boundsChecksRemoved || ms.loadsForwarded)
         Opt::Optimize(*g, st);
     check("OptimizeMemory");
+    // Ahead of time there is time to spare: folding exposes new exact types and direct calls, so inline again
+    // until nothing changes.
+    static const u32 lateRounds = [] { const char* e = std::getenv("RIFT_AOT_LATE"); return e ? u32(std::atoi(e)) : 3u; }();
+    for (u32 round = 0; aot && m_options.inlining && round < lateRounds; ++round) {
+        if (!Opt::Inline(*g, io).inlined)
+            break;
+        Opt::Intrinsify(*g);
+        Opt::Optimize(*g, st);
+        if (Opt::SinkBoxes(*g))
+            Opt::Optimize(*g, st);
+        if (m_options.escapeAnalysis && Opt::ScalarReplace(*g).allocations)
+            Opt::Optimize(*g, st);
+        if (Opt::MemoryStats ms = Opt::OptimizeMemory(*g); ms.boundsChecksRemoved || ms.loadsForwarded)
+            Opt::Optimize(*g, st);
+        check("late inlining");
+    }
     if (Opt::IfConvert(*g).converted)
         Opt::Optimize(*g, st);
     check("IfConvert");
@@ -2992,6 +3026,8 @@ bool Jit::InstallLinked(VmThread& t, u32 index, std::string& err) {
         m_slotFilled[slot] = !name.starts_with("self:");
     }
     SetEntry(m, reinterpret_cast<JitEntry>(const_cast<u8*>(m_linkedText + lm.code)));
+    if (Sampling())
+        SamplerNameCode(m_linkedText + lm.code, lm.size, std::string(key));
     ++m_compiled;
     return true;
 }
