@@ -176,6 +176,8 @@ private:
     // Vector values in registers that live across calls, with the slot each is saved to around them: no ymm
     // register keeps its upper half across a call.
     std::vector<std::pair<ValueId, i32>> m_vecSaves;
+    // Values in volatile registers that live across calls in cold blocks, with the slot each is saved to around them.
+    std::vector<std::pair<ValueId, i32>> m_coldSaves;
     bool m_hasVec = false;
     Label m_entry;
     u32 m_usedGpr = 0, m_usedXmm = 0;
@@ -427,7 +429,9 @@ void Gen::Allocate() {
         for (ValueId v : F.B(b).insts) {
             const Inst& in = F.I(v);
             u64 mask = 0;
-            if (in.op == Op::Call || in.op == Op::CallInd)
+            // A call in a cold block keeps no register from anyone: the values it would clobber are saved around it
+            // instead, so hot code can keep them in volatile registers.
+            if ((in.op == Op::Call || in.op == Op::CallInd) && !F.B(b).cold)
                 mask = GprCallClobber | u64(XmmCallClobber) << 32;
             else if (in.op == Op::SDiv || in.op == Op::SRem || in.op == Op::UDiv || in.op == Op::URem ||
                      in.op == Op::MulHigh || in.op == Op::UMulHigh)
@@ -593,6 +597,21 @@ void Gen::Allocate() {
         for (ValueId v : F.B(b).insts)
             if (F.I(v).op == Op::Call || F.I(v).op == Op::CallInd)
                 calls.push_back(m_pos[v]);
+    for (ValueId v = 0; v < n; ++v) {
+        const Loc& l = m_loc[v];
+        bool volatileGpr = l.kind == Loc::Gp && (GprCallClobber >> l.reg & 1);
+        bool volatileXmm = l.kind == Loc::Fp && (XmmCallClobber >> l.reg & 1);
+        if (F.I(v).ty == Ty::V256 || (!volatileGpr && !volatileXmm))
+            continue;
+        bool across = false;
+        for (auto [lo, hi] : m_ranges[v])
+            for (u32 c : calls)
+                across |= lo < c && c < hi;
+        if (across) {
+            m_coldSaves.push_back({v, i32(m_spillSlots * 8)});
+            ++m_spillSlots;
+        }
+    }
     for (ValueId v = 0; v < n; ++v) {
         if (F.I(v).ty != Ty::V256)
             continue;
@@ -1379,6 +1398,13 @@ void Gen::EmitInst(ValueId v) {
     case Op::CallInd: {
         std::vector<std::pair<Loc, Loc>> moves;
         std::vector<std::pair<Xmm, i32>> saved;
+        std::vector<std::pair<ValueId, Loc>> coldSaved;
+        for (auto [sv, off] : m_coldSaves)
+            for (auto [lo, hi] : m_ranges[sv])
+                if (lo < m_pos[v] && m_pos[v] < hi) {
+                    coldSaved.push_back({sv, Loc{Loc::Stack, 0, i32(m_spillBase) + off}});
+                    MoveOne(coldSaved.back().second, L(sv));
+                }
         for (auto [sv, off] : m_vecSaves)
             for (auto [lo, hi] : m_ranges[sv])
                 if (lo < m_pos[v] && m_pos[v] < hi) {
@@ -1424,6 +1450,8 @@ void Gen::EmitInst(ValueId v) {
             FromGpr(L(v), Gpr::Rax);
         for (auto [r, off] : saved)
             A.VLoadU(r, StackMem(off));
+        for (auto& [sv, slot] : coldSaved)
+            MoveOne(L(sv), slot);
         break;
     }
     default:
