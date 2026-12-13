@@ -422,7 +422,8 @@ bool Universe::Overrides(const JMethod* m, const JMethod* base) const {
         return true;
     for (const JClass* k = m->owner->super; k && k != base->owner; k = k->super)
         for (const JMethod& mid : k->methods)
-            if (mid.name == m->name && mid.desc == m->desc && SamePackage(m->owner, k) && Overrides(&mid, base))
+            if (mid.name == m->name && mid.desc == m->desc && !mid.IsStatic() && !mid.IsPrivate() &&
+                ((mid.access & (AccPublic | AccProtected)) || SamePackage(m->owner, k)) && Overrides(&mid, base))
                 return true;
     return false;
 }
