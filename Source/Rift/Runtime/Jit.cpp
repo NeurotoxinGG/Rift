@@ -225,7 +225,7 @@ u64 HProfileReceiver(SiteCache* c, RClass* k) {
     ++c->count;
     if (c->mega)
         return 0;
-    for (u32 i = 0; i < 4; ++i) {
+    for (u32 i = 0; i < SiteClasses; ++i) {
         if (!c->seen[i])
             c->seen[i] = k;
         if (c->seen[i] == k) {
