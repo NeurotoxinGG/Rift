@@ -211,9 +211,13 @@ class VmLock {
 public:
     void lock() {
         VmThread* t = CurrentThread;
-        if (t)
-            Leave(*t);
-        Acquire();
+        // Uncontended, the thread goes straight to VM code: no collection runs before it lets go of the lock, so
+        // its registers need no capture.
+        if (!TryAcquire()) {
+            if (t)
+                Leave(*t);
+            Acquire();
+        }
         m_since = __rdtsc();
         if (t)
             t->state.store(u32(ThreadState::InVm), std::memory_order_relaxed);
