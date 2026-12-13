@@ -1280,7 +1280,7 @@ void PointsTo::AddRuntimeRoots() {
         "java/lang/NegativeArraySizeException", "java/lang/ArrayStoreException", "java/lang/OutOfMemoryError",
         "java/lang/StackOverflowError", "java/lang/ExceptionInInitializerError",
         "java/lang/IllegalMonitorStateException", "java/lang/NoClassDefFoundError", "java/lang/AbstractMethodError",
-        "java/lang/UnsatisfiedLinkError", "java/lang/InternalError"};
+        "java/lang/UnsatisfiedLinkError", "java/lang/InternalError", "java/lang/InterruptedException"};
     for (std::string_view name : Instantiated)
         if (JClass* c = s.u.Lookup(name)) {
             s.Instantiate(c);
