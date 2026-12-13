@@ -882,67 +882,321 @@ u64 Vm::Call(VmThread& t, JMethod* m, const u64* args, u32 count) {
     return m_interp->Invoke(t, m, args, count);
 }
 
+namespace {
+
+// Identity hashes come from a per-thread xorshift sequence.
+u32 NextHash() {
+    static std::atomic<u32> seeds{0x9e3779b9};
+    thread_local u32 seed = seeds.fetch_add(0x632be5ab) | 1;
+    seed ^= seed << 13;
+    seed ^= seed >> 17;
+    seed ^= seed << 5;
+    return ((seed >> 10) & (HashMask >> HashShift)) | 1;
+}
+
+void Pause() { _mm_pause(); }
+
+} // namespace
+
 u32 Vm::IdentityHash(Object* o) {
     std::atomic_ref<u32> word(o->flags);
-    u32 f = word.load(std::memory_order_relaxed);
-    if (f & HashMask)
-        return f >> HashShift;
-    m_hashSeed ^= m_hashSeed << 13;
-    m_hashSeed ^= m_hashSeed >> 17;
-    m_hashSeed ^= m_hashSeed << 5;
-    u32 hash = (m_hashSeed >> HashShift) | 1;
-    while (!word.compare_exchange_weak(f, f | (hash << HashShift), std::memory_order_relaxed))
-        if (f & HashMask)
-            return f >> HashShift;
-    return hash;
+    while (true) {
+        u32 f = word.load(std::memory_order_relaxed);
+        if (!(f & LockBit)) {
+            if (f & HashMask)
+                return (f & HashMask) >> HashShift;
+            if (word.compare_exchange_weak(f, f | (NextHash() << HashShift), std::memory_order_relaxed))
+                return (word.load(std::memory_order_relaxed) & HashMask) >> HashShift;
+            continue;
+        }
+        if (!(f & InflatedBit)) {
+            Inflate(*CurrentThread, o);
+            continue;
+        }
+        Monitor* m = MonitorAt((f & MonitorMask) >> MonitorShift);
+        std::atomic_ref<u32> hash(m->hash);
+        u32 h = hash.load();
+        if (!h) {
+            u32 fresh = NextHash();
+            h = hash.compare_exchange_strong(h, fresh) ? fresh : h;
+        }
+        return h;
+    }
+}
+
+VmScope::VmScope(VmThread& t) : m_t(t), m_entered(t.state.load(std::memory_order_relaxed) == u32(ThreadState::InJava)) {
+    if (m_entered)
+        t.vm->Lock().lock();
+}
+
+VmScope::~VmScope() {
+    if (m_entered)
+        m_t.vm->Lock().EnterJava(m_t);
+}
+
+JavaScope::JavaScope(VmThread& t) : m_t(t), m_left(t.state.load(std::memory_order_relaxed) == u32(ThreadState::InVm)) {
+    if (m_left)
+        t.vm->Lock().EnterJava(t);
+}
+
+JavaScope::~JavaScope() {
+    if (m_left)
+        m_t.vm->Lock().lock();
+}
+
+void Vm::PollSlow(VmThread& t) {
+    CaptureThreadState(t);
+    t.state.store(u32(ThreadState::Safe));
+    LeaveSafe(t, ThreadState::InJava);
+}
+
+ThreadState Vm::EnterSafe(VmThread& t) {
+    auto prev = ThreadState(t.state.load(std::memory_order_relaxed));
+    if (prev == ThreadState::InVm) {
+        m_lock.unlock();
+    } else if (prev == ThreadState::InJava) {
+        CaptureThreadState(t);
+        t.state.store(u32(ThreadState::Safe));
+    }
+    return prev;
+}
+
+void Vm::LeaveSafe(VmThread& t, ThreadState prev) {
+    if (prev == ThreadState::InVm) {
+        m_lock.lock();
+        return;
+    }
+    if (prev != ThreadState::InJava)
+        return;
+    while (true) {
+        t.state.store(u32(ThreadState::InJava));
+        if (!m_safepoint.load())
+            return;
+        t.state.store(u32(ThreadState::Safe));
+        for (u32 seen; (seen = m_safepoint.load()) != 0;)
+            WaitOnAddress(&m_safepoint, &seen, sizeof(seen), INFINITE);
+    }
+}
+
+void Vm::StopTheWorld() {
+    if (m_stopDepth++)
+        return;
+    m_safepoint.store(1);
+    VmThread* self = CurrentThread;
+    for (auto& t : m_threads) {
+        if (t.get() == self)
+            continue;
+        for (u32 i = 0; t->state.load() == u32(ThreadState::InJava); ++i) {
+            if (i < 256)
+                Pause();
+            else if (i < 4096)
+                SwitchToThread();
+            else
+                Sleep(1);
+        }
+    }
+}
+
+void Vm::ResumeTheWorld() {
+    if (--m_stopDepth)
+        return;
+    m_safepoint.store(0);
+    WakeByAddressAll(&m_safepoint);
+}
+
+Monitor* Vm::NewMonitor() {
+    std::lock_guard lock(m_monitorMu);
+    u32 index;
+    if (!m_freeMonitors.empty()) {
+        index = m_freeMonitors.back();
+        m_freeMonitors.pop_back();
+    } else {
+        index = m_monitorCount++;
+        if (index >= MonitorChunk * MonitorChunks) {
+            std::fprintf(stderr, "rift: too many monitors\n");
+            std::abort();
+        }
+        std::atomic<Monitor*>& chunk = m_monitorChunks[index / MonitorChunk];
+        if (!chunk.load(std::memory_order_relaxed))
+            chunk.store(new Monitor[MonitorChunk], std::memory_order_release);
+    }
+    Monitor* m = MonitorAt(index);
+    m->index = index;
+    return m;
+}
+
+void Vm::FreeMonitor(Monitor* m) {
+    m->owner.store(nullptr, std::memory_order_relaxed);
+    m->count = 0;
+    m->hash = 0;
+    m->users = 0;
+    m->object = nullptr;
+    std::lock_guard lock(m_monitorMu);
+    m_freeMonitors.push_back(m->index);
+}
+
+// Moves o's lock word into a fresh monitor; false when the word changed meanwhile, for the caller to look again.
+bool Vm::Inflate(VmThread&, Object* o) {
+    std::atomic_ref<u32> word(o->flags);
+    u32 f = word.load();
+    if ((f & LockBit) && (f & InflatedBit))
+        return true;
+    Monitor* m = NewMonitor();
+    m->object = o;
+    if (f & LockBit) {
+        u32 owner = (f & OwnerMask) >> OwnerShift;
+        m->owner.store(owner < m_threadIndex.size() ? m_threadIndex[owner] : nullptr, std::memory_order_relaxed);
+        m->count = ((f & CountMask) >> CountShift) + 1;
+    } else {
+        m->hash = (f & HashMask) >> HashShift;
+    }
+    u32 inflated = (f & ~LockWordMask) | LockBit | InflatedBit | (m->index << MonitorShift);
+    if (word.compare_exchange_strong(f, inflated))
+        return true;
+    FreeMonitor(m);
+    return false;
+}
+
+// The monitor of o, inflating its lock word first; when owned, the caller must hold the lock.
+Monitor* Vm::Inflated(VmThread& t, Object* o, bool owned) {
+    std::atomic_ref<u32> word(o->flags);
+    while (true) {
+        u32 f = word.load();
+        if ((f & LockBit) && (f & InflatedBit))
+            return MonitorAt((f & MonitorMask) >> MonitorShift);
+        if (owned && (!(f & LockBit) || (f & OwnerMask) != t.index << OwnerShift))
+            return nullptr;
+        Inflate(t, o);
+    }
 }
 
 void Vm::MonitorEnter(VmThread& t, Object* o) {
-    auto& slot = m_monitors[o];
-    if (!slot)
-        slot = std::make_unique<Monitor>();
-    Monitor* m = slot.get();
-    while (m->owner && m->owner != &t)
-        m->entry.wait(m_lock);
-    m->owner = &t;
-    ++m->count;
+    std::atomic_ref<u32> word(o->flags);
+    const u32 me = t.index << OwnerShift;
+    for (u32 spins = 0;;) {
+        u32 f = word.load(std::memory_order_relaxed);
+        if (!(f & LockBit)) {
+            if (f & HashMask) {
+                Inflate(t, o);
+                continue;
+            }
+            if (word.compare_exchange_weak(f, f | LockBit | me, std::memory_order_acquire))
+                return;
+            continue;
+        }
+        if (!(f & InflatedBit)) {
+            if ((f & OwnerMask) == me) {
+                if ((f & CountMask) != CountMask) {
+                    if (word.compare_exchange_weak(f, f + (1u << CountShift), std::memory_order_relaxed))
+                        return;
+                    continue;
+                }
+                Inflate(t, o);
+                continue;
+            }
+            if (++spins < 100) {
+                Pause();
+                continue;
+            }
+            Inflate(t, o);
+            continue;
+        }
+        Monitor* m = MonitorAt((f & MonitorMask) >> MonitorShift);
+        std::unique_lock lock(m->mu);
+        VmThread* owner = m->owner.load(std::memory_order_relaxed);
+        if (!owner) {
+            m->owner.store(&t, std::memory_order_relaxed);
+            m->count = 1;
+            return;
+        }
+        if (owner == &t) {
+            ++m->count;
+            return;
+        }
+        ++m->users;
+        ThreadState prev = EnterSafe(t);
+        while (m->owner.load(std::memory_order_relaxed))
+            m->entry.wait(lock);
+        m->owner.store(&t, std::memory_order_relaxed);
+        m->count = 1;
+        --m->users;
+        lock.unlock();
+        LeaveSafe(t, prev);
+        return;
+    }
 }
 
 bool Vm::MonitorExit(VmThread& t, Object* o) {
-    auto it = m_monitors.find(o);
-    if (it == m_monitors.end() || it->second->owner != &t)
-        return false;
-    Monitor* m = it->second.get();
-    if (--m->count == 0) {
-        m->owner = nullptr;
-        m->entry.notify_one();
+    std::atomic_ref<u32> word(o->flags);
+    const u32 me = t.index << OwnerShift;
+    while (true) {
+        u32 f = word.load(std::memory_order_relaxed);
+        if (!(f & LockBit))
+            return false;
+        if (!(f & InflatedBit)) {
+            if ((f & OwnerMask) != me)
+                return false;
+            u32 next = (f & CountMask) ? f - (1u << CountShift) : f & ~LockWordMask;
+            if (word.compare_exchange_weak(f, next, std::memory_order_release))
+                return true;
+            continue;
+        }
+        Monitor* m = MonitorAt((f & MonitorMask) >> MonitorShift);
+        std::lock_guard lock(m->mu);
+        if (m->owner.load(std::memory_order_relaxed) != &t)
+            return false;
+        if (--m->count == 0) {
+            m->owner.store(nullptr, std::memory_order_relaxed);
+            if (m->users)
+                m->entry.notify_all();
+        }
+        return true;
     }
-    return true;
+}
+
+bool Vm::HoldsLock(VmThread& t, Object* o) {
+    u32 f = std::atomic_ref<u32>(o->flags).load();
+    if (!(f & LockBit))
+        return false;
+    if (!(f & InflatedBit))
+        return (f & OwnerMask) == t.index << OwnerShift;
+    return MonitorAt((f & MonitorMask) >> MonitorShift)->owner.load() == &t;
 }
 
 bool Vm::Wait(VmThread& t, Object* o, i64 millis) {
-    auto it = m_monitors.find(o);
-    if (it == m_monitors.end() || it->second->owner != &t)
+    Monitor* m = Inflated(t, o, true);
+    if (!m || m->owner.load() != &t)
         return Throw(t, "java/lang/IllegalMonitorStateException", "current thread is not owner");
-    Monitor* m = it->second.get();
     if (t.interrupted) {
         t.interrupted = false;
         return Throw(t, "java/lang/InterruptedException");
     }
-    u32 count = m->count;
-    m->owner = nullptr;
-    m->count = 0;
-    m->entry.notify_one();
-    t.blockedOn = &m->waiters;
-    if (millis > 0)
-        m->waiters.wait_for(m_lock, std::chrono::milliseconds(millis));
-    else
-        m->waiters.wait(m_lock);
-    t.blockedOn = nullptr;
-    while (m->owner)
-        m->entry.wait(m_lock);
-    m->owner = &t;
-    m->count = count;
+    {
+        std::unique_lock lock(m->mu);
+        u32 count = m->count;
+        m->owner.store(nullptr, std::memory_order_relaxed);
+        m->count = 0;
+        ++m->users;
+        m->entry.notify_all();
+        t.blockedMu = &m->mu;
+        t.blockedOn = &m->waiters;
+        ThreadState prev = EnterSafe(t);
+        if (!t.interrupted) {
+            if (millis > 0)
+                m->waiters.wait_for(lock, std::chrono::milliseconds(millis));
+            else
+                m->waiters.wait(lock);
+        }
+        t.blockedOn = nullptr;
+        t.blockedMu = nullptr;
+        while (m->owner.load(std::memory_order_relaxed))
+            m->entry.wait(lock);
+        m->owner.store(&t, std::memory_order_relaxed);
+        m->count = count;
+        --m->users;
+        lock.unlock();
+        LeaveSafe(t, prev);
+    }
     if (t.interrupted) {
         t.interrupted = false;
         return Throw(t, "java/lang/InterruptedException");
@@ -951,14 +1205,61 @@ bool Vm::Wait(VmThread& t, Object* o, i64 millis) {
 }
 
 bool Vm::Notify(VmThread& t, Object* o, bool all) {
-    auto it = m_monitors.find(o);
-    if (it == m_monitors.end() || it->second->owner != &t)
+    u32 f = std::atomic_ref<u32>(o->flags).load();
+    if ((f & LockBit) && !(f & InflatedBit) && (f & OwnerMask) == t.index << OwnerShift)
+        return true; // nobody waits on a thin lock
+    if (!(f & LockBit) || MonitorAt((f & MonitorMask) >> MonitorShift)->owner.load() != &t)
         return Throw(t, "java/lang/IllegalMonitorStateException", "current thread is not owner");
+    Monitor* m = MonitorAt((f & MonitorMask) >> MonitorShift);
+    std::lock_guard lock(m->mu);
     if (all)
-        it->second->waiters.notify_all();
+        m->waiters.notify_all();
     else
-        it->second->waiters.notify_one();
+        m->waiters.notify_one();
     return true;
+}
+
+void Vm::Interrupt(VmThread& target) {
+    target.interrupted = true;
+    if (std::condition_variable_any* cv = target.blockedOn.load()) {
+        if (std::mutex* mu = target.blockedMu) {
+            std::lock_guard lock(*mu);
+            cv->notify_all();
+        } else {
+            cv->notify_all();
+        }
+    }
+}
+
+// After a collection: monitors follow their objects, and those of dead objects or that nobody uses go back to the
+// lock word.
+void Vm::DeflateMonitors(const std::function<Object*(Object*)>& forward) {
+    for (u32 i = 1; i < m_monitorCount; ++i) {
+        Monitor* m = MonitorAt(i);
+        if (!m->object)
+            continue;
+        Object* o = forward(m->object);
+        std::unique_lock lock(m->mu, std::try_to_lock);
+        if (!lock.owns_lock()) {
+            if (o)
+                m->object = o;
+            continue;
+        }
+        if (!o) {
+            if (!m->users && !m->owner.load()) {
+                lock.unlock();
+                FreeMonitor(m);
+            }
+            continue;
+        }
+        m->object = o;
+        if (m->users || m->owner.load())
+            continue;
+        u32& f = o->flags;
+        f = (f & ~LockWordMask) | (m->hash << HashShift);
+        lock.unlock();
+        FreeMonitor(m);
+    }
 }
 
 void Vm::YieldLock(VmThread&) {
@@ -972,6 +1273,15 @@ VmThread* Vm::NewThread(usize slots) {
     t->vm = this;
     t->stack.resize(slots);
     VmThread* p = t.get();
+    u32 index = 1;
+    while (index < m_threadIndex.size() && m_threadIndex[index])
+        ++index;
+    if (index == m_threadIndex.size()) {
+        std::fprintf(stderr, "rift: too many threads\n");
+        std::abort();
+    }
+    m_threadIndex[index] = p;
+    p->index = index;
     m_threads.push_back(std::move(t));
     return p;
 }
@@ -982,6 +1292,7 @@ void Vm::ForEachThread(const std::function<void(VmThread&)>& f) {
 }
 
 void Vm::ThreadExited(VmThread* t) {
+    m_threadIndex[t->index] = nullptr;
     std::erase_if(m_threads, [&](const auto& p) { return p.get() == t; });
     m_threadsCv.notify_all();
 }
@@ -998,9 +1309,9 @@ unsigned __stdcall ThreadMain(void* arg) {
     Vm& vm = *start->vm;
     VmThread* t = start->thread;
     delete start;
-    vm.Lock().lock();
     InitThreadStack(*t);
     CurrentThread = t;
+    vm.Lock().lock();
     JMethod* run = vm.Method("java/lang/Thread", "run", "()V");
     JMethod* target = vm.Dispatch(t->javaThread->klass, run);
     vm.Call(*t, target, {Ret(t->javaThread)});
@@ -1091,19 +1402,7 @@ void Vm::ForEachNativeHeld(const std::function<void(Object*)>& f) {
 }
 
 void Vm::ProcessWeak(const std::function<Object*(Object*)>& forward) {
-    std::vector<std::pair<Object*, std::unique_ptr<Monitor>>> moved;
-    for (auto it = m_monitors.begin(); it != m_monitors.end();) {
-        Object* n = forward(it->first);
-        if (n == it->first || (!n && it->second->owner)) {
-            ++it;
-            continue;
-        }
-        if (n)
-            moved.emplace_back(n, std::move(it->second));
-        it = m_monitors.erase(it);
-    }
-    for (auto& [o, m] : moved)
-        m_monitors.emplace(o, std::move(m));
+    DeflateMonitors(forward);
     m_natives->ProcessWeak(forward);
 }
 
@@ -1297,6 +1596,7 @@ int Vm::RunTask(const std::function<int(VmThread&)>& task) {
         VmThread& t = *NewThread(usize(4) << 20);
         InitThreadStack(t);
         CurrentThread = &t;
+        t.state = u32(ThreadState::InVm);
         if (!Boot(t)) {
             std::fprintf(stderr, "rift: VM bootstrap failed\n");
             if (t.exception)
@@ -1332,6 +1632,7 @@ int Vm::Run(JClass* mainClass, const std::vector<std::string>& args) {
         VmThread& t = *NewThread(usize(4) << 20);
         InitThreadStack(t);
         CurrentThread = &t;
+        t.state = u32(ThreadState::InVm);
         // The hook registers compiled code before the class library boots, so booting runs it too.
         if (m_bootHook && !m_bootHook(t)) {
             if (t.exception)

@@ -538,7 +538,7 @@ void* Heap::AllocateLarge(usize bytes, bool young) {
 }
 
 void Heap::PinForever(Object* o) {
-    o->flags |= PermanentBit;
+    std::atomic_ref<u32>(o->flags).fetch_or(PermanentBit);
     if (IsYoung(o) && !(o->flags & TenuredBit))
         m_foreverYoung.push_back(o);
 }
@@ -1019,6 +1019,7 @@ void Heap::AdaptTenuring() {
 void Heap::CollectYoung() {
     if (m_collecting)
         return;
+    m_vm.StopTheWorld();
     m_collecting = true;
     ++m_collections;
     auto start = std::chrono::steady_clock::now();
@@ -1027,6 +1028,7 @@ void Heap::CollectYoung() {
     m_collecting = false;
     if (m_oldUsed >= m_oldTrigger || (m_stress && m_youngCollections % 4 == 0))
         CollectFull();
+    m_vm.ResumeTheWorld();
 }
 
 void Heap::AdaptNursery(double pauseMs) {
@@ -1312,6 +1314,7 @@ void Heap::Sweep() {
 void Heap::CollectFull() {
     if (m_collecting)
         return;
+    m_vm.StopTheWorld();
     m_collecting = true;
     ++m_collections;
     Scavenge(true);
@@ -1372,6 +1375,7 @@ void Heap::CollectFull() {
                      double(compacted) / (1 << 20), double(m_committed) / (1 << 20), m_workers->Count(),
                      Millis(start));
     m_collecting = false;
+    m_vm.ResumeTheWorld();
 }
 
 template <typename F> void Heap::ForEachLiveObject(F&& f) {

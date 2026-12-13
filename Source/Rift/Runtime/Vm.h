@@ -152,7 +152,7 @@ struct VmThread {
     SlotStack stack;
     usize sp = 0;
     bool daemon = false;
-    bool interrupted = false;
+    std::atomic<bool> interrupted{false};
     void* jniEnv = nullptr;
     // JNI local references of the native frames on this thread, and the marks of their local frames.
     std::vector<Object*> jniLocals;
@@ -162,9 +162,15 @@ struct VmThread {
     bool parkPermit = false;
     std::condition_variable_any parkCv;
     std::condition_variable_any sleepCv;
-    // The condition the thread is blocked on under the VM lock, which an interrupt signals.
-    std::condition_variable_any* blockedOn = nullptr;
-    // Native state captured when the thread releases the VM lock, scanned conservatively by the collector.
+    // The condition the thread is blocked on, which an interrupt signals, and the mutex it waits with (the VM lock
+    // when null).
+    std::atomic<std::condition_variable_any*> blockedOn{nullptr};
+    std::mutex* blockedMu = nullptr;
+    // What the thread runs: Java code, which reaches safepoint polls, VM code under the VM lock, or neither, being
+    // blocked or not started, with its registers captured. Only threads in Java code stop for a collection.
+    std::atomic<u32> state{0};
+    u32 index = 0; // names the thread in lock words, from 1
+    // Native state captured when the thread stops running Java or VM code, scanned conservatively by the collector.
     u64 savedRegs[15] = {};
     u64 savedRsp = 0;
     u64 stackHigh = 0;
@@ -188,15 +194,47 @@ private:
 };
 
 void CaptureCurrentThread();
+void CaptureThreadState(VmThread& t);
 
 void WaitForTicket(std::atomic<u64>& serving, u64 seen);
 void WakeTicketWaiters(std::atomic<u64>& serving);
 
-// Global VM lock: a fair ticket lock. Uncontended lock and unlock are one atomic each; waiters spin briefly, then
-// sleep on the serving counter.
-class GlobalLock {
+enum class ThreadState : u32 { Safe, InVm, InJava };
+
+inline thread_local VmThread* CurrentThread = nullptr;
+
+// The VM lock: held by a thread running VM code (the interpreter, natives, runtime helpers), never while compiled
+// Java code runs. A fair ticket lock: uncontended lock and unlock are one atomic each; waiters spin briefly, then
+// sleep on the serving counter. Taking and releasing it moves the current thread between VM code and the safe state.
+class VmLock {
 public:
     void lock() {
+        VmThread* t = CurrentThread;
+        if (t)
+            Leave(*t);
+        Acquire();
+        if (t)
+            t->state.store(u32(ThreadState::InVm), std::memory_order_relaxed);
+    }
+    void unlock() {
+        if (VmThread* t = CurrentThread)
+            Leave(*t);
+        Release();
+    }
+    // Releases the lock for t to run compiled Java code, which stops at its safepoint polls.
+    void EnterJava(VmThread& t) {
+        t.state.store(u32(ThreadState::InJava));
+        Release();
+    }
+    const std::atomic<u32>* WaitersCounter() const { return &m_waiters; }
+    bool Contended() const { return m_next.load(std::memory_order_relaxed) - m_serving.load(std::memory_order_relaxed) > 1; }
+
+private:
+    static void Leave(VmThread& t) {
+        CaptureThreadState(t);
+        t.state.store(u32(ThreadState::Safe));
+    }
+    void Acquire() {
         u64 ticket = m_next.fetch_add(1);
         if (m_serving.load() == ticket)
             return;
@@ -212,18 +250,11 @@ public:
             WaitForTicket(m_serving, seen);
         m_waiters.fetch_sub(1);
     }
-    void unlock() {
-        CaptureCurrentThread();
+    void Release() {
         m_serving.fetch_add(1);
         if (m_waiters.load() != 0)
             WakeTicketWaiters(m_serving);
     }
-    const std::atomic<u64>* NextCounter() const { return &m_next; }
-    const std::atomic<u64>* ServingCounter() const { return &m_serving; }
-    const std::atomic<u32>* WaitersCounter() const { return &m_waiters; }
-    bool Contended() const { return m_next.load(std::memory_order_relaxed) - m_serving.load(std::memory_order_relaxed) > 1; }
-
-private:
     static void Pause() {
 #if defined(_M_X64) || defined(__x86_64__)
         _mm_pause();
@@ -237,18 +268,46 @@ private:
 // Releases the VM lock while a native blocks.
 class Blocking {
 public:
-    explicit Blocking(GlobalLock& l) : m_l(l) { m_l.unlock(); }
+    explicit Blocking(VmLock& l) : m_l(l) { m_l.unlock(); }
     ~Blocking() { m_l.lock(); }
 
 private:
-    GlobalLock& m_l;
+    VmLock& m_l;
 };
 
+// Runs VM code from Java code: takes the VM lock unless the thread holds it already.
+class VmScope {
+public:
+    explicit VmScope(VmThread& t);
+    ~VmScope();
+
+private:
+    VmThread& m_t;
+    bool m_entered;
+};
+
+// Runs compiled Java code from VM code: releases the VM lock while it runs.
+class JavaScope {
+public:
+    explicit JavaScope(VmThread& t);
+    ~JavaScope();
+
+private:
+    VmThread& m_t;
+    bool m_left;
+};
+
+// An inflated lock: one a thread waited on, contended for, or that holds the identity hash of a locked object.
 struct Monitor {
-    VmThread* owner = nullptr;
-    u32 count = 0;
+    std::mutex mu;
     std::condition_variable_any entry;
     std::condition_variable_any waiters;
+    std::atomic<VmThread*> owner{nullptr};
+    u32 count = 0;
+    u32 hash = 0;   // the identity hash the lock word held, 0 when none
+    u32 users = 0;  // threads entering or waiting; a monitor in use is never deflated
+    u32 index = 0;
+    Object* object = nullptr;
 };
 
 class Vm {
@@ -327,12 +386,24 @@ public:
     bool MonitorExit(VmThread& t, Object* o);
     bool Wait(VmThread& t, Object* o, i64 millis);
     bool Notify(VmThread& t, Object* o, bool all);
-    bool HoldsLock(VmThread& t, Object* o) {
-        auto it = m_monitors.find(o);
-        return it != m_monitors.end() && it->second->owner == &t;
-    }
-    GlobalLock& Lock() { return m_lock; }
+    void Interrupt(VmThread& target);
+    bool HoldsLock(VmThread& t, Object* o);
+    VmLock& Lock() { return m_lock; }
     void YieldLock(VmThread& t);
+
+    // Safepoints: compiled code polls the word, nonzero while a collection stops the threads running Java code.
+    const std::atomic<u32>* SafepointWord() const { return &m_safepoint; }
+    void Poll(VmThread& t) {
+        if (m_safepoint.load(std::memory_order_relaxed))
+            PollSlow(t);
+    }
+    // Called with the VM lock held: waits until no other thread runs Java code, which then stays stopped until the
+    // world resumes.
+    void StopTheWorld();
+    void ResumeTheWorld();
+    // Around a block outside the VM lock (a contended monitor): the thread becomes safe, and returns to what it ran.
+    ThreadState EnterSafe(VmThread& t);
+    void LeaveSafe(VmThread& t, ThreadState prev);
 
     VmThread* NewThread(usize slots = usize(1) << 20);
     void StartThread(VmThread& parent, Object* javaThread);
@@ -412,14 +483,30 @@ private:
     std::unordered_map<std::u16string, u32> m_interned;
     std::vector<Object*> m_internedStrings;
     std::vector<Object*> m_constantStrings;
-    std::unordered_map<Object*, std::unique_ptr<Monitor>> m_monitors;
     std::vector<std::unique_ptr<VmThread>> m_threads;
-    GlobalLock m_lock;
+    VmLock m_lock;
+    alignas(64) std::atomic<u32> m_safepoint{0};
+    u32 m_stopDepth = 0;
+    void PollSlow(VmThread& t);
+    // Monitors by index, in chunks that never move, so a lock word names one without a lock.
+    static constexpr u32 MonitorChunk = 1024;
+    static constexpr u32 MonitorChunks = 2048;
+    std::atomic<Monitor*> m_monitorChunks[MonitorChunks] = {};
+    std::vector<u32> m_freeMonitors;
+    u32 m_monitorCount = 1;
+    std::mutex m_monitorMu;
+    Monitor* MonitorAt(u32 index) const { return &m_monitorChunks[index / MonitorChunk].load(std::memory_order_acquire)[index % MonitorChunk]; }
+    Monitor* NewMonitor();
+    void FreeMonitor(Monitor* m);
+    bool Inflate(VmThread& t, Object* o);
+    Monitor* Inflated(VmThread& t, Object* o, bool owned);
+    void DeflateMonitors(const std::function<Object*(Object*)>& forward);
+    // Threads by index; an index is free while its slot is null.
+    std::vector<VmThread*> m_threadIndex = std::vector<VmThread*>(usize(OwnerMask >> OwnerShift) + 1);
     std::condition_variable_any m_threadsCv;
     Object* m_systemLoader = nullptr;
     u32 m_mirrorSlot = 0;
     u32 m_poolSlot = 0;
-    u32 m_hashSeed = 0x9e3779b9;
     u32 m_ifaceCount = 0;
     void SetInterfaceBits(RClass* rc);
     bool m_booted = false;
@@ -429,7 +516,5 @@ private:
     u32 m_referentOffset = 0;
     u32 m_discoveredOffset = 0;
 };
-
-inline thread_local VmThread* CurrentThread = nullptr;
 
 } // namespace Rift::Runtime

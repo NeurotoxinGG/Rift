@@ -119,7 +119,7 @@ u64 SleepNanos0(VmThread& t, const u64* a) {
     if (nanos > 0 && !t.interrupted) {
         auto until = std::chrono::steady_clock::now() + std::chrono::nanoseconds(nanos);
         t.blockedOn = &t.sleepCv;
-        t.sleepCv.wait_until(V(t).Lock(), until, [&] { return t.interrupted; });
+        t.sleepCv.wait_until(V(t).Lock(), until, [&] { return t.interrupted.load(); });
         t.blockedOn = nullptr;
     }
     if (t.interrupted) {
@@ -141,11 +141,8 @@ u64 HoldsLock(VmThread& t, const u64* a) {
 u64 Interrupt0(VmThread& t, const u64* a) {
     Object* jt = ArgRef(a, 0);
     auto* vt = reinterpret_cast<VmThread*>(jt->At<i64>(Off(t, "java/lang/Thread", "eetop")));
-    if (vt) {
-        vt->interrupted = true;
-        if (vt->blockedOn)
-            vt->blockedOn->notify_all();
-    }
+    if (vt)
+        V(t).Interrupt(*vt);
     return 0;
 }
 
