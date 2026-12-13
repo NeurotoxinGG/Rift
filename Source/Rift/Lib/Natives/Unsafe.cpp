@@ -1,4 +1,4 @@
-#include "Rift/Runtime/NativeSupport.h"
+#include "Rift/Lib/Natives/Support.h"
 
 #include "Rift/Runtime/MemoryReport.h"
 

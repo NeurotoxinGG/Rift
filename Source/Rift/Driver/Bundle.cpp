@@ -439,6 +439,10 @@ int RunBundle(std::span<const u8> payload, int argc, char** argv) {
     Runtime::Vm vm(universe, cp, entries);
     if (!javaHome.empty())
         vm.SetProperty("java.home", javaHome);
+    // Foreign calls bind their arguments with the class library's compiled interpreter rather than bytecode it
+    // spins per call shape, which a closed world could only interpret; the common shapes skip both.
+    vm.SetProperty("jdk.internal.foreign.DowncallLinker.USE_SPEC", "false");
+    vm.SetProperty("jdk.internal.foreign.UpcallLinker.USE_SPEC", "false");
     for (const std::string& d : b.defines) {
         usize eq = d.find('=');
         vm.SetProperty(d.substr(0, eq), eq == std::string::npos ? "" : d.substr(eq + 1));

@@ -112,6 +112,10 @@ methods jdk/net/WindowsSocketOptions
 if java/net/NetworkInterface
 methods java/net/NetworkInterface
 
+# Preferences make their platform's factory by name.
+if java/util/prefs/Preferences
+class java/util/prefs/WindowsPreferencesFactory
+
 # AWT's message bundle.
 if java/awt/Toolkit
 class sun/awt/resources/awt

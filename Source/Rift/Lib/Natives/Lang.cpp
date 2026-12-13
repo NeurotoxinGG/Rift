@@ -1,5 +1,5 @@
 #include "Rift/Runtime/HeapArchive.h"
-#include "Rift/Runtime/NativeSupport.h"
+#include "Rift/Lib/Natives/Support.h"
 #include "Rift/Runtime/NpeMessage.h"
 
 #include <chrono>
@@ -85,21 +85,73 @@ u64 NanoTime(VmThread&, const u64*) {
     return RetLong(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
 }
 
+// A primitive element type's name, as HotSpot's arraycopy messages give it.
+std::string_view PrimitiveName(BasicType b) {
+    switch (b) {
+    case BasicType::Boolean:
+        return "boolean";
+    case BasicType::Char:
+        return "char";
+    case BasicType::Float:
+        return "float";
+    case BasicType::Double:
+        return "double";
+    case BasicType::Byte:
+        return "byte";
+    case BasicType::Short:
+        return "short";
+    case BasicType::Int:
+        return "int";
+    default:
+        return "long";
+    }
+}
+
+std::string ExternalName(RClass* c) {
+    std::string n(c->Name());
+    std::replace(n.begin(), n.end(), '/', '.');
+    return n;
+}
+
+// System.arraycopy, checked in HotSpot's order and with its messages.
 u64 ArrayCopy(VmThread& t, const u64* a) {
     auto* src = static_cast<Array*>(ArgRef(a, 0));
     i32 sp = ArgInt(a, 1);
     auto* dst = static_cast<Array*>(ArgRef(a, 2));
     i32 dp = ArgInt(a, 3), len = ArgInt(a, 4);
     if (!src || !dst)
-        return Throw(t, "java/lang/NullPointerException");
-    if (!src->klass->isArray || !dst->klass->isArray)
-        return Throw(t, "java/lang/ArrayStoreException", "arraycopy: argument type mismatch");
-    if (src->klass->elemType != dst->klass->elemType)
-        return Throw(t, "java/lang/ArrayStoreException", "arraycopy: type mismatch");
-    if (sp < 0 || dp < 0 || len < 0 || i64(sp) + len > src->length || i64(dp) + len > dst->length)
-        return Throw(t, "java/lang/ArrayIndexOutOfBoundsException",
-                     std::format("arraycopy: last source index {} out of bounds for length {}", i64(sp) + len,
-                                 src->length));
+        return ArrayCopyFails(t, "java/lang/NullPointerException");
+    constexpr std::string_view Ase = "java/lang/ArrayStoreException", Aioobe = "java/lang/ArrayIndexOutOfBoundsException";
+    if (!src->klass->isArray)
+        return ArrayCopyFails(t, Ase, std::format("arraycopy: source type {} is not an array", ExternalName(src->klass)));
+    bool objects = src->klass->elemType == BasicType::Object;
+    auto describe = [&](Array* x) {
+        return x->klass->elemType == BasicType::Object ? std::string("object array")
+                                                         : std::string(PrimitiveName(x->klass->elemType));
+    };
+    if (!dst->klass->isArray)
+        return ArrayCopyFails(t, Ase,
+                              std::format("arraycopy: destination type {} is not an array", ExternalName(dst->klass)));
+    if (objects != (dst->klass->elemType == BasicType::Object))
+        return ArrayCopyFails(t, Ase, std::format("arraycopy: type mismatch: can not copy {}[] into {}[]", describe(src),
+                                                  describe(dst)));
+    if (!objects && src->klass->elemType != dst->klass->elemType)
+        return ArrayCopyFails(t, Ase, std::format("arraycopy: type mismatch: can not copy {}[] into {}[]", describe(src),
+                                                  describe(dst)));
+    if (sp < 0)
+        return ArrayCopyFails(t, Aioobe, std::format("arraycopy: source index {} out of bounds for {}[{}]", sp,
+                                                     describe(src), src->length));
+    if (dp < 0)
+        return ArrayCopyFails(t, Aioobe, std::format("arraycopy: destination index {} out of bounds for {}[{}]", dp,
+                                                     describe(dst), dst->length));
+    if (len < 0)
+        return ArrayCopyFails(t, Aioobe, std::format("arraycopy: length {} is negative", len));
+    if (u32(len) + u32(sp) > u32(src->length))
+        return ArrayCopyFails(t, Aioobe, std::format("arraycopy: last source index {} out of bounds for {}[{}]",
+                                                     u32(len) + u32(sp), describe(src), src->length));
+    if (u32(len) + u32(dp) > u32(dst->length))
+        return ArrayCopyFails(t, Aioobe, std::format("arraycopy: last destination index {} out of bounds for {}[{}]",
+                                                     u32(len) + u32(dp), describe(dst), dst->length));
     u32 shift = src->klass->elemShift;
     if (src->klass->elemType == BasicType::Object) {
         // References move a word at a time, so threads reading either array never see half of one.
@@ -110,8 +162,18 @@ u64 ArrayCopy(VmThread& t, const u64* a) {
             if (!V(t).IsAssignable(src->klass->component, dst->klass->component)) {
                 for (i32 i = 0; i < len; ++i) {
                     Object* o = s[i];
-                    if (o && !V(t).IsAssignable(o->klass, dst->klass->component))
-                        return Throw(t, "java/lang/ArrayStoreException", "arraycopy: element type mismatch");
+                    if (o && !V(t).IsAssignable(o->klass, dst->klass->component)) {
+                        RClass* from = src->klass->component;
+                        RClass* to = dst->klass->component;
+                        std::string message =
+                            V(t).IsAssignable(to, from)
+                                ? std::format("arraycopy: element type mismatch: can not cast one of the elements of "
+                                              "{}[] to the type of the destination array, {}",
+                                              ExternalName(from), ExternalName(to))
+                                : std::format("arraycopy: type mismatch: can not copy {}[] into {}[]", ExternalName(from),
+                                              ExternalName(to));
+                        return ArrayCopyFails(t, "java/lang/ArrayStoreException", message);
+                    }
                     d[i] = o;
                 }
                 return 0;
@@ -196,7 +258,68 @@ u64 Interrupt0(VmThread& t, const u64* a) {
 i64 g_nextThreadId = 1 << 16;
 u64 NextThreadIdOffset(VmThread&, const u64*) { return RetLong(i64(reinterpret_cast<intptr_t>(&g_nextThreadId))); }
 
-// Thread.dumpThreads: the calling thread's own stack; other threads' stacks are not walked, so theirs are empty.
+// A thread's stack as StackTraceElements. Another thread's frames are copied while the world is stopped, so its
+// frame chain holds still; a thread not yet started or already ended has none.
+} // namespace
+
+// Throws from System.arraycopy, which compiled code calls without a frame record: the trace shows it as a native
+// frame, as HotSpot's does.
+u64 ArrayCopyFails(VmThread& t, std::string_view cls, std::string_view message) {
+    static JMethod* method = nullptr;
+    if (!method) {
+        VmScope scope(t);
+        method = V(t).Method("java/lang/System", "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V");
+    }
+    if (t.top && t.top->code->method == method)
+        return Throw(t, cls, message);
+    NativeFrame frame(t, method);
+    return Throw(t, cls, message);
+}
+
+
+Object* ThreadStackTrace(VmThread& t, Object* javaThread) {
+    Vm& vm = V(t);
+    RootScope roots(t);
+    roots(javaThread);
+    std::vector<i64> frames;
+    if (javaThread == t.javaThread) {
+        for (auto [m, bci] : VirtualFrames(t.top))
+            frames.push_back(i64(m->id) << 32 | bci);
+    } else {
+        VmScope scope(t);
+        vm.StopTheWorld();
+        auto* target = reinterpret_cast<VmThread*>(javaThread->At<i64>(Off(t, "java/lang/Thread", "eetop")));
+        bool live = false;
+        vm.ForEachThread([&](VmThread& o) { live |= &o == target; });
+        if (live)
+            for (auto [m, bci] : VirtualFrames(target->top)) {
+                frames.push_back(i64(m->id) << 32 | bci);
+                if (frames.size() == 1024)
+                    break;
+            }
+        vm.ResumeTheWorld();
+    }
+    RClass* longArray = vm.ArrayClass(vm.PrimitiveClass(BasicType::Long));
+    auto* backtrace = static_cast<Array*>(roots(vm.NewArray(t, longArray, i32(frames.size()))));
+    if (!backtrace)
+        return nullptr;
+    std::memcpy(backtrace->Data(), frames.data(), frames.size() * 8);
+    RClass* ste = vm.Class("java/lang/StackTraceElement");
+    if (!vm.Initialize(t, ste))
+        return nullptr;
+    u64 args[] = {Ret(backtrace), u64(frames.size())};
+    Object* trace = reinterpret_cast<Object*>(
+        vm.Call(t, vm.Method("java/lang/StackTraceElement", "of", "(Ljava/lang/Object;I)[Ljava/lang/StackTraceElement;"),
+                args, 2));
+    return t.exception ? nullptr : trace;
+}
+
+namespace {
+
+// Thread.getStackTrace0: another thread's stack; Thread.getStackTrace takes the calling thread's from a Throwable.
+u64 GetStackTrace0(VmThread& t, const u64* a) { return Ret(ThreadStackTrace(t, ArgRef(a, 0))); }
+
+// Thread.dumpThreads: the stacks of the given threads.
 u64 DumpThreads(VmThread& t, const u64* a) {
     Vm& vm = V(t);
     auto* threads = static_cast<Array*>(ArgRef(a, 0));
@@ -207,8 +330,9 @@ u64 DumpThreads(VmThread& t, const u64* a) {
     if (!out)
         return 0;
     for (i32 i = 0; i < threads->length; ++i) {
+        Object* jt = threads->Elements<Object*>()[i];
         Object* trace;
-        if (threads->Elements<Object*>()[i] == t.javaThread) {
+        if (jt == t.javaThread) {
             RClass* throwable = vm.Class("java/lang/Throwable");
             Object* e = roots(vm.New(t, throwable));
             if (!e)
@@ -219,7 +343,7 @@ u64 DumpThreads(VmThread& t, const u64* a) {
             trace = reinterpret_cast<Object*>(vm.Call(
                 t, vm.Method("java/lang/Throwable", "getStackTrace", "()[Ljava/lang/StackTraceElement;"), {Ret(e)}));
         } else {
-            trace = vm.NewArray(t, steArray, 0);
+            trace = ThreadStackTrace(t, jt);
         }
         if (t.exception)
             return 0;
@@ -302,8 +426,26 @@ void InitElement(VmThread& t, Object* e, JMethod* m, u32 bci) {
     e->At<Object*>(Off(t, "java/lang/StackTraceElement", "methodName")) = name;
     e->At<Object*>(Off(t, "java/lang/StackTraceElement", "fileName")) = file;
     e->At<i32>(Off(t, "java/lang/StackTraceElement", "lineNumber")) = m->IsNative() ? -2 : i32(LineOf(m, bci));
-    e->At<Object*>(Off(t, "java/lang/StackTraceElement", "declaringClassObject")) =
-        vm.Mirror(t, vm.Class(m->owner));
+    Object* mirror = vm.Mirror(t, vm.Class(m->owner));
+    e->At<Object*>(Off(t, "java/lang/StackTraceElement", "declaringClassObject")) = mirror;
+    // The module's name and version and the loader's name, as HotSpot fills them in; StackTraceElement leaves out
+    // the version of JDK modules and the names of built-in loaders when it prints.
+    if (!mirror)
+        return;
+    if (Object* module = mirror->At<Object*>(Off(t, "java/lang/Class", "module"))) {
+        if (Object* moduleName = module->At<Object*>(Off(t, "java/lang/Module", "name"))) {
+            e->At<Object*>(Off(t, "java/lang/StackTraceElement", "moduleName")) = moduleName;
+            Object* descriptor = module->At<Object*>(Off(t, "java/lang/Module", "descriptor"));
+            Object* version =
+                descriptor ? descriptor->At<Object*>(Off(t, "java/lang/module/ModuleDescriptor", "version")) : nullptr;
+            if (version)
+                e->At<Object*>(Off(t, "java/lang/StackTraceElement", "moduleVersion")) =
+                    version->At<Object*>(Off(t, "java/lang/module/ModuleDescriptor$Version", "version"));
+        }
+    }
+    if (Object* loader = mirror->At<Object*>(Off(t, "java/lang/Class", "classLoader")))
+        e->At<Object*>(Off(t, "java/lang/StackTraceElement", "classLoaderName")) =
+            loader->At<Object*>(Off(t, "java/lang/ClassLoader", "name"));
 }
 
 u64 InitStackTraceElements(VmThread& t, const u64* a) {
@@ -504,9 +646,17 @@ u64 Handle0(VmThread&, const u64*) { return RetLong(0); }
 
 // jdk.internal.reflect.Reflection
 
+// The frames of the native asking for its caller, without its own record at the top.
+std::vector<std::pair<JMethod*, u32>> CallerFrames(VmThread& t) {
+    auto frames = VirtualFrames(t.top);
+    if (!frames.empty() && frames[0].first->IsNative())
+        frames.erase(frames.begin());
+    return frames;
+}
+
 u64 GetCallerClass(VmThread& t, const u64*) {
     Vm& vm = V(t);
-    auto frames = VirtualFrames(t.top);
+    auto frames = CallerFrames(t);
     for (usize i = 1; i < frames.size(); ++i) {
         JMethod* m = frames[i].first;
         std::string_view owner = vm.Sym().Str(m->owner->name), name = vm.Sym().Str(m->name);
@@ -520,7 +670,7 @@ u64 GetCallerClass(VmThread& t, const u64*) {
 u64 GetClassContext(VmThread& t, const u64*) {
     Vm& vm = V(t);
     std::vector<RClass*> classes;
-    for (auto [m, bci] : VirtualFrames(t.top)) {
+    for (auto [m, bci] : CallerFrames(t)) {
         std::string_view owner = vm.Sym().Str(m->owner->name);
         if (owner.starts_with("jdk/internal/reflect/") ||
             (owner == "java/lang/reflect/Method" && vm.Sym().Str(m->name) == "invoke"))
@@ -538,7 +688,7 @@ u64 GetClassContext(VmThread& t, const u64*) {
 u64 WalkerCallerClass(VmThread& t, const u64*) {
     Vm& vm = V(t);
     int depth = 0;
-    for (auto [m, bci] : VirtualFrames(t.top)) {
+    for (auto [m, bci] : CallerFrames(t)) {
         std::string_view owner = vm.Sym().Str(m->owner->name);
         if (owner.starts_with("jdk/internal/reflect/") ||
             (owner == "java/lang/reflect/Method" && vm.Sym().Str(m->name) == "invoke"))
@@ -569,12 +719,246 @@ u64 Get0(VmThread& t, const u64* a) {
     return Ret(ArgRef(a, 0)->At<Object*>(Off(t, "java/lang/ref/Reference", "referent")));
 }
 
+// Whether an annotation of type desc is in a RuntimeVisibleAnnotations attribute body.
+bool HasAnnotation(const SymbolTable& sym, const ClassFile* cf, Blob blob, std::string_view desc) {
+    if (!cf || blob.size() < 2)
+        return false;
+    const u8* p = blob.data();
+    const u8* end = p + blob.size();
+    auto u2 = [&]() -> u16 {
+        if (end - p < 2) {
+            p = end;
+            return 0;
+        }
+        u16 v = u16(p[0] << 8 | p[1]);
+        p += 2;
+        return v;
+    };
+    std::function<void()> skipValue, skipAnnotation;
+    skipAnnotation = [&] {
+        u2();
+        for (u16 n = u2(); n && p < end; --n) {
+            u2();
+            skipValue();
+        }
+    };
+    skipValue = [&] {
+        if (p >= end)
+            return;
+        u8 tag = *p++;
+        switch (tag) {
+        case 'e':
+            u2();
+            u2();
+            break;
+        case '@':
+            skipAnnotation();
+            break;
+        case '[':
+            for (u16 n = u2(); n && p < end; --n)
+                skipValue();
+            break;
+        default:
+            u2();
+            break;
+        }
+    };
+    for (u16 n = u2(); n && p < end; --n) {
+        const u8* at = p;
+        u16 type = u2();
+        Symbol s = cf->pool.Utf8(type);
+        if (s.id && sym.Str(s) == desc)
+            return true;
+        p = at;
+        skipAnnotation();
+    }
+    return false;
+}
+
+// java.lang.StackWalker support: the walk modes of StackStreamFactory.
+constexpr i32 ClassInfoOnly = 0x2, ShowHiddenFrames = 0x20, FillLiveStackFrames = 0x100;
+// MemberName flags a frame's member carries.
+constexpr i32 IsMethodFlag = 0x10000, IsConstructorFlag = 0x20000, CallerSensitiveFlag = 0x100000,
+              HiddenMemberFlag = 0x400000;
+
+// The MemberName flags of a frame's method, worked out once per method.
+i32 FrameFlags(Vm& vm, JMethod* m) {
+    static std::vector<i32> cache;
+    if (m->id >= cache.size())
+        cache.resize(usize(m->id) + 4096, -1);
+    i32& f = cache[m->id];
+    if (f >= 0)
+        return f;
+    const SymbolTable& sym = vm.Sym();
+    std::string_view name = sym.Str(m->name);
+    f = (m->access & 0xffff) | (name == "<init>" ? IsConstructorFlag : IsMethodFlag);
+    Blob ann = m->info ? m->info->Extras().annotations : Blob{};
+    const ClassFile* cf = m->owner->file;
+    if (HasAnnotation(sym, cf, ann, "Ljdk/internal/reflect/CallerSensitive;"))
+        f |= CallerSensitiveFlag;
+    if (HasAnnotation(sym, cf, ann, "Ljdk/internal/vm/annotation/Hidden;") ||
+        HasAnnotation(sym, cf, ann, "Ljava/lang/invoke/LambdaForm$Hidden;") ||
+        sym.Str(m->owner->name).find("$$Lambda") != std::string_view::npos)
+        f |= HiddenMemberFlag;
+    return f;
+}
+
+// A walk in progress: the frames below the walker, and how far its batches have reached.
+struct StackWalk {
+    std::vector<std::pair<JMethod*, u32>> frames;
+    usize next = 0;
+};
+thread_local std::vector<StackWalk*> t_walks;
+
+Object* NewResolvedMethodName(VmThread& t, JMethod* m) {
+    Vm& vm = V(t);
+    RClass* c = vm.Class("java/lang/invoke/ResolvedMethodName");
+    if (!vm.Initialize(t, c))
+        return nullptr;
+    RootScope roots(t);
+    Object* mirror = roots(vm.Mirror(t, vm.Class(m->owner)));
+    Object* r = vm.New(t, c);
+    if (r)
+        r->At<Object*>(Off(t, "java/lang/invoke/ResolvedMethodName", "vmholder")) = mirror;
+    return r;
+}
+
+// Fills frame objects from the walk's next frames into frames[start..], at most count of them; returns how many.
+i32 FillFrames(VmThread& t, i32 mode, StackWalk& w, i32 start, i32 count, Array* frames) {
+    Vm& vm = V(t);
+    RootScope roots(t);
+    roots(frames);
+    i32 filled = 0;
+    count = std::min(count, frames->length - start);
+    while (filled < count && w.next < w.frames.size()) {
+        auto [m, bci] = w.frames[w.next++];
+        i32 flags = FrameFlags(vm, m);
+        if (!(mode & ShowHiddenFrames) && (flags & HiddenMemberFlag))
+            continue;
+        i32 index = start + filled++;
+        Object* f = frames->Elements<Object*>()[index];
+        if (!f) {
+            // A buffer of Class objects.
+            frames->Elements<Object*>()[index] = vm.Mirror(t, vm.Class(m->owner));
+            continue;
+        }
+        roots(f);
+        constexpr std::string_view C = "java/lang/ClassFrameInfo", S = "java/lang/StackFrameInfo";
+        f->At<i32>(Off(t, C, "flags")) |= flags;
+        if (mode & ClassInfoOnly) {
+            f->At<Object*>(Off(t, C, "classOrMemberName")) = vm.Mirror(t, vm.Class(m->owner));
+            continue;
+        }
+        Object* member = NewResolvedMethodName(t, m);
+        if (!member)
+            return -1;
+        f->At<Object*>(Off(t, C, "classOrMemberName")) = member;
+        f->At<i32>(Off(t, S, "bci")) = m->IsNative() ? -1 : i32(bci);
+        Object* name = vm.Intern(t, Str(t, vm.Sym().Str(m->name)));
+        f->At<Object*>(Off(t, S, "name")) = name;
+        Object* type = Str(t, vm.Sym().Str(m->desc));
+        f->At<Object*>(Off(t, S, "type")) = type;
+        if (mode & FillLiveStackFrames) {
+            // Rift keeps no slot maps for a frame's locals and operands: a live frame shows none.
+            constexpr std::string_view L = "java/lang/LiveStackFrameInfo";
+            for (const char* field : {"monitors", "locals", "operands"}) {
+                Object* empty = vm.NewArray(t, vm.wk.objectArray, 0);
+                f->At<Object*>(Off(t, L, field)) = empty;
+            }
+        }
+        if (t.exception)
+            return -1;
+    }
+    return filled;
+}
+
+// AbstractStackWalker.callStackWalk(mode, skip, contScope, continuation, batchSize, startIndex, frames): fills the
+// first batch with the frames below the walker, then hands them to doStackWalk, during which fetchStackFrames
+// continues the walk.
+u64 CallStackWalk(VmThread& t, const u64* a) {
+    Vm& vm = V(t);
+    Object* self = ArgRef(a, 0);
+    i32 mode = ArgInt(a, 1), skip = ArgInt(a, 2), batch = ArgInt(a, 5), start = ArgInt(a, 6);
+    auto* frames = static_cast<Array*>(ArgRef(a, 7));
+    RootScope roots(t);
+    roots(self);
+    roots(frames);
+    StackWalk w;
+    w.frames = VirtualFrames(t.top);
+    const SymbolTable& sym = vm.Sym();
+    auto walkerFrame = [&](JMethod* m) {
+        std::string_view n = sym.Str(m->owner->name);
+        if (n == "java/lang/StackWalker" || n == "java/lang/StackStreamFactory$AbstractStackWalker")
+            return true;
+        return m->owner->super && sym.Str(m->owner->super->name) == "java/lang/StackStreamFactory$AbstractStackWalker";
+    };
+    while (w.next < w.frames.size() && walkerFrame(w.frames[w.next].first))
+        ++w.next;
+    w.next = std::min(w.frames.size(), w.next + usize(std::max(skip, 0)));
+    i32 filled = 0;
+    if (w.next < w.frames.size()) {
+        filled = FillFrames(t, mode, w, start, batch, frames);
+        if (filled < 0)
+            return 0;
+        if (filled < 1)
+            return Throw(t, "java/lang/InternalError", "stack walk: decode failed");
+    }
+    t_walks.push_back(&w);
+    u64 args[] = {Ret(self), u64(reinterpret_cast<intptr_t>(&w)), u64(i64(skip)), u64(i64(filled)), u64(i64(start)),
+                  u64(i64(start + filled))};
+    u64 r = vm.Call(t,
+                    vm.Method("java/lang/StackStreamFactory$AbstractStackWalker", "doStackWalk",
+                              "(JIIII)Ljava/lang/Object;"),
+                    args, 6);
+    t_walks.pop_back();
+    return t.exception ? 0 : r;
+}
+
+// fetchStackFrames(mode, anchor, lastBatchFrameCount, batchSize, startIndex, frames): the next batch; returns the
+// end index, the start index once the stack is exhausted.
+u64 FetchStackFrames(VmThread& t, const u64* a) {
+    i32 mode = ArgInt(a, 1);
+    auto* w = reinterpret_cast<StackWalk*>(a[2]);
+    i32 batch = ArgInt(a, 4), start = ArgInt(a, 5);
+    auto* frames = static_cast<Array*>(ArgRef(a, 6));
+    if (std::find(t_walks.begin(), t_walks.end(), w) == t_walks.end())
+        return Throw(t, "java/lang/InternalError", "doStackWalk: corrupted buffers on stack");
+    i32 filled = FillFrames(t, mode, *w, start, batch, frames);
+    return filled < 0 ? 0 : RetInt(start + filled);
+}
+
+// StackFrameInfo.expandStackFrameInfo: the walk fills in the name and type up front.
+u64 ExpandStackFrameInfo(VmThread&, const u64*) { return 0; }
+
+// StackTraceElement.initStackTraceElement(element, frame): the element for a StackFrameInfo, whose method is found
+// again by its class, name and descriptor.
 u64 InitStackTraceElement(VmThread& t, const u64* a) {
+    Vm& vm = V(t);
+    Object* ste = ArgRef(a, 0);
     Object* sfi = ArgRef(a, 1);
-    (void)sfi;
-    (void)a;
-    (void)t;
-    return 0;
+    constexpr std::string_view S = "java/lang/StackFrameInfo";
+    Object* member = sfi->At<Object*>(Off(t, "java/lang/ClassFrameInfo", "classOrMemberName"));
+    Object* mirror = member && member->klass->Name() == "java/lang/invoke/ResolvedMethodName"
+                         ? member->At<Object*>(Off(t, "java/lang/invoke/ResolvedMethodName", "vmholder"))
+                         : member;
+    Object* nameObj = sfi->At<Object*>(Off(t, S, "name"));
+    Object* typeObj = sfi->At<Object*>(Off(t, S, "type"));
+    if (!mirror || !nameObj || !typeObj)
+        return Throw(t, "java/lang/InternalError", "stack frame without a method");
+    std::string desc = typeObj->klass->Name() == "java/lang/String"
+                           ? Utf8(t, typeObj)
+                           : Utf8(t, reinterpret_cast<Object*>(vm.Call(
+                                         t, vm.Method("java/lang/invoke/MethodType", "toMethodDescriptorString",
+                                                      "()Ljava/lang/String;"),
+                                         {Ret(typeObj)})));
+    std::string name = Utf8(t, nameObj);
+    RClass* c = vm.FromMirror(mirror);
+    for (JMethod& m : c->jc->methods)
+        if (vm.Sym().Str(m.name) == name && vm.Sym().Str(m.desc) == desc) {
+            InitElement(t, ste, &m, u32(sfi->At<i32>(Off(t, S, "bci"))));
+            return 0;
+        }
+    return Throw(t, "java/lang/InternalError", "stack frame method not found: " + name + desc);
 }
 
 u64 PerfCreateLong(VmThread& t, const u64*) {
@@ -661,6 +1045,7 @@ void RegisterLangNatives(Natives& n) {
     n.Register("java/lang/Thread", "getNextThreadIdOffset", "()J", NextThreadIdOffset);
     n.Register("java/lang/Thread", "getThreads", "()[Ljava/lang/Thread;", GetThreads);
     n.Register("java/lang/Thread", "dumpThreads", "([Ljava/lang/Thread;)[[Ljava/lang/StackTraceElement;", DumpThreads);
+    n.Register("java/lang/Thread", "getStackTrace0", "()[Ljava/lang/StackTraceElement;", GetStackTrace0);
 
     n.Register("java/lang/Throwable", "fillInStackTrace", "(I)Ljava/lang/Throwable;", FillInStackTrace);
     n.Register("java/lang/StackTraceElement", "initStackTraceElements",
@@ -739,6 +1124,13 @@ void RegisterLangNatives(Natives& n) {
     n.Register("java/lang/ref/Reference", "get0", "()Ljava/lang/Object;", Get0);
     n.Register("java/lang/ref/Finalizer", "reportComplete", "(Ljava/lang/Object;)V", Noop);
     n.Register("java/lang/StackTraceElement", "initStackTraceElement", "", InitStackTraceElement);
+    constexpr std::string_view W = "java/lang/StackStreamFactory$AbstractStackWalker";
+    n.Register(W, "callStackWalk", "", CallStackWalk);
+    n.Register(W, "fetchStackFrames", "", FetchStackFrames);
+    n.Register(W, "setContinuation", "", Noop);
+    n.Register("java/lang/StackStreamFactory", "checkStackWalkModes", "()Z",
+               [](VmThread&, const u64*) -> u64 { return 1; });
+    n.Register("java/lang/StackFrameInfo", "expandStackFrameInfo", "()V", ExpandStackFrameInfo);
     n.Register("java/lang/NullPointerException", "getExtendedNPEMessage", "()Ljava/lang/String;", ExtendedNpeMessage);
     n.Register("jdk/internal/misc/CDS", "needsClassInitBarrier0", "(Ljava/lang/Class;)Z", False);
     n.Register("jdk/internal/misc/CDS", "isDumpingClassList0", "()Z", False);

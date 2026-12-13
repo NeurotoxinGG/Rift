@@ -1,4 +1,4 @@
-#include "Rift/Runtime/NativeSupport.h"
+#include "Rift/Lib/Natives/Support.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN

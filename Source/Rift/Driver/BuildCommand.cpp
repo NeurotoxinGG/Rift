@@ -277,8 +277,99 @@ int Build(const Args& args) {
             if (usize slash = n.rfind('/'); slash != std::string::npos)
                 classesIn[n.substr(0, slash)].push_back(n);
         bool speciesDefined = false;
+        // Java methods Rift's natives and substitutions call, rooted once the caller is reachable: trigger owner and
+        // name, then the callee's owner, name and descriptor. An empty descriptor takes every overload, and the
+        // owner "*" every class declaring the name, for calls the native dispatches virtually.
+        static constexpr std::string_view NativeUpcalls[][5] = {
+            {"jdk/internal/foreign/abi/SharedUtils", "maybeCheckCaptureSegment", "jdk/internal/foreign/abi/LinkerOptions", "hasCapturedCallState", ""},
+            {"jdk/internal/foreign/abi/SharedUtils", "maybeCheckCaptureSegment", "jdk/internal/foreign/abi/LinkerOptions", "isCritical", ""},
+            {"jdk/internal/foreign/abi/SharedUtils", "maybeCheckCaptureSegment", "java/lang/invoke/MethodHandles", "filterArguments", ""},
+            {"jdk/internal/foreign/abi/SharedUtils", "maybeInsertAllocator", "java/lang/invoke/MethodHandles", "insertArguments", ""},
+            {"jdk/internal/foreign/abi/SharedUtils", "maybeInsertAllocator", "*", "returnLayout", "()Ljava/util/Optional;"},
+            {"jdk/internal/foreign/abi/SharedUtils", "maybeInsertAllocator", "*", "argumentLayouts", "()Ljava/util/List;"},
+            {"jdk/internal/foreign/abi/SharedUtils", "maybeInsertAllocator", "*", "targetLayout", "()Ljava/util/Optional;"},
+            {"jdk/internal/foreign/abi/SharedUtils", "maybeInsertAllocator", "*", "byteSize", "()J"},
+            {"jdk/internal/foreign/abi/SharedUtils", "maybeInsertAllocator", "*", "byteAlignment", "()J"},
+            {"jdk/internal/foreign/abi/SharedUtils", "maybeInsertAllocator", "java/util/Optional", "isEmpty", ""},
+            {"jdk/internal/foreign/abi/SharedUtils", "maybeInsertAllocator", "java/util/Optional", "get", ""},
+            {"jdk/internal/foreign/abi/SharedUtils", "maybeInsertAllocator", "jdk/internal/foreign/Utils", "longToAddress", "(JJJ)Ljava/lang/foreign/MemorySegment;"},
+            {"java/lang/invoke/MethodHandle", "bindTo", "java/lang/invoke/MethodType", "leadingReferenceParameter", ""},
+            {"java/lang/invoke/MethodHandle", "bindTo", "java/lang/Class", "cast", ""},
+            {"java/lang/invoke/MethodHandle", "bindTo", "*", "bindArgumentL", "(ILjava/lang/Object;)Ljava/lang/invoke/BoundMethodHandle;"},
+            {"java/lang/invoke/IndirectVarHandle", "<init>", "java/lang/invoke/VarHandle$AccessMode", "valueFromMethodName", ""},
+            {"java/lang/invoke/IndirectVarHandle", "<init>", "*", "toMethodHandle", "(Ljava/lang/invoke/VarHandle$AccessMode;)Ljava/lang/invoke/MethodHandle;"},
+            {"java/lang/ClassLoader", "defineClass0", "java/lang/invoke/MethodHandleNatives", "linkMethodHandleConstant", ""},
+            {"java/lang/ClassLoader", "defineClass0", "java/lang/invoke/MethodHandleNatives", "linkDynamicConstant", ""},
+            {"java/lang/ClassLoader", "defineClass0", "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;"},
+            {"java/lang/ClassLoader", "defineClass0", "java/lang/Long", "valueOf", "(J)Ljava/lang/Long;"},
+            {"java/lang/ClassLoader", "defineClass0", "java/lang/Float", "valueOf", "(F)Ljava/lang/Float;"},
+            {"java/lang/ClassLoader", "defineClass0", "java/lang/Double", "valueOf", "(D)Ljava/lang/Double;"},
+            {"java/lang/ClassLoader", "defineClass0", "java/lang/invoke/MethodType", "fromMethodDescriptorString", ""},
+            {"java/lang/StackStreamFactory$AbstractStackWalker", "callStackWalk", "java/lang/StackStreamFactory$AbstractStackWalker", "doStackWalk", ""},
+            {"java/lang/Thread", "getStackTrace0", "java/lang/StackTraceElement", "of", "(Ljava/lang/Object;I)[Ljava/lang/StackTraceElement;"},
+            {"java/lang/reflect/Executable", "getParameters0", "java/lang/reflect/Parameter", "<init>", ""},
+            {"jdk/internal/vm/ThreadSnapshot", "create", "*", "getName", "()Ljava/lang/String;"},
+            {"jdk/internal/vm/ThreadSnapshot", "create", "java/lang/Thread", "getStackTrace", "()[Ljava/lang/StackTraceElement;"},
+            {"jdk/internal/vm/VMSupport", "initAgentProperties", "java/util/Properties", "setProperty", ""},
+            {"sun/nio/ch/FileDispatcherImpl", "setDirect0", "*", "toString", "()Ljava/lang/String;"},
+            {"sun/net/spi/DefaultProxySelector", "getSystemProxies", "java/net/InetSocketAddress", "createUnresolved", ""},
+            {"sun/net/spi/DefaultProxySelector", "getSystemProxies", "java/net/Proxy", "<init>", "(Ljava/net/Proxy$Type;Ljava/net/SocketAddress;)V"},
+            {"sun/management/MemoryImpl", "getMemoryPools0", "sun/management/ManagementFactoryHelper", "createMemoryPool", ""},
+            {"sun/management/MemoryImpl", "getMemoryPools0", "sun/management/ManagementFactoryHelper", "createMemoryManager", ""},
+            {"sun/management/MemoryImpl", "getMemoryPools0", "sun/management/ManagementFactoryHelper", "createGarbageCollector", ""},
+            {"sun/management/MemoryImpl", "getMemoryManagers0", "sun/management/ManagementFactoryHelper", "createMemoryPool", ""},
+            {"sun/management/MemoryImpl", "getMemoryManagers0", "sun/management/ManagementFactoryHelper", "createMemoryManager", ""},
+            {"sun/management/MemoryImpl", "getMemoryManagers0", "sun/management/ManagementFactoryHelper", "createGarbageCollector", ""},
+            {"sun/management/MemoryImpl", "getMemoryUsage0", "java/lang/management/MemoryUsage", "<init>", "(JJJJ)V"},
+            {"sun/management/MemoryPoolImpl", "getUsage0", "java/lang/management/MemoryUsage", "<init>", "(JJJJ)V"},
+            {"sun/management/ThreadImpl", "getThreadInfo1", "java/lang/management/ThreadInfo", "<init>", ""},
+            {"sun/management/ThreadImpl", "getThreadInfo1", "java/lang/StackTraceElement", "of", "(Ljava/lang/Object;I)[Ljava/lang/StackTraceElement;"},
+            {"sun/management/ThreadImpl", "dumpThreads0", "java/lang/management/ThreadInfo", "<init>", ""},
+            {"sun/management/ThreadImpl", "dumpThreads0", "java/lang/StackTraceElement", "of", "(Ljava/lang/Object;I)[Ljava/lang/StackTraceElement;"},
+            {"java/lang/Class", "forName0", "*", "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;"},
+            {"sun/security/mscapi/CKeyStore", "loadKeysOrCertificateChains", "sun/security/mscapi/CKeyStore", "generateCertificate", ""},
+            {"sun/security/mscapi/CKeyStore", "loadKeysOrCertificateChains", "sun/security/mscapi/CKeyStore", "generateCertificateChain", ""},
+            {"sun/security/mscapi/CKeyStore", "loadKeysOrCertificateChains", "sun/security/mscapi/CKeyStore", "generateKeyAndCertificateChain", ""},
+            {"sun/security/mscapi/CKeyStore", "loadKeysOrCertificateChains", "java/util/ArrayList", "<init>", "()V"},
+            {"sun/security/mscapi/CKeyStore", "storePrivateKey", "sun/security/mscapi/CPrivateKey", "of", "(Ljava/lang/String;JJI)Lsun/security/mscapi/CPrivateKey;"},
+            {"sun/security/mscapi/CSignature", "importPublicKey", "sun/security/mscapi/CPublicKey", "of", "(Ljava/lang/String;JJI)Lsun/security/mscapi/CPublicKey;"},
+            {"sun/security/mscapi/CSignature", "importECPublicKey", "sun/security/mscapi/CPublicKey", "of", "(Ljava/lang/String;JJI)Lsun/security/mscapi/CPublicKey;"},
+            {"sun/security/mscapi/CKeyPairGenerator$RSA", "generateCKeyPair", "sun/security/mscapi/CKeyPair", "<init>", ""},
+        };
+        std::vector<bool> upcallsRooted(std::size(NativeUpcalls));
         for (bool more = !std::getenv("RIFT_NO_NAMED_ROOTS"); more;) {
             more = false;
+            {
+                std::unordered_set<std::string> reached;
+                for (const auto& m : pta.Methods())
+                    reached.insert(std::string(symbols.Str(m->method->owner->name)) + "." +
+                                   std::string(symbols.Str(m->method->name)));
+                for (JMethod* m : pta.ReachedNatives())
+                    reached.insert(std::string(symbols.Str(m->owner->name)) + "." + std::string(symbols.Str(m->name)));
+                for (usize i = 0; i < std::size(NativeUpcalls); ++i) {
+                    const auto& u = NativeUpcalls[i];
+                    if (upcallsRooted[i] || !reached.contains(std::string(u[0]) + "." + std::string(u[1])))
+                        continue;
+                    upcallsRooted[i] = true;
+                    auto rootIn = [&](JClass* c) {
+                        for (JMethod& m : c->methods)
+                            if (m.info && m.info->code && symbols.Str(m.name) == u[3] &&
+                                (u[4].empty() || symbols.Str(m.desc) == u[4])) {
+                                if (std::getenv("RIFT_ROOT_TRACE"))
+                                    std::fprintf(stderr, "[root] upcall %s.%s\n", symbols.Str(c->name).data(), u[3].data());
+                                pta.AddRoot(&m), more = true;
+                            }
+                    };
+                    if (u[2] == "*") {
+                        std::vector<JClass*> all(universe.Classes().begin(), universe.Classes().end());
+                        for (JClass* c : all)
+                            if (!c->IsArray())
+                                rootIn(c);
+                    } else if (JClass* c = universe.Lookup(u[2])) {
+                        rootIn(c);
+                    }
+                }
+            }
             // Bound method handles find their species classes by name; the build defines them, since the class
             // library would spin them at run time.
             if (!speciesDefined)
@@ -553,7 +644,11 @@ int Build(const Args& args) {
                     // And those the runtime calls while it runs handles.
                     std::unordered_set<std::string_view> names{"fromMethodDescriptorString", "toMethodDescriptorString",
                                                                "asType", "newWrongMethodTypeException",
-                                                               "transformHelper", "methodType"};
+                                                               "transformHelper", "methodType",
+                                                               // LambdaForm builds these names from type characters.
+                                                               "identity_L", "identity_I", "identity_J", "identity_F",
+                                                               "identity_D", "identity_V", "zero_L", "zero_I", "zero_J",
+                                                               "zero_F", "zero_D", "zero_V"};
                     for (const auto& m : pta.Methods()) {
                         std::string_view owner = symbols.Str(m->method->owner->name);
                         usize slash = owner.rfind('/');
@@ -741,7 +836,16 @@ int Build(const Args& args) {
                     }
                     more |= addProxy(list);
                 }
-            for (JClass* k : pta.Instantiated()) {
+            // A memory segment handle keeps its accessors in the VarHandleSegmentAs class its form names.
+            std::vector<JClass*> handleClasses(pta.Instantiated().begin(), pta.Instantiated().end());
+            if (std::any_of(handleClasses.begin(), handleClasses.end(), [&](JClass* k) {
+                    return symbols.Str(k->name) == "java/lang/invoke/SegmentVarHandle";
+                }))
+                for (const std::string& n : classesIn["java/lang/invoke"])
+                    if (n.starts_with("java/lang/invoke/VarHandleSegmentAs"))
+                        if (JClass* c = universe.Lookup(n))
+                            handleClasses.push_back(c);
+            for (JClass* k : handleClasses) {
                 std::string_view n = symbols.Str(k->name);
                 if (!n.starts_with("java/lang/invoke/VarHandle"))
                     continue;

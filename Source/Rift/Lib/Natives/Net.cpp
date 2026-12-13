@@ -1,8 +1,12 @@
-#include "Rift/Runtime/NativeSupport.h"
+#include "Rift/Lib/Natives/Support.h"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
+#include <icmpapi.h>
+#include <afunix.h>
+#include <mstcpip.h>
+#include <mswsock.h>
 
 #include <mutex>
 #include <unordered_map>
@@ -129,8 +133,6 @@ u64 HostByAddr(VmThread& t, const u64* a) {
         return Throw(t, "java/net/UnknownHostException", {});
     return Ret(Str(t, host));
 }
-
-u64 NotReachable(VmThread&, const u64*) { return 0; }
 
 // InetAddress.getAddress is overridden by Inet4Address and Inet6Address; the base version returns null.
 JMethod* AddressGetter(Vm& vm, Object* inet) {
@@ -836,6 +838,787 @@ u64 IfMac(VmThread& t, const u64* a) {
     return Ret(arr);
 }
 
+// UDP: sun.nio.ch.DatagramChannelImpl and DatagramDispatcher, as the JDK's Windows natives behave.
+
+u64 PortUnreachable(VmThread& t) { return Throw(t, "java/net/PortUnreachableException"); }
+
+// receive0(fd, buffer, length, senderAddress, connected): a datagram, and who sent it into the native
+// sockaddr at senderAddress. A datagram longer than the buffer is cut short, as the specification allows.
+u64 DgReceive(VmThread& t, const u64* a) {
+    SOCKET s = SockOf(t, ArgRef(a, 0));
+    auto* buf = reinterpret_cast<char*>(a[1]);
+    i32 len = ArgInt(a, 2);
+    auto* sender = reinterpret_cast<sockaddr*>(a[3]);
+    bool connected = a[4] & 1;
+    for (;;) {
+        int salen = sizeof(sockaddr_in6), n, err = 0;
+        {
+            Blocking b(V(t).Lock());
+            n = recvfrom(s, buf, len, 0, sender, &salen);
+            if (n == SOCKET_ERROR)
+                err = WSAGetLastError();
+        }
+        if (n != SOCKET_ERROR)
+            return RetInt(n);
+        if (err == WSAEMSGSIZE)
+            return RetInt(len);
+        if (err == WSAECONNRESET) {
+            if (!connected)
+                continue;
+            return PortUnreachable(t);
+        }
+        if (err == WSAEWOULDBLOCK)
+            return RetInt(IosUnavailable);
+        return ThrowSocket(t, err, "recvfrom");
+    }
+}
+
+// send0(fd, buffer, length, targetAddress, targetAddressLength).
+u64 DgSend(VmThread& t, const u64* a) {
+    SOCKET s = SockOf(t, ArgRef(a, 0));
+    int n, err = 0;
+    {
+        Blocking b(V(t).Lock());
+        n = sendto(s, reinterpret_cast<const char*>(a[1]), ArgInt(a, 2), 0, reinterpret_cast<const sockaddr*>(a[3]),
+                   ArgInt(a, 4));
+        if (n == SOCKET_ERROR)
+            err = WSAGetLastError();
+    }
+    if (n != SOCKET_ERROR)
+        return RetInt(n);
+    if (err == WSAEWOULDBLOCK)
+        return RetInt(IosUnavailable);
+    if (err == WSAECONNRESET)
+        return PortUnreachable(t);
+    return ThrowSocket(t, err, "sendto");
+}
+
+// disconnect0(fd, isIPv6): connecting to the null address dissolves the association.
+u64 DgDisconnect(VmThread& t, const u64* a) {
+    SOCKET s = SockOf(t, ArgRef(a, 0));
+    sockaddr_in6 sa{};
+    if (connect(s, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa)) == SOCKET_ERROR)
+        return ThrowSocket(t, WSAGetLastError(), "connect");
+    // An unconnected socket must not see port unreachable reports for its old peer.
+    BOOL enable = FALSE;
+    DWORD returned = 0;
+    WSAIoctl(s, SIO_UDP_CONNRESET, &enable, sizeof(enable), nullptr, 0, &returned, nullptr, nullptr);
+    return 0;
+}
+
+u64 DgRead(VmThread& t, const u64* a) {
+    SOCKET s = SockOf(t, ArgRef(a, 0));
+    int n, err = 0;
+    {
+        Blocking b(V(t).Lock());
+        n = recv(s, reinterpret_cast<char*>(a[1]), ArgInt(a, 2), 0);
+        if (n == SOCKET_ERROR)
+            err = WSAGetLastError();
+    }
+    if (n != SOCKET_ERROR)
+        return RetInt(n);
+    if (err == WSAEMSGSIZE)
+        return RetInt(ArgInt(a, 2));
+    if (err == WSAEWOULDBLOCK)
+        return RetInt(IosUnavailable);
+    if (err == WSAECONNRESET)
+        return PortUnreachable(t);
+    return Throw(t, "java/io/IOException", "WSARecv failed");
+}
+
+u64 DgWrite(VmThread& t, const u64* a) {
+    SOCKET s = SockOf(t, ArgRef(a, 0));
+    int n, err = 0;
+    {
+        Blocking b(V(t).Lock());
+        n = send(s, reinterpret_cast<const char*>(a[1]), ArgInt(a, 2), 0);
+        if (n == SOCKET_ERROR)
+            err = WSAGetLastError();
+    }
+    if (n != SOCKET_ERROR)
+        return RetInt(n);
+    if (err == WSAEWOULDBLOCK)
+        return RetInt(IosUnavailable);
+    if (err == WSAECONNRESET)
+        return PortUnreachable(t);
+    return Throw(t, "java/io/IOException", "WSASend failed");
+}
+
+u64 DgReadv(VmThread& t, const u64* a) {
+    SOCKET s = SockOf(t, ArgRef(a, 0));
+    auto bufs = Buffers(a[1], ArgInt(a, 2));
+    DWORD got = 0, flags = 0;
+    int r, err = 0;
+    {
+        Blocking b(V(t).Lock());
+        r = WSARecv(s, bufs.data(), DWORD(bufs.size()), &got, &flags, nullptr, nullptr);
+        if (r != 0)
+            err = WSAGetLastError();
+    }
+    if (r == 0 || err == WSAEMSGSIZE)
+        return RetLong(i64(got));
+    if (err == WSAEWOULDBLOCK)
+        return RetLong(IosUnavailable);
+    if (err == WSAECONNRESET)
+        return PortUnreachable(t);
+    return Throw(t, "java/io/IOException", "WSARecv failed");
+}
+
+u64 DgWritev(VmThread& t, const u64* a) {
+    SOCKET s = SockOf(t, ArgRef(a, 0));
+    auto bufs = Buffers(a[1], ArgInt(a, 2));
+    DWORD sent = 0;
+    int r, err = 0;
+    {
+        Blocking b(V(t).Lock());
+        r = WSASend(s, bufs.data(), DWORD(bufs.size()), &sent, 0, nullptr, nullptr);
+        if (r != 0)
+            err = WSAGetLastError();
+    }
+    if (r == 0)
+        return RetLong(i64(sent));
+    if (err == WSAEWOULDBLOCK)
+        return RetLong(IosUnavailable);
+    if (err == WSAECONNRESET)
+        return PortUnreachable(t);
+    return Throw(t, "java/io/IOException", "WSASend failed");
+}
+
+// sun.nio.ch.NativeSocketAddress: the layout of Winsock's socket addresses.
+template <i32 V> u64 IntConstant(VmThread&, const u64*) { return RetInt(V); }
+
+// Multicast: sun.nio.ch.Net group membership and interfaces. IPv4 addresses arrive as ints in host order.
+
+u64 SockOptResult(VmThread& t, int r, bool unavailableOnNoOpt) {
+    if (r != SOCKET_ERROR)
+        return 0;
+    int err = WSAGetLastError();
+    if (unavailableOnNoOpt && err == WSAENOPROTOOPT)
+        return RetInt(IosUnavailable);
+    return ThrowSocket(t, err, "setsockopt");
+}
+
+u64 JoinOrDrop4(VmThread& t, const u64* a) {
+    bool join = a[0] & 1;
+    SOCKET s = SockOf(t, ArgRef(a, 1));
+    u32 group = u32(ArgInt(a, 2)), interf = u32(ArgInt(a, 3)), source = u32(ArgInt(a, 4));
+    int r;
+    if (!source) {
+        ip_mreq m{};
+        m.imr_multiaddr.s_addr = htonl(group);
+        m.imr_interface.s_addr = htonl(interf);
+        r = setsockopt(s, IPPROTO_IP, join ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP, reinterpret_cast<const char*>(&m),
+                       sizeof(m));
+    } else {
+        ip_mreq_source m{};
+        m.imr_multiaddr.s_addr = htonl(group);
+        m.imr_sourceaddr.s_addr = htonl(source);
+        m.imr_interface.s_addr = htonl(interf);
+        r = setsockopt(s, IPPROTO_IP, join ? IP_ADD_SOURCE_MEMBERSHIP : IP_DROP_SOURCE_MEMBERSHIP,
+                       reinterpret_cast<const char*>(&m), sizeof(m));
+    }
+    return SockOptResult(t, r, join);
+}
+
+u64 BlockOrUnblock4(VmThread& t, const u64* a) {
+    bool block = a[0] & 1;
+    SOCKET s = SockOf(t, ArgRef(a, 1));
+    ip_mreq_source m{};
+    m.imr_multiaddr.s_addr = htonl(u32(ArgInt(a, 2)));
+    m.imr_interface.s_addr = htonl(u32(ArgInt(a, 3)));
+    m.imr_sourceaddr.s_addr = htonl(u32(ArgInt(a, 4)));
+    int r = setsockopt(s, IPPROTO_IP, block ? IP_BLOCK_SOURCE : IP_UNBLOCK_SOURCE, reinterpret_cast<const char*>(&m),
+                       sizeof(m));
+    return SockOptResult(t, r, block);
+}
+
+// A group_source_req for an IPv6 group and source, on the interface with the given index.
+group_source_req SourceRequest(Array* group, i32 index, Array* source) {
+    group_source_req req{};
+    req.gsr_interface = ULONG(index);
+    auto& g = reinterpret_cast<sockaddr_in6&>(req.gsr_group);
+    g.sin6_family = AF_INET6;
+    std::memcpy(&g.sin6_addr, group->Data(), 16);
+    auto& src = reinterpret_cast<sockaddr_in6&>(req.gsr_source);
+    src.sin6_family = AF_INET6;
+    std::memcpy(&src.sin6_addr, source->Data(), 16);
+    return req;
+}
+
+u64 JoinOrDrop6(VmThread& t, const u64* a) {
+    bool join = a[0] & 1;
+    SOCKET s = SockOf(t, ArgRef(a, 1));
+    auto* group = static_cast<Array*>(ArgRef(a, 2));
+    i32 index = ArgInt(a, 3);
+    auto* source = static_cast<Array*>(ArgRef(a, 4));
+    int r;
+    if (!source) {
+        ipv6_mreq m{};
+        std::memcpy(&m.ipv6mr_multiaddr, group->Data(), 16);
+        m.ipv6mr_interface = ULONG(index);
+        r = setsockopt(s, IPPROTO_IPV6, join ? IPV6_ADD_MEMBERSHIP : IPV6_DROP_MEMBERSHIP,
+                       reinterpret_cast<const char*>(&m), sizeof(m));
+    } else {
+        group_source_req req = SourceRequest(group, index, source);
+        r = setsockopt(s, IPPROTO_IPV6, join ? MCAST_JOIN_SOURCE_GROUP : MCAST_LEAVE_SOURCE_GROUP,
+                       reinterpret_cast<const char*>(&req), sizeof(req));
+    }
+    return SockOptResult(t, r, join);
+}
+
+u64 BlockOrUnblock6(VmThread& t, const u64* a) {
+    bool block = a[0] & 1;
+    SOCKET s = SockOf(t, ArgRef(a, 1));
+    group_source_req req =
+        SourceRequest(static_cast<Array*>(ArgRef(a, 2)), ArgInt(a, 3), static_cast<Array*>(ArgRef(a, 4)));
+    int r = setsockopt(s, IPPROTO_IPV6, block ? MCAST_BLOCK_SOURCE : MCAST_UNBLOCK_SOURCE,
+                       reinterpret_cast<const char*>(&req), sizeof(req));
+    return SockOptResult(t, r, block);
+}
+
+u64 SetInterface4(VmThread& t, const u64* a) {
+    in_addr in{};
+    in.s_addr = htonl(u32(ArgInt(a, 1)));
+    int r = setsockopt(SockOf(t, ArgRef(a, 0)), IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<const char*>(&in),
+                       sizeof(in));
+    return SockOptResult(t, r, false);
+}
+
+u64 GetInterface4(VmThread& t, const u64* a) {
+    in_addr in{};
+    int len = sizeof(in);
+    if (getsockopt(SockOf(t, ArgRef(a, 0)), IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<char*>(&in), &len) != 0)
+        return ThrowSocket(t, WSAGetLastError(), "getsockopt");
+    return RetInt(i32(ntohl(in.s_addr)));
+}
+
+u64 SetInterface6(VmThread& t, const u64* a) {
+    DWORD index = DWORD(ArgInt(a, 1));
+    int r = setsockopt(SockOf(t, ArgRef(a, 0)), IPPROTO_IPV6, IPV6_MULTICAST_IF, reinterpret_cast<const char*>(&index),
+                       sizeof(index));
+    return SockOptResult(t, r, false);
+}
+
+u64 GetInterface6(VmThread& t, const u64* a) {
+    DWORD index = 0;
+    int len = sizeof(index);
+    if (getsockopt(SockOf(t, ArgRef(a, 0)), IPPROTO_IPV6, IPV6_MULTICAST_IF, reinterpret_cast<char*>(&index), &len) !=
+        0)
+        return ThrowSocket(t, WSAGetLastError(), "getsockopt");
+    return RetInt(i32(index));
+}
+
+// InetAddress.isReachable: an ICMP echo, as the JDK does on Windows; where ICMP is not allowed, a TCP connection to the
+// echo port, which a refusal also proves the host is there to answer.
+bool TcpPing(const sockaddr* sa, int len, i32 timeoutMs) {
+    SOCKET s = socket(sa->sa_family, SOCK_STREAM, 0);
+    if (s == INVALID_SOCKET)
+        return false;
+    u_long nb = 1;
+    ioctlsocket(s, FIONBIO, &nb);
+    sockaddr_storage target{};
+    std::memcpy(&target, sa, usize(len));
+    reinterpret_cast<sockaddr_in&>(target).sin_port = htons(7);
+    bool reachable = false;
+    if (connect(s, reinterpret_cast<const sockaddr*>(&target), len) == 0) {
+        reachable = true;
+    } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+        WSAPOLLFD p{s, POLLOUT, 0};
+        if (WSAPoll(&p, 1, timeoutMs) > 0) {
+            int err = 0, elen = sizeof(err);
+            getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &elen);
+            reachable = err == 0 || err == WSAECONNREFUSED;
+        }
+    } else {
+        reachable = WSAGetLastError() == WSAECONNREFUSED;
+    }
+    closesocket(s);
+    return reachable;
+}
+
+u64 IsReachable4(VmThread& t, const u64* a) {
+    StartWinsock();
+    auto* addr = static_cast<Array*>(ArgRef(a, 1));
+    i32 timeout = ArgInt(a, 2);
+    auto* ifaddr = static_cast<Array*>(ArgRef(a, 3));
+    i32 ttl = ArgInt(a, 4);
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    std::memcpy(&sa.sin_addr, addr->Data(), 4);
+    HANDLE icmp = IcmpCreateFile();
+    if (icmp == INVALID_HANDLE_VALUE) {
+        Blocking b(V(t).Lock());
+        return TcpPing(reinterpret_cast<const sockaddr*>(&sa), sizeof(sa), timeout);
+    }
+    IP_OPTION_INFORMATION options{};
+    options.Ttl = UCHAR(ttl > 0 ? ttl : 128);
+    IPAddr source = 0;
+    if (ifaddr)
+        std::memcpy(&source, ifaddr->Data(), 4);
+    char payload[32] = "rift echo request";
+    std::vector<u8> reply(sizeof(ICMP_ECHO_REPLY) + sizeof(payload) + 8);
+    DWORD n;
+    {
+        Blocking b(V(t).Lock());
+        n = IcmpSendEcho2Ex(icmp, nullptr, nullptr, nullptr, source, sa.sin_addr.s_addr, payload, sizeof(payload),
+                            &options, reply.data(), DWORD(reply.size()), DWORD(std::max(timeout, 1)));
+    }
+    IcmpCloseHandle(icmp);
+    return n > 0 && reinterpret_cast<ICMP_ECHO_REPLY*>(reply.data())->Status == IP_SUCCESS;
+}
+
+u64 IsReachable6(VmThread& t, const u64* a) {
+    StartWinsock();
+    auto* addr = static_cast<Array*>(ArgRef(a, 1));
+    i32 scope = ArgInt(a, 2), timeout = ArgInt(a, 3);
+    auto* ifaddr = static_cast<Array*>(ArgRef(a, 4));
+    i32 ttl = ArgInt(a, 5), ifScope = ArgInt(a, 6);
+    sockaddr_in6 dst{};
+    dst.sin6_family = AF_INET6;
+    dst.sin6_scope_id = ULONG(scope);
+    std::memcpy(&dst.sin6_addr, addr->Data(), 16);
+    sockaddr_in6 src{};
+    src.sin6_family = AF_INET6;
+    src.sin6_scope_id = ULONG(ifScope);
+    if (ifaddr)
+        std::memcpy(&src.sin6_addr, ifaddr->Data(), 16);
+    HANDLE icmp = Icmp6CreateFile();
+    if (icmp == INVALID_HANDLE_VALUE) {
+        Blocking b(V(t).Lock());
+        return TcpPing(reinterpret_cast<const sockaddr*>(&dst), sizeof(dst), timeout);
+    }
+    IP_OPTION_INFORMATION options{};
+    options.Ttl = UCHAR(ttl > 0 ? ttl : 128);
+    char payload[32] = "rift echo request";
+    std::vector<u8> reply(sizeof(ICMPV6_ECHO_REPLY) + sizeof(payload) + 8);
+    DWORD n;
+    {
+        Blocking b(V(t).Lock());
+        n = Icmp6SendEcho2(icmp, nullptr, nullptr, nullptr, &src, &dst, payload, sizeof(payload), &options,
+                           reply.data(), DWORD(reply.size()), DWORD(std::max(timeout, 1)));
+    }
+    IcmpCloseHandle(icmp);
+    return n > 0 && reinterpret_cast<ICMPV6_ECHO_REPLY*>(reply.data())->Status == IP_SUCCESS;
+}
+
+// sun.nio.ch.UnixDomainSockets: AF_UNIX stream sockets, which Windows has had since Windows 10 1803.
+
+u64 UdsInit(VmThread&, const u64*) {
+    StartWinsock();
+    SOCKET s = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (s == INVALID_SOCKET)
+        return 0;
+    closesocket(s);
+    return 1;
+}
+
+u64 UdsSocket(VmThread& t, const u64*) {
+    StartWinsock();
+    SOCKET s = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (s == INVALID_SOCKET)
+        return ThrowSocket(t, WSAGetLastError(), "socket");
+    SetHandleInformation(reinterpret_cast<HANDLE>(s), HANDLE_FLAG_INHERIT, 0);
+    return RetInt(i32(u32(s)));
+}
+
+bool UdsAddress(VmThread& t, Array* path, sockaddr_un& sa, int& len) {
+    std::memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    usize n = path ? usize(path->length) : 0;
+    if (n >= sizeof(sa.sun_path)) {
+        Throw(t, "java/net/SocketException", "Unix domain path too long");
+        return false;
+    }
+    if (n)
+        std::memcpy(sa.sun_path, path->Data(), n);
+    len = int(offsetof(sockaddr_un, sun_path) + n + 1);
+    return true;
+}
+
+u64 UdsBind(VmThread& t, const u64* a) {
+    sockaddr_un sa;
+    int len;
+    if (!UdsAddress(t, static_cast<Array*>(ArgRef(a, 1)), sa, len))
+        return 0;
+    if (bind(SockOf(t, ArgRef(a, 0)), reinterpret_cast<const sockaddr*>(&sa), len) != 0)
+        return ThrowSocket(t, WSAGetLastError(), "bind");
+    return 0;
+}
+
+u64 UdsConnect(VmThread& t, const u64* a) {
+    sockaddr_un sa;
+    int len;
+    if (!UdsAddress(t, static_cast<Array*>(ArgRef(a, 1)), sa, len))
+        return 0;
+    int r, err = 0;
+    {
+        Blocking b(V(t).Lock());
+        r = connect(SockOf(t, ArgRef(a, 0)), reinterpret_cast<const sockaddr*>(&sa), len);
+        if (r != 0)
+            err = WSAGetLastError();
+    }
+    if (r == 0)
+        return RetInt(1);
+    if (err == WSAEWOULDBLOCK)
+        return RetInt(IosUnavailable);
+    return ThrowSocket(t, err, "connect");
+}
+
+Array* UdsPath(VmThread& t, const sockaddr_un& sa, int len) {
+    usize n = len > int(offsetof(sockaddr_un, sun_path)) ? strnlen(sa.sun_path, sizeof(sa.sun_path)) : 0;
+    Vm& vm = V(t);
+    auto* out = vm.NewArray(t, vm.wk.byteArray, i32(n));
+    if (out && n)
+        std::memcpy(out->Data(), sa.sun_path, n);
+    return out;
+}
+
+u64 UdsAccept(VmThread& t, const u64* a) {
+    SOCKET s = SockOf(t, ArgRef(a, 0));
+    Object* newfd = ArgRef(a, 1);
+    auto* isa = static_cast<Array*>(ArgRef(a, 2));
+    RootScope roots(t);
+    roots(newfd);
+    roots(isa);
+    sockaddr_un sa{};
+    int len = sizeof(sa), err = 0;
+    SOCKET c;
+    {
+        Blocking b(V(t).Lock());
+        c = accept(s, reinterpret_cast<sockaddr*>(&sa), &len);
+        if (c == INVALID_SOCKET)
+            err = WSAGetLastError();
+    }
+    if (c == INVALID_SOCKET) {
+        if (err == WSAEWOULDBLOCK)
+            return RetInt(IosUnavailable);
+        return ThrowSocket(t, err, "accept");
+    }
+    SetHandleInformation(reinterpret_cast<HANDLE>(c), HANDLE_FLAG_INHERIT, 0);
+    newfd->At<i32>(Off(t, "java/io/FileDescriptor", "fd")) = i32(u32(c));
+    Array* path = UdsPath(t, sa, len);
+    if (!path)
+        return 0;
+    isa->Elements<Object*>()[0] = path;
+    return RetInt(1);
+}
+
+u64 UdsLocalAddress(VmThread& t, const u64* a) {
+    sockaddr_un sa{};
+    int len = sizeof(sa);
+    if (getsockname(SockOf(t, ArgRef(a, 0)), reinterpret_cast<sockaddr*>(&sa), &len) != 0)
+        return ThrowSocket(t, WSAGetLastError(), "getsockname");
+    return Ret(UdsPath(t, sa, len));
+}
+
+// sun.nio.ch.WindowsSelectorImpl: select over the poll array, { int fd; short events; short revents; } entries.
+
+constexpr i32 SelectMax = 1024;
+
+u64 SubSelectorPoll0(VmThread& t, const u64* a) {
+    struct PollFd {
+        i32 fd;
+        i16 events;
+        i16 revents;
+    };
+    auto* fds = reinterpret_cast<PollFd*>(a[1]);
+    i32 n = std::min(ArgInt(a, 2), SelectMax);
+    auto* readOut = static_cast<Array*>(ArgRef(a, 3));
+    auto* writeOut = static_cast<Array*>(ArgRef(a, 4));
+    auto* exceptOut = static_cast<Array*>(ArgRef(a, 5));
+    i64 timeout = ArgLong(a, 6);
+    struct Set {
+        u_int count;
+        SOCKET fds[SelectMax];
+    };
+    auto r = std::make_unique<Set>(), w = std::make_unique<Set>(), e = std::make_unique<Set>();
+    r->count = w->count = e->count = 0;
+    for (i32 i = 0; i < n; ++i) {
+        SOCKET s = SOCKET(u32(fds[i].fd));
+        if (fds[i].events & POLLIN)
+            r->fds[r->count++] = s;
+        if (fds[i].events & (POLLOUT | POLLWRNORM))
+            w->fds[w->count++] = s;
+        e->fds[e->count++] = s;
+    }
+    timeval tv{}, *tvp = nullptr;
+    if (timeout >= 0) {
+        tv.tv_sec = long(timeout / 1000);
+        tv.tv_usec = long(timeout % 1000 * 1000);
+        tvp = &tv;
+    }
+    int rc, err = 0;
+    {
+        Blocking b(V(t).Lock());
+        rc = select(0, reinterpret_cast<fd_set*>(r.get()), reinterpret_cast<fd_set*>(w.get()),
+                    reinterpret_cast<fd_set*>(e.get()), tvp);
+        if (rc == SOCKET_ERROR)
+            err = WSAGetLastError();
+    }
+    if (rc == SOCKET_ERROR) {
+        // A socket closed under the selector: report it as having an exception, as the JDK does.
+        if (err != WSAENOTSOCK)
+            return Throw(t, "java/io/IOException", "Select failed");
+        r->count = w->count = e->count = 0;
+        for (i32 i = 0; i < n; ++i) {
+            fd_set one;
+            FD_ZERO(&one);
+            FD_SET(SOCKET(u32(fds[i].fd)), &one);
+            timeval zero{};
+            if (select(0, nullptr, nullptr, &one, &zero) == SOCKET_ERROR)
+                e->fds[e->count++] = SOCKET(u32(fds[i].fd));
+        }
+    }
+    auto copy = [](const Set& s, Array* out) {
+        i32* o = out->Elements<i32>();
+        o[0] = i32(s.count);
+        for (u_int i = 0; i < s.count && i32(i + 1) < out->length; ++i)
+            o[i + 1] = i32(u32(s.fds[i]));
+    };
+    copy(*r, readOut);
+    copy(*w, writeOut);
+    copy(*e, exceptOut);
+    return 0;
+}
+
+u64 SetWakeupSocket0(VmThread&, const u64* a) {
+    char b = 1;
+    send(SOCKET(u32(ArgInt(a, 1))), &b, 1, 0);
+    return 0;
+}
+
+u64 ResetWakeupSocket0(VmThread&, const u64* a) {
+    SOCKET s = SOCKET(u32(ArgInt(a, 1)));
+    u_long pending = 0;
+    ioctlsocket(s, FIONREAD, &pending);
+    char buf[16];
+    while (pending) {
+        int n = recv(s, buf, int(std::min<u_long>(pending, sizeof(buf))), 0);
+        if (n <= 0)
+            break;
+        pending -= u_long(n);
+    }
+    return 0;
+}
+
+// sun.nio.ch.Iocp: I/O completion ports, which the asynchronous channels and the watch service complete through.
+
+std::string Win32Text(DWORD err) {
+    char msg[512] = {};
+    FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, err, 0, msg, sizeof(msg), nullptr);
+    std::string text = msg;
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r' || text.back() == '.' || text.back() == ' '))
+        text.pop_back();
+    return text;
+}
+
+u64 ThrowIo(VmThread& t, std::string_view what, DWORD err = GetLastError()) {
+    std::string text = Win32Text(err);
+    return Throw(t, "java/io/IOException", text.empty() ? std::format("{} failed", what) : text);
+}
+
+u64 IocpCreate(VmThread& t, const u64* a) {
+    HANDLE port = CreateIoCompletionPort(reinterpret_cast<HANDLE>(a[0]), reinterpret_cast<HANDLE>(a[1]),
+                                         ULONG_PTR(u32(ArgInt(a, 2))), DWORD(ArgInt(a, 3)));
+    if (!port)
+        return ThrowIo(t, "CreateIoCompletionPort");
+    return RetLong(reinterpret_cast<i64>(port));
+}
+
+u64 IocpClose(VmThread&, const u64* a) {
+    CloseHandle(reinterpret_cast<HANDLE>(a[0]));
+    return 0;
+}
+
+u64 IocpGetStatus(VmThread& t, const u64* a) {
+    HANDLE port = reinterpret_cast<HANDLE>(a[0]);
+    Object* status = ArgRef(a, 1);
+    RootScope roots(t);
+    roots(status);
+    DWORD bytes = 0;
+    ULONG_PTR key = 0;
+    OVERLAPPED* ov = nullptr;
+    BOOL ok;
+    DWORD err;
+    {
+        Blocking b(V(t).Lock());
+        ok = GetQueuedCompletionStatus(port, &bytes, &key, &ov, INFINITE);
+        err = ok ? 0 : GetLastError();
+    }
+    if (!ok && !ov)
+        return ThrowIo(t, "GetQueuedCompletionStatus", err);
+    constexpr std::string_view S = "sun/nio/ch/Iocp$CompletionStatus";
+    status->At<i32>(Off(t, S, "error")) = i32(err);
+    status->At<i32>(Off(t, S, "bytesTransferred")) = i32(bytes);
+    status->At<i32>(Off(t, S, "completionKey")) = i32(key);
+    status->At<i64>(Off(t, S, "overlapped")) = reinterpret_cast<i64>(ov);
+    return 0;
+}
+
+u64 IocpPost(VmThread& t, const u64* a) {
+    if (!PostQueuedCompletionStatus(reinterpret_cast<HANDLE>(a[0]), 0, ULONG_PTR(u32(ArgInt(a, 1))), nullptr))
+        return ThrowIo(t, "PostQueuedCompletionStatus");
+    return 0;
+}
+
+u64 IocpErrorMessage(VmThread& t, const u64* a) {
+    std::string text = Win32Text(DWORD(ArgInt(a, 0)));
+    return text.empty() ? 0 : Ret(Str(t, text));
+}
+
+// Overlapped socket calls Winsock exports only through function pointers.
+template <typename F> F Extension(SOCKET s, GUID id) {
+    F fn = nullptr;
+    DWORD bytes = 0;
+    WSAIoctl(s, SIO_GET_EXTENSION_FUNCTION_POINTER, &id, sizeof(id), &fn, sizeof(fn), &bytes, nullptr, nullptr);
+    return fn;
+}
+
+// WindowsAsynchronousSocketChannelImpl.connect0(socket, preferIPv6, remote, port, overlapped).
+u64 AsyncConnect(VmThread& t, const u64* a) {
+    SOCKET s = SOCKET(a[0]);
+    bool v6 = a[1] & 1;
+    sockaddr_storage sa;
+    int len;
+    if (!ToSockaddr(t, ArgRef(a, 2), ArgInt(a, 3), v6, sa, len))
+        return 0;
+    static auto connectEx = Extension<LPFN_CONNECTEX>(s, WSAID_CONNECTEX);
+    auto* ov = reinterpret_cast<OVERLAPPED*>(a[4]);
+    std::memset(ov, 0, sizeof(*ov));
+    if (!connectEx(s, reinterpret_cast<const sockaddr*>(&sa), len, nullptr, 0, nullptr, ov)) {
+        int err = WSAGetLastError();
+        if (err == ERROR_IO_PENDING)
+            return RetInt(IosUnavailable);
+        return ThrowSocket(t, err, "ConnectEx");
+    }
+    return 0;
+}
+
+u64 AsyncUpdateConnect(VmThread& t, const u64* a) {
+    if (setsockopt(SOCKET(a[0]), SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, nullptr, 0) != 0)
+        return ThrowSocket(t, WSAGetLastError(), "setsockopt");
+    return 0;
+}
+
+u64 AsyncShutdown(VmThread& t, const u64* a) {
+    if (shutdown(SOCKET(a[0]), ArgInt(a, 1)) != 0)
+        return ThrowSocket(t, WSAGetLastError(), "shutdown");
+    return 0;
+}
+
+u64 AsyncClose(VmThread&, const u64* a) {
+    closesocket(SOCKET(a[0]));
+    return 0;
+}
+
+// read0 and write0(socket, count, WSABUF array, overlapped): the call completes through the port.
+u64 AsyncRead(VmThread& t, const u64* a) {
+    DWORD got = 0, flags = 0;
+    auto* ov = reinterpret_cast<OVERLAPPED*>(a[3]);
+    std::memset(ov, 0, sizeof(*ov));
+    if (WSARecv(SOCKET(a[0]), reinterpret_cast<WSABUF*>(a[2]), DWORD(ArgInt(a, 1)), &got, &flags, ov, nullptr) ==
+        SOCKET_ERROR) {
+        int err = WSAGetLastError();
+        if (err == WSA_IO_PENDING)
+            return RetInt(IosUnavailable);
+        if (err == WSAESHUTDOWN)
+            return RetInt(IosEof);
+        return ThrowSocket(t, err, "WSARecv");
+    }
+    return RetInt(IosUnavailable);
+}
+
+u64 AsyncWrite(VmThread& t, const u64* a) {
+    DWORD sent = 0;
+    auto* ov = reinterpret_cast<OVERLAPPED*>(a[3]);
+    std::memset(ov, 0, sizeof(*ov));
+    if (WSASend(SOCKET(a[0]), reinterpret_cast<WSABUF*>(a[2]), DWORD(ArgInt(a, 1)), &sent, 0, ov, nullptr) ==
+        SOCKET_ERROR) {
+        int err = WSAGetLastError();
+        if (err == WSA_IO_PENDING)
+            return RetInt(IosUnavailable);
+        if (err == WSAESHUTDOWN)
+            return RetInt(IosEof);
+        return ThrowSocket(t, err, "WSASend");
+    }
+    return RetInt(IosUnavailable);
+}
+
+// WindowsAsynchronousServerSocketChannelImpl.accept0(listen, accept, overlapped, dataBuffer).
+u64 AsyncAccept(VmThread& t, const u64* a) {
+    SOCKET listen = SOCKET(a[0]), accepted = SOCKET(a[1]);
+    static auto acceptEx = Extension<LPFN_ACCEPTEX>(listen, WSAID_ACCEPTEX);
+    auto* ov = reinterpret_cast<OVERLAPPED*>(a[2]);
+    std::memset(ov, 0, sizeof(*ov));
+    DWORD got = 0;
+    constexpr DWORD AddressSpace = sizeof(sockaddr_in6) + 16;
+    if (!acceptEx(listen, accepted, reinterpret_cast<void*>(a[3]), 0, AddressSpace, AddressSpace, &got, ov)) {
+        int err = WSAGetLastError();
+        if (err == ERROR_IO_PENDING)
+            return RetInt(IosUnavailable);
+        return ThrowSocket(t, err, "AcceptEx");
+    }
+    return 0;
+}
+
+u64 AsyncUpdateAccept(VmThread& t, const u64* a) {
+    SOCKET listen = SOCKET(a[0]);
+    if (setsockopt(SOCKET(a[1]), SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, reinterpret_cast<const char*>(&listen),
+                   sizeof(listen)) != 0)
+        return ThrowSocket(t, WSAGetLastError(), "setsockopt");
+    return 0;
+}
+
+// WindowsAsynchronousFileChannelImpl: overlapped file reads, writes and locks at an offset.
+OVERLAPPED* AtOffset(u64 overlapped, i64 offset) {
+    auto* ov = reinterpret_cast<OVERLAPPED*>(overlapped);
+    ov->Offset = DWORD(offset);
+    ov->OffsetHigh = DWORD(u64(offset) >> 32);
+    ov->hEvent = nullptr;
+    return ov;
+}
+
+u64 AsyncReadFile(VmThread& t, const u64* a) {
+    DWORD got = 0;
+    if (!ReadFile(reinterpret_cast<HANDLE>(a[0]), reinterpret_cast<void*>(a[1]), DWORD(ArgInt(a, 2)), &got,
+                  AtOffset(a[4], ArgLong(a, 3)))) {
+        DWORD err = GetLastError();
+        if (err == ERROR_IO_PENDING)
+            return RetInt(IosUnavailable);
+        if (err == ERROR_HANDLE_EOF)
+            return RetInt(IosEof);
+        return ThrowIo(t, "ReadFile", err);
+    }
+    return RetInt(i32(got));
+}
+
+u64 AsyncWriteFile(VmThread& t, const u64* a) {
+    DWORD put = 0;
+    if (!WriteFile(reinterpret_cast<HANDLE>(a[0]), reinterpret_cast<const void*>(a[1]), DWORD(ArgInt(a, 2)), &put,
+                   AtOffset(a[4], ArgLong(a, 3)))) {
+        DWORD err = GetLastError();
+        if (err == ERROR_IO_PENDING)
+            return RetInt(IosUnavailable);
+        return ThrowIo(t, "WriteFile", err);
+    }
+    return RetInt(i32(put));
+}
+
+// lockFile(handle, position, size, shared, overlapped).
+u64 AsyncLockFile(VmThread& t, const u64* a) {
+    i64 pos = ArgLong(a, 1), size = ArgLong(a, 2);
+    bool shared = a[3] & 1;
+    OVERLAPPED* ov = AtOffset(a[4], pos);
+    DWORD flags = shared ? 0 : LOCKFILE_EXCLUSIVE_LOCK;
+    if (!LockFileEx(reinterpret_cast<HANDLE>(a[0]), flags, 0, DWORD(size), DWORD(u64(size) >> 32), ov)) {
+        DWORD err = GetLastError();
+        if (err == ERROR_IO_PENDING)
+            return RetInt(IosUnavailable);
+        return ThrowIo(t, "LockFile", err);
+    }
+    return 0;
+}
+
 } // namespace
 
 void RegisterNetNatives(Natives& n) {
@@ -847,7 +1630,6 @@ void RegisterNetNatives(Natives& n) {
     for (std::string_view impl : {"java/net/Inet4AddressImpl", "java/net/Inet6AddressImpl"}) {
         n.Register(impl, "getLocalHostName", "()Ljava/lang/String;", LocalHostName);
         n.Register(impl, "getHostByAddr", "([B)Ljava/lang/String;", HostByAddr);
-        n.Register(impl, "isReachable0", "", NotReachable);
     }
     n.Register("java/net/Inet4AddressImpl", "lookupAllHostAddr", "", Lookup4);
     constexpr std::string_view Ch = "sun/nio/ch/Net";
@@ -883,7 +1665,73 @@ void RegisterNetNatives(Natives& n) {
     n.Register(Ch, "pollhupValue", "()S", PollHup);
     n.Register(Ch, "pollnvalValue", "()S", PollNval);
     n.Register(Ch, "pollconnValue", "()S", PollConn);
-    n.Register("sun/nio/ch/UnixDomainSockets", "init", "()Z", False);
+    constexpr std::string_view Uds = "sun/nio/ch/UnixDomainSockets";
+    n.Register(Uds, "init", "()Z", UdsInit);
+    n.Register(Uds, "socket0", "()I", UdsSocket);
+    n.Register(Uds, "bind0", "(Ljava/io/FileDescriptor;[B)V", UdsBind);
+    n.Register(Uds, "connect0", "(Ljava/io/FileDescriptor;[B)I", UdsConnect);
+    n.Register(Uds, "accept0", "(Ljava/io/FileDescriptor;Ljava/io/FileDescriptor;[Ljava/lang/Object;)I", UdsAccept);
+    n.Register(Uds, "localAddress0", "(Ljava/io/FileDescriptor;)[B", UdsLocalAddress);
+    n.Register("java/net/Inet4AddressImpl", "isReachable0", "([BI[BI)Z", IsReachable4);
+    n.Register("java/net/Inet6AddressImpl", "isReachable0", "([BII[BII)Z", IsReachable6);
+    constexpr std::string_view Dc = "sun/nio/ch/DatagramChannelImpl";
+    n.Register(Dc, "receive0", "(Ljava/io/FileDescriptor;JIJZ)I", DgReceive);
+    n.Register(Dc, "send0", "(Ljava/io/FileDescriptor;JIJI)I", DgSend);
+    n.Register(Dc, "disconnect0", "(Ljava/io/FileDescriptor;Z)V", DgDisconnect);
+    constexpr std::string_view Dd = "sun/nio/ch/DatagramDispatcher";
+    n.Register(Dd, "read0", "(Ljava/io/FileDescriptor;JI)I", DgRead);
+    n.Register(Dd, "write0", "(Ljava/io/FileDescriptor;JI)I", DgWrite);
+    n.Register(Dd, "readv0", "(Ljava/io/FileDescriptor;JI)J", DgReadv);
+    n.Register(Dd, "writev0", "(Ljava/io/FileDescriptor;JI)J", DgWritev);
+    constexpr std::string_view Nsa = "sun/nio/ch/NativeSocketAddress";
+    n.Register(Nsa, "AFINET", "()I", IntConstant<AF_INET>);
+    n.Register(Nsa, "AFINET6", "()I", IntConstant<AF_INET6>);
+    n.Register(Nsa, "sizeofSockAddr4", "()I", IntConstant<sizeof(sockaddr_in)>);
+    n.Register(Nsa, "sizeofSockAddr6", "()I", IntConstant<sizeof(sockaddr_in6)>);
+    n.Register(Nsa, "sizeofFamily", "()I", IntConstant<sizeof(ADDRESS_FAMILY)>);
+    n.Register(Nsa, "offsetFamily", "()I", IntConstant<offsetof(sockaddr_in, sin_family)>);
+    n.Register(Nsa, "offsetSin4Port", "()I", IntConstant<offsetof(sockaddr_in, sin_port)>);
+    n.Register(Nsa, "offsetSin4Addr", "()I", IntConstant<offsetof(sockaddr_in, sin_addr)>);
+    n.Register(Nsa, "offsetSin6Port", "()I", IntConstant<offsetof(sockaddr_in6, sin6_port)>);
+    n.Register(Nsa, "offsetSin6Addr", "()I", IntConstant<offsetof(sockaddr_in6, sin6_addr)>);
+    n.Register(Nsa, "offsetSin6ScopeId", "()I", IntConstant<offsetof(sockaddr_in6, sin6_scope_id)>);
+    n.Register(Nsa, "offsetSin6FlowInfo", "()I", IntConstant<offsetof(sockaddr_in6, sin6_flowinfo)>);
+    n.Register(Ch, "joinOrDrop4", "(ZLjava/io/FileDescriptor;III)I", JoinOrDrop4);
+    n.Register(Ch, "blockOrUnblock4", "(ZLjava/io/FileDescriptor;III)I", BlockOrUnblock4);
+    n.Register(Ch, "joinOrDrop6", "(ZLjava/io/FileDescriptor;[BI[B)I", JoinOrDrop6);
+    n.Register(Ch, "blockOrUnblock6", "(ZLjava/io/FileDescriptor;[BI[B)I", BlockOrUnblock6);
+    n.Register(Ch, "setInterface4", "(Ljava/io/FileDescriptor;I)V", SetInterface4);
+    n.Register(Ch, "getInterface4", "(Ljava/io/FileDescriptor;)I", GetInterface4);
+    n.Register(Ch, "setInterface6", "(Ljava/io/FileDescriptor;I)V", SetInterface6);
+    n.Register(Ch, "getInterface6", "(Ljava/io/FileDescriptor;)I", GetInterface6);
+    constexpr std::string_view Iocp = "sun/nio/ch/Iocp";
+    n.Register(Iocp, "initIDs", "()V", Nop);
+    n.Register(Iocp, "createIoCompletionPort", "(JJII)J", IocpCreate);
+    n.Register(Iocp, "close0", "(J)V", IocpClose);
+    n.Register(Iocp, "getQueuedCompletionStatus", "(JLsun/nio/ch/Iocp$CompletionStatus;)V", IocpGetStatus);
+    n.Register(Iocp, "postQueuedCompletionStatus", "(JI)V", IocpPost);
+    n.Register(Iocp, "getErrorMessage", "(I)Ljava/lang/String;", IocpErrorMessage);
+    constexpr std::string_view As = "sun/nio/ch/WindowsAsynchronousSocketChannelImpl";
+    n.Register(As, "initIDs", "()V", Nop);
+    n.Register(As, "connect0", "(JZLjava/net/InetAddress;IJ)I", AsyncConnect);
+    n.Register(As, "updateConnectContext", "(J)V", AsyncUpdateConnect);
+    n.Register(As, "shutdown0", "(JI)V", AsyncShutdown);
+    n.Register(As, "closesocket0", "(J)V", AsyncClose);
+    n.Register(As, "read0", "(JIJJ)I", AsyncRead);
+    n.Register(As, "write0", "(JIJJ)I", AsyncWrite);
+    constexpr std::string_view Ass = "sun/nio/ch/WindowsAsynchronousServerSocketChannelImpl";
+    n.Register(Ass, "initIDs", "()V", Nop);
+    n.Register(Ass, "accept0", "(JJJJ)I", AsyncAccept);
+    n.Register(Ass, "updateAcceptContext", "(JJ)V", AsyncUpdateAccept);
+    n.Register(Ass, "closesocket0", "(J)V", AsyncClose);
+    constexpr std::string_view Af = "sun/nio/ch/WindowsAsynchronousFileChannelImpl";
+    n.Register(Af, "readFile", "(JJIJJ)I", AsyncReadFile);
+    n.Register(Af, "writeFile", "(JJIJJ)I", AsyncWriteFile);
+    n.Register(Af, "lockFile", "(JJJZJ)I", AsyncLockFile);
+    constexpr std::string_view Ws = "sun/nio/ch/WindowsSelectorImpl";
+    n.Register("sun/nio/ch/WindowsSelectorImpl$SubSelector", "poll0", "(JI[I[I[IJJ)I", SubSelectorPoll0);
+    n.Register(Ws, "setWakeupSocket0", "(I)V", SetWakeupSocket0);
+    n.Register(Ws, "resetWakeupSocket0", "(I)V", ResetWakeupSocket0);
     n.Register("jdk/net/WindowsSocketOptions", "keepAliveOptionsSupported0", "()Z", False);
     constexpr std::string_view Io = "sun/nio/ch/IOUtil";
     n.Register(Io, "randomBytes", "([B)Z", False);

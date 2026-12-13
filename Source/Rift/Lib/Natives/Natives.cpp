@@ -1,8 +1,9 @@
-#include "Rift/Runtime/Natives.h"
+#include "Rift/Lib/Natives/Natives.h"
+#include "Rift/Lib/Natives/Desktop/Desktop.h"
 
 #include "Rift/ClassFile/ClassPath.h"
 #include "Rift/Lib/StdLib.h"
-#include "Rift/Runtime/NativeSupport.h"
+#include "Rift/Lib/Natives/Support.h"
 
 #include <cstdio>
 #include <format>
@@ -20,7 +21,22 @@ Natives::Natives(Vm& vm) : m_vm(vm) {
     RegisterNioFsNatives(*this);
     RegisterManagementNatives(*this);
     RegisterNetNatives(*this);
+    RegisterProcessNatives(*this);
+    RegisterPlatformNatives(*this);
+    RegisterHostLocaleNatives(*this);
+    RegisterForeignNatives(*this);
+    RegisterModuleNatives(*this);
+    RegisterMscapiNatives(*this);
+    RegisterToolNatives(*this);
+    RegisterAwtNatives(*this);
     Lib::RegisterStdLib(*this);
+    // For auditing which class library natives Rift implements.
+    if (const char* path = std::getenv("RIFT_DUMP_NATIVES"))
+        if (FILE* f = std::fopen(path, "w")) {
+            for (const auto& [key, fn] : m_registry)
+                std::fprintf(f, "%s\n", key.c_str());
+            std::fclose(f);
+        }
 }
 
 Natives::~Natives() = default;
@@ -67,11 +83,6 @@ u64 Natives::CallUnbound(VmThread& t, JMethod* m, const u64* args, u32 argc) {
     return 0;
 }
 
-u64 Natives::ResolveConstant(VmThread& t, JMethod*, HIR::Op, u64) {
-    m_vm.Throw(t, "java/lang/UnsupportedOperationException", "method handle constants");
-    return 0;
-}
-
 Object* Natives::NewMultiArray(VmThread& t, RClass* c, std::span<const i32> dims) {
     for (i32 d : dims)
         if (d < 0) {
@@ -91,9 +102,37 @@ Object* Natives::NewMultiArray(VmThread& t, RClass* c, std::span<const i32> dims
     return a;
 }
 
+u32 Natives::NewHandle(Object* o) {
+    std::lock_guard lock(m_handleLock);
+    u32 h;
+    if (!m_freeHandles.empty()) {
+        h = m_freeHandles.back();
+        m_freeHandles.pop_back();
+    } else {
+        if (m_handleCount == 0)
+            m_handleCount = 1;
+        h = m_handleCount++;
+        if ((h >> HandleChunkBits) >= m_handleChunks.size())
+            m_handleChunks.push_back(std::make_unique<Object*[]>(HandleChunk));
+    }
+    m_handleChunks[h >> HandleChunkBits][h & (HandleChunk - 1)] = o;
+    return h;
+}
+
+void Natives::FreeHandle(u32 h) {
+    if (!h)
+        return;
+    std::lock_guard lock(m_handleLock);
+    m_handleChunks[h >> HandleChunkBits][h & (HandleChunk - 1)] = nullptr;
+    m_freeHandles.push_back(h);
+}
+
 void Natives::ForEachRoot(const std::function<void(Object*&)>& f) {
     for (Object*& o : m_globalRefs)
         if (o)
+            f(o);
+    for (u32 h = 1; h < m_handleCount; ++h)
+        if (Object*& o = m_handleChunks[h >> HandleChunkBits][h & (HandleChunk - 1)])
             f(o);
     for (auto& [k, m] : m_packageModules)
         f(m);

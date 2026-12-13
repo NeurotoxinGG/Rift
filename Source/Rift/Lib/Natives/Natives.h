@@ -4,6 +4,8 @@
 #include "Rift/Runtime/Vm.h"
 
 #include <string>
+#include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -44,6 +46,11 @@ public:
     void ForEachRoot(const std::function<void(Object*&)>& f);
     void ProcessWeak(const std::function<Object*(Object*)>& forward);
     std::vector<Object*>& GlobalRefs() { return m_globalRefs; }
+    // Strong handles for native peers that keep Java objects across calls: a stable slot each, freed when the peer
+    // is disposed, and a GC root until then. Slot 0 is never handed out.
+    u32 NewHandle(Object* o);
+    Object* Handle(u32 h) const { return m_handleChunks[h >> HandleChunkBits][h & (HandleChunk - 1)]; }
+    void FreeHandle(u32 h);
 
     // Module membership of classes, as the class library defines modules.
     void DefineModule(VmThread& t, Object* module, Array* packages);
@@ -82,6 +89,12 @@ private:
     std::unordered_map<std::string, void*> m_jniSymbols;
     std::unordered_set<std::string> m_reportedMissing;
     std::vector<Object*> m_globalRefs;
+    static constexpr u32 HandleChunkBits = 10;
+    static constexpr u32 HandleChunk = 1u << HandleChunkBits;
+    std::vector<std::unique_ptr<Object*[]>> m_handleChunks;
+    std::vector<u32> m_freeHandles;
+    u32 m_handleCount = 0;
+    std::mutex m_handleLock;
     std::unordered_map<std::string, Object*> m_packageModules;
     Object* m_javaBase = nullptr;
     Object* m_bootUnnamed = nullptr;
@@ -98,6 +111,13 @@ void RegisterInvokeNatives(Natives& n);
 void RegisterNioFsNatives(Natives& n);
 void RegisterManagementNatives(Natives& n);
 void RegisterNetNatives(Natives& n);
+void RegisterProcessNatives(Natives& n);
+void RegisterPlatformNatives(Natives& n);
+void RegisterHostLocaleNatives(Natives& n);
+void RegisterForeignNatives(Natives& n);
+void RegisterModuleNatives(Natives& n);
+void RegisterMscapiNatives(Natives& n);
+void RegisterToolNatives(Natives& n);
 
 // Helpers for native implementations.
 inline Object* ArgRef(const u64* args, u32 i) { return reinterpret_cast<Object*>(args[i]); }

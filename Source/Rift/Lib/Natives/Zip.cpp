@@ -1,6 +1,6 @@
 #include "Rift/Archive/Deflate.h"
 #include "Rift/Archive/Inflate.h"
-#include "Rift/Runtime/NativeSupport.h"
+#include "Rift/Lib/Natives/Support.h"
 
 namespace Rift::Runtime {
 
@@ -83,10 +83,12 @@ u64 InflaterEnd(VmThread&, const u64* a) {
     return 0;
 }
 
-// Result packing as Inflater expects: input read in bits 0-30, output written in 31-61, finished in 62.
+// Result packing as Inflater expects: input read in bits 0-30, output written in 31-61, finished in 62 and a
+// needed dictionary in 63.
 u64 Inflate(VmThread& t, InflaterState* s, const u8* input, i32 inputLen, u8* output, i32 outputLen) {
     u64 read = 0;
     usize written = 0;
+    bool needDict = false;
     for (;;) {
         auto pending = s->stream.Pending();
         usize n = std::min<usize>(pending.size(), usize(outputLen) - written);
@@ -103,13 +105,13 @@ u64 Inflate(VmThread& t, InflaterState* s, const u8* input, i32 inputLen, u8* ou
             return 0;
         }
         if (status == InflateStream::Status::NeedDictionary) {
-            Throw(t, "java/util/zip/DataFormatException", "preset dictionaries are not supported");
-            return 0;
+            needDict = true;
+            break;
         }
         if (!used && s->stream.Pending().empty())
             break;
     }
-    return read | (u64(written) << 31) | (u64(s->stream.Finished()) << 62);
+    return read | (u64(written) << 31) | (u64(s->stream.Finished()) << 62) | (u64(needDict) << 63);
 }
 
 u64 InflateBytesBytes(VmThread& t, const u64* a) {
@@ -136,7 +138,23 @@ u64 InflateBufferBuffer(VmThread& t, const u64* a) {
                    reinterpret_cast<u8*>(a[4]), ArgInt(a, 5));
 }
 
-u64 GetAdler(VmThread&, const u64*) { return RetInt(1); }
+u64 GetAdler(VmThread&, const u64* a) { return RetInt(i32(reinterpret_cast<InflaterState*>(a[0])->stream.Adler())); }
+
+u64 InflaterDictionary(VmThread& t, InflaterState* s, const u8* p, i32 n) {
+    if (!s->stream.SetDictionary({p, usize(n)}))
+        return Throw(t, "java/lang/IllegalArgumentException", "incorrect dictionary");
+    return 0;
+}
+
+u64 InflaterSetDictionary(VmThread& t, const u64* a) {
+    auto* arr = static_cast<Array*>(ArgRef(a, 1));
+    return InflaterDictionary(t, reinterpret_cast<InflaterState*>(a[0]), arr->Data() + ArgInt(a, 2), ArgInt(a, 3));
+}
+
+u64 InflaterSetDictionaryBuffer(VmThread& t, const u64* a) {
+    return InflaterDictionary(t, reinterpret_cast<InflaterState*>(a[0]), reinterpret_cast<const u8*>(a[1]),
+                              ArgInt(a, 2));
+}
 
 // java.util.zip.Deflater: compressed bytes are buffered until the Java side has room for them.
 struct DeflaterState {
@@ -281,6 +299,8 @@ void RegisterZipNatives(Natives& n) {
     n.Register(I, "reset", "(J)V", InflaterReset);
     n.Register(I, "end", "(J)V", InflaterEnd);
     n.Register(I, "getAdler", "(J)I", GetAdler);
+    n.Register(I, "setDictionary", "(J[BII)V", InflaterSetDictionary);
+    n.Register(I, "setDictionaryBuffer", "(JJI)V", InflaterSetDictionaryBuffer);
     n.Register(I, "inflateBytesBytes", "(J[BII[BII)J", InflateBytesBytes);
     n.Register(I, "inflateBytesBuffer", "(J[BIIJI)J", InflateBytesBuffer);
     n.Register(I, "inflateBufferBytes", "(JJI[BII)J", InflateBufferBytes);

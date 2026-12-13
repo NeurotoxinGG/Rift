@@ -1,4 +1,4 @@
-#include "Rift/Runtime/NativeSupport.h"
+#include "Rift/Lib/Natives/Support.h"
 #include "Rift/Universe/SpeciesGenerator.h"
 
 namespace Rift::Runtime {
@@ -148,6 +148,50 @@ u64 ObjectFieldOffset(VmThread& t, const u64* a) {
 u64 StaticFieldBase(VmThread& t, const u64* a) {
     JField* f = MemberField(t, ArgRef(a, 0));
     return f ? Ret(V(t).Mirror(t, V(t).Class(f->owner))) : 0;
+}
+
+// MethodHandleNatives.getMemberVMInfo: {vmindex, vmtarget}, a field's offset and class, or a method's member.
+u64 GetMemberVMInfo(VmThread& t, const u64* a) {
+    Vm& vm = V(t);
+    Object* self = ArgRef(a, 0);
+    RootScope roots(t);
+    roots(self);
+    auto* out = static_cast<Array*>(roots(vm.NewArray(t, vm.wk.objectArray, 2)));
+    if (!out)
+        return 0;
+    i64 index = -1;
+    Object* target = self;
+    if (auto it = FieldMembers().find(self); it != FieldMembers().end()) {
+        JField* f = it->second;
+        index = f->IsStatic() ? vm.StaticAddress(f) - reinterpret_cast<u8*>(vm.Mirror(t, vm.Class(f->owner)))
+                              : i64(vm.FieldOffset(f));
+        target = vm.Mirror(t, vm.Class(f->owner));
+    }
+    RClass* longClass = vm.Class("java/lang/Long");
+    if (!vm.Initialize(t, longClass))
+        return 0;
+    roots(target);
+    Object* boxed = reinterpret_cast<Object*>(
+        vm.Call(t, vm.Method("java/lang/Long", "valueOf", "(J)Ljava/lang/Long;"), {u64(index)}));
+    if (t.exception)
+        return 0;
+    out->Elements<Object*>()[0] = boxed;
+    out->Elements<Object*>()[1] = target;
+    return Ret(out);
+}
+
+// CallSite.setTargetNormal and setTargetVolatile: the store of CallSite.target.
+u64 SetCallSiteTarget(VmThread& t, const u64* a) {
+    Object* site = ArgRef(a, 0);
+    std::atomic_ref<Object*>(site->At<Object*>(Off(t, "java/lang/invoke/CallSite", "target")))
+        .store(ArgRef(a, 1), std::memory_order_seq_cst);
+    return 0;
+}
+
+// MethodHandleNatives.copyOutBootstrapArguments: Rift resolves a bootstrap method's static arguments before the
+// call, so the class library never pulls them lazily.
+u64 CopyOutBootstrapArguments(VmThread& t, const u64*) {
+    return Throw(t, "java/lang/InternalError", "bootstrap arguments are resolved eagerly");
 }
 
 u64 StaticFieldOffset(VmThread& t, const u64* a) {
@@ -304,6 +348,8 @@ u64 AccessField(VmThread& t, JField* f, i32 refKind, const std::vector<u64>& av)
 
 // linkToStatic and friends: the last argument names the method.
 u64 LinkTo(VmThread& t, std::string_view name, std::vector<u64>& av) {
+    if (name == "linkToNative")
+        return LinkToNative(t, av);
     Object* member = reinterpret_cast<Object*>(av.back());
     av.pop_back();
     JMethod* m = MemberMethod(t, member);
@@ -563,8 +609,13 @@ bool Natives::CallSpun(VmThread& t, JMethod* m, const u64* args, u32 argc, u64& 
     return true;
 }
 
+Object* MethodTypeOf(VmThread& t, Symbol callDesc) { return CallSiteType(t, callDesc); }
+
 u64 InvokeMethodHandle(VmThread& t, std::string_view name, Symbol callDesc, const u64* args, u32 argc) {
     Vm& vm = V(t);
+    if (u64 r; (name == "invokeExact" || name == "invoke") && argc &&
+               TryFastDowncall(t, ArgRef(args, 0), callDesc, args, argc, r))
+        return r;
     if (name == "invokeBasic")
         return ExecuteForm(t, ArgRef(args, 0), args, argc);
     std::vector<u64> av(args, args + argc);
@@ -608,6 +659,10 @@ void RegisterInvokeNatives(Natives& n) {
     n.Register(M, "objectFieldOffset", "", ObjectFieldOffset);
     n.Register(M, "staticFieldOffset", "", StaticFieldOffset);
     n.Register(M, "staticFieldBase", "", StaticFieldBase);
+    n.Register(M, "getMemberVMInfo", "", GetMemberVMInfo);
+    n.Register(M, "setCallSiteTargetNormal", "", SetCallSiteTarget);
+    n.Register(M, "setCallSiteTargetVolatile", "", SetCallSiteTarget);
+    n.Register(M, "copyOutBootstrapArguments", "", CopyOutBootstrapArguments);
 }
 
 } // namespace Rift::Runtime

@@ -1,11 +1,12 @@
 #include <algorithm>
-#include "Rift/Runtime/NativeSupport.h"
+#include "Rift/Lib/Natives/Support.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
 #include <winioctl.h>
+#include <sddl.h>
 
 namespace Rift::Runtime {
 
@@ -476,9 +477,338 @@ u64 MappedForce0(VmThread& t, const u64* a) {
     return 0;
 }
 
+// Alternate data streams.
+
+u64 FindFirstStream0(VmThread& t, const u64* a) {
+    Object* out = ArgRef(a, 1);
+    RootScope roots(t);
+    roots(out);
+    WIN32_FIND_STREAM_DATA data;
+    HANDLE h = FindFirstStreamW(W(a[0]), FindStreamInfoStandard, &data, 0);
+    constexpr std::string_view F = "sun/nio/fs/WindowsNativeDispatcher$FirstStream";
+    if (h == INVALID_HANDLE_VALUE) {
+        if (GetLastError() != ERROR_HANDLE_EOF)
+            return Fail(t);
+        out->At<i64>(Off(t, F, "handle")) = i64(FromHandle(h));
+        return 0;
+    }
+    Object* name = WideString(t, data.cStreamName);
+    out->At<i64>(Off(t, F, "handle")) = i64(FromHandle(h));
+    out->At<Object*>(Off(t, F, "name")) = name;
+    return 0;
+}
+
+u64 FindNextStream0(VmThread& t, const u64* a) {
+    WIN32_FIND_STREAM_DATA data;
+    if (FindNextStreamW(H(a[0]), &data))
+        return Ret(WideString(t, data.cStreamName));
+    return GetLastError() == ERROR_HANDLE_EOF ? 0 : Fail(t);
+}
+
+// GetFileInformationByName arrived in Windows 11 24H2; older systems report it unsupported.
+u64 GetFileInformationByName0(VmThread& t, const u64* a) {
+    using Fn = BOOL(WINAPI*)(PCWSTR, int, PVOID, ULONG);
+    static Fn fn = [] {
+        HMODULE k = GetModuleHandleW(L"kernelbase.dll");
+        return k ? reinterpret_cast<Fn>(GetProcAddress(k, "GetFileInformationByName")) : nullptr;
+    }();
+    if (!fn)
+        return Fail(t, ERROR_NOT_SUPPORTED);
+    return fn(W(a[0]), ArgInt(a, 1), reinterpret_cast<void*>(a[2]), ULONG(ArgInt(a, 3))) ? 0 : Fail(t);
+}
+
+// Security descriptors, access control lists and accounts.
+
+u64 InitializeSecurityDescriptor0(VmThread& t, const u64* a) {
+    return InitializeSecurityDescriptor(reinterpret_cast<PSECURITY_DESCRIPTOR>(a[0]), SECURITY_DESCRIPTOR_REVISION)
+               ? 0
+               : Fail(t);
+}
+
+u64 InitializeAcl0(VmThread& t, const u64* a) {
+    return InitializeAcl(reinterpret_cast<PACL>(a[0]), DWORD(ArgInt(a, 1)), ACL_REVISION) ? 0 : Fail(t);
+}
+
+u64 GetFileSecurity0(VmThread& t, const u64* a) {
+    DWORD needed = 0;
+    if (GetFileSecurityW(W(a[0]), SECURITY_INFORMATION(ArgInt(a, 1)), reinterpret_cast<PSECURITY_DESCRIPTOR>(a[2]),
+                         DWORD(ArgInt(a, 3)), &needed))
+        return RetInt(ArgInt(a, 3));
+    if (GetLastError() == ERROR_INSUFFICIENT_BUFFER)
+        return RetInt(i32(needed));
+    return Fail(t);
+}
+
+u64 SetFileSecurity0(VmThread& t, const u64* a) {
+    return SetFileSecurityW(W(a[0]), SECURITY_INFORMATION(ArgInt(a, 1)), reinterpret_cast<PSECURITY_DESCRIPTOR>(a[2]))
+               ? 0
+               : Fail(t);
+}
+
+u64 GetSecurityDescriptorOwner0(VmThread& t, const u64* a) {
+    PSID owner;
+    BOOL defaulted;
+    if (!GetSecurityDescriptorOwner(reinterpret_cast<PSECURITY_DESCRIPTOR>(a[0]), &owner, &defaulted))
+        return Fail(t);
+    return RetLong(reinterpret_cast<i64>(owner));
+}
+
+u64 SetSecurityDescriptorOwner0(VmThread& t, const u64* a) {
+    return SetSecurityDescriptorOwner(reinterpret_cast<PSECURITY_DESCRIPTOR>(a[0]), reinterpret_cast<PSID>(a[1]), FALSE)
+               ? 0
+               : Fail(t);
+}
+
+u64 GetSecurityDescriptorDacl0(VmThread&, const u64* a) {
+    BOOL present = FALSE, defaulted;
+    PACL acl = nullptr;
+    if (!GetSecurityDescriptorDacl(reinterpret_cast<PSECURITY_DESCRIPTOR>(a[0]), &present, &acl, &defaulted))
+        return 0;
+    return present ? RetLong(reinterpret_cast<i64>(acl)) : 0;
+}
+
+u64 SetSecurityDescriptorDacl0(VmThread& t, const u64* a) {
+    return SetSecurityDescriptorDacl(reinterpret_cast<PSECURITY_DESCRIPTOR>(a[0]), TRUE, reinterpret_cast<PACL>(a[1]),
+                                     FALSE)
+               ? 0
+               : Fail(t);
+}
+
+u64 GetAclInformation0(VmThread& t, const u64* a) {
+    ACL_SIZE_INFORMATION info{};
+    GetAclInformation(reinterpret_cast<PACL>(a[0]), &info, sizeof(info), AclSizeInformation);
+    ArgRef(a, 1)->At<i32>(Off(t, "sun/nio/fs/WindowsNativeDispatcher$AclInformation", "aceCount")) =
+        i32(info.AceCount);
+    return 0;
+}
+
+u64 GetAce0(VmThread&, const u64* a) {
+    void* ace = nullptr;
+    GetAce(reinterpret_cast<PACL>(a[0]), DWORD(ArgInt(a, 1)), &ace);
+    return RetLong(reinterpret_cast<i64>(ace));
+}
+
+u64 AddAllowedAce(VmThread& t, const u64* a) {
+    return AddAccessAllowedAceEx(reinterpret_cast<PACL>(a[0]), ACL_REVISION, DWORD(ArgInt(a, 1)), DWORD(ArgInt(a, 2)),
+                                 reinterpret_cast<PSID>(a[3]))
+               ? 0
+               : Fail(t);
+}
+
+u64 AddDeniedAce(VmThread& t, const u64* a) {
+    return AddAccessDeniedAceEx(reinterpret_cast<PACL>(a[0]), ACL_REVISION, DWORD(ArgInt(a, 1)), DWORD(ArgInt(a, 2)),
+                                reinterpret_cast<PSID>(a[3]))
+               ? 0
+               : Fail(t);
+}
+
+u64 LookupAccountSid0(VmThread& t, const u64* a) {
+    PSID sid = reinterpret_cast<PSID>(a[0]);
+    Object* out = ArgRef(a, 1);
+    RootScope roots(t);
+    roots(out);
+    DWORD nameLen = 0, domainLen = 0;
+    SID_NAME_USE use;
+    LookupAccountSidW(nullptr, sid, nullptr, &nameLen, nullptr, &domainLen, &use);
+    std::wstring name(std::max<DWORD>(nameLen, 1), L'\0'), domain(std::max<DWORD>(domainLen, 1), L'\0');
+    if (!LookupAccountSidW(nullptr, sid, name.data(), &nameLen, domain.data(), &domainLen, &use))
+        return Fail(t);
+    constexpr std::string_view A = "sun/nio/fs/WindowsNativeDispatcher$Account";
+    Object* d = roots(WideString(t, domain.c_str()));
+    Object* n = roots(WideString(t, name.c_str()));
+    out->At<Object*>(Off(t, A, "domain")) = d;
+    out->At<Object*>(Off(t, A, "name")) = n;
+    out->At<i32>(Off(t, A, "use")) = i32(use);
+    return 0;
+}
+
+u64 LookupAccountName0(VmThread& t, const u64* a) {
+    DWORD cbSid = DWORD(ArgInt(a, 2)), domainLen = 255;
+    wchar_t domain[256];
+    SID_NAME_USE use;
+    if (!LookupAccountNameW(nullptr, W(a[0]), reinterpret_cast<PSID>(a[1]), &cbSid, domain, &domainLen, &use) &&
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER)
+        return Fail(t);
+    return RetInt(i32(cbSid));
+}
+
+u64 GetLengthSid0(VmThread&, const u64* a) { return RetInt(i32(GetLengthSid(reinterpret_cast<PSID>(a[0])))); }
+
+u64 ConvertSidToStringSid0(VmThread& t, const u64* a) {
+    LPWSTR s;
+    if (!ConvertSidToStringSidW(reinterpret_cast<PSID>(a[0]), &s))
+        return Fail(t);
+    Object* r = WideString(t, s);
+    LocalFree(s);
+    return Ret(r);
+}
+
+u64 ConvertStringSidToSid0(VmThread& t, const u64* a) {
+    PSID sid;
+    if (!ConvertStringSidToSidW(W(a[0]), &sid))
+        return Fail(t);
+    return RetLong(reinterpret_cast<i64>(sid));
+}
+
+// Tokens and privileges.
+
+u64 OpenProcessToken0(VmThread& t, const u64* a) {
+    HANDLE token;
+    if (!OpenProcessToken(H(a[0]), DWORD(ArgInt(a, 1)), &token))
+        return Fail(t);
+    return FromHandle(token);
+}
+
+u64 OpenThreadToken0(VmThread& t, const u64* a) {
+    HANDLE token;
+    if (!OpenThreadToken(H(a[0]), DWORD(ArgInt(a, 1)), a[2] & 1, &token))
+        return GetLastError() == ERROR_NO_TOKEN ? 0 : Fail(t);
+    return FromHandle(token);
+}
+
+u64 DuplicateTokenEx0(VmThread& t, const u64* a) {
+    HANDLE token;
+    if (!DuplicateTokenEx(H(a[0]), DWORD(ArgInt(a, 1)), nullptr, SecurityImpersonation, TokenImpersonation, &token))
+        return Fail(t);
+    return FromHandle(token);
+}
+
+u64 SetThreadToken0(VmThread& t, const u64* a) {
+    return SetThreadToken(reinterpret_cast<PHANDLE>(a[0]), H(a[1])) ? 0 : Fail(t);
+}
+
+u64 GetTokenInformation0(VmThread& t, const u64* a) {
+    DWORD needed = 0;
+    if (GetTokenInformation(H(a[0]), TOKEN_INFORMATION_CLASS(ArgInt(a, 1)), reinterpret_cast<void*>(a[2]),
+                            DWORD(ArgInt(a, 3)), &needed))
+        return RetInt(i32(needed));
+    if (GetLastError() == ERROR_INSUFFICIENT_BUFFER)
+        return RetInt(i32(needed));
+    return Fail(t);
+}
+
+u64 AdjustTokenPrivileges0(VmThread& t, const u64* a) {
+    TOKEN_PRIVILEGES p{};
+    p.PrivilegeCount = 1;
+    std::memcpy(&p.Privileges[0].Luid, &a[1], sizeof(LUID));
+    p.Privileges[0].Attributes = DWORD(ArgInt(a, 2));
+    if (!AdjustTokenPrivileges(H(a[0]), FALSE, &p, sizeof(p), nullptr, nullptr))
+        return Fail(t);
+    return 0;
+}
+
+// AccessCheck(token, securityDescriptor, accessMask, genericRead, genericWrite, genericExecute, genericAll).
+u64 AccessCheck0(VmThread& t, const u64* a) {
+    GENERIC_MAPPING mapping{DWORD(ArgInt(a, 3)), DWORD(ArgInt(a, 4)), DWORD(ArgInt(a, 5)), DWORD(ArgInt(a, 6))};
+    DWORD mask = DWORD(ArgInt(a, 2));
+    MapGenericMask(&mask, &mapping);
+    PRIVILEGE_SET privileges{};
+    DWORD privilegesLength = sizeof(privileges), granted = 0;
+    BOOL status = FALSE;
+    if (!AccessCheck(reinterpret_cast<PSECURITY_DESCRIPTOR>(a[1]), H(a[0]), mask, &mapping, &privileges,
+                     &privilegesLength, &granted, &status))
+        return Fail(t);
+    return status != FALSE;
+}
+
+u64 LookupPrivilegeValue0(VmThread& t, const u64* a) {
+    LUID luid;
+    if (!LookupPrivilegeValueW(nullptr, W(a[0]), &luid))
+        return Fail(t);
+    u64 v = 0;
+    std::memcpy(&v, &luid, sizeof(luid));
+    return v;
+}
+
+// Completion ports and directory change notification, which WindowsWatchService runs on.
+
+u64 CreateIoCompletionPort0(VmThread& t, const u64* a) {
+    HANDLE port = CreateIoCompletionPort(H(a[0]), H(a[1]), ULONG_PTR(a[2]), 0);
+    return port ? FromHandle(port) : Fail(t);
+}
+
+u64 GetQueuedCompletionStatus0(VmThread& t, const u64* a) {
+    Object* out = ArgRef(a, 1);
+    RootScope roots(t);
+    roots(out);
+    DWORD bytes = 0;
+    ULONG_PTR key = 0;
+    OVERLAPPED* ov = nullptr;
+    BOOL ok;
+    DWORD err;
+    {
+        Blocking b(V(t).Lock());
+        ok = GetQueuedCompletionStatus(H(a[0]), &bytes, &key, &ov, INFINITE);
+        err = ok ? 0 : GetLastError();
+    }
+    if (!ok && !ov)
+        return Fail(t, err);
+    constexpr std::string_view C = "sun/nio/fs/WindowsNativeDispatcher$CompletionStatus";
+    out->At<i32>(Off(t, C, "error")) = i32(err);
+    out->At<i32>(Off(t, C, "bytesTransferred")) = i32(bytes);
+    out->At<i64>(Off(t, C, "completionKey")) = i64(key);
+    return 0;
+}
+
+u64 PostQueuedCompletionStatus0(VmThread& t, const u64* a) {
+    return PostQueuedCompletionStatus(H(a[0]), 0, ULONG_PTR(a[1]), nullptr) ? 0 : Fail(t);
+}
+
+// ReadDirectoryChangesW(directory, buffer, length, watchSubTree, filter, bytesReturned, overlapped).
+u64 ReadDirectoryChanges0(VmThread& t, const u64* a) {
+    if (!ReadDirectoryChangesW(H(a[0]), reinterpret_cast<void*>(a[1]), DWORD(ArgInt(a, 2)), a[3] & 1,
+                               DWORD(ArgInt(a, 4)), reinterpret_cast<LPDWORD>(a[5]),
+                               reinterpret_cast<LPOVERLAPPED>(a[6]), nullptr))
+        return Fail(t);
+    return 0;
+}
+
+u64 CancelIo0(VmThread& t, const u64* a) { return CancelIo(H(a[0])) ? 0 : Fail(t); }
+
+u64 GetOverlappedResult0(VmThread& t, const u64* a) {
+    DWORD bytes = 0;
+    if (!GetOverlappedResult(H(a[0]), reinterpret_cast<LPOVERLAPPED>(a[1]), &bytes, FALSE))
+        return Fail(t);
+    return RetInt(i32(bytes));
+}
+
 } // namespace
 
 void RegisterNioFsNatives(Natives& n) {
+    n.Register(D, "FindFirstStream0", "", FindFirstStream0);
+    n.Register(D, "FindNextStream0", "", FindNextStream0);
+    n.Register(D, "GetFileInformationByName0", "", GetFileInformationByName0);
+    n.Register(D, "InitializeSecurityDescriptor", "", InitializeSecurityDescriptor0);
+    n.Register(D, "InitializeAcl", "", InitializeAcl0);
+    n.Register(D, "GetFileSecurity0", "", GetFileSecurity0);
+    n.Register(D, "SetFileSecurity0", "", SetFileSecurity0);
+    n.Register(D, "GetSecurityDescriptorOwner", "", GetSecurityDescriptorOwner0);
+    n.Register(D, "SetSecurityDescriptorOwner", "", SetSecurityDescriptorOwner0);
+    n.Register(D, "GetSecurityDescriptorDacl", "", GetSecurityDescriptorDacl0);
+    n.Register(D, "SetSecurityDescriptorDacl", "", SetSecurityDescriptorDacl0);
+    n.Register(D, "GetAclInformation0", "", GetAclInformation0);
+    n.Register(D, "GetAce", "", GetAce0);
+    n.Register(D, "AddAccessAllowedAceEx", "", AddAllowedAce);
+    n.Register(D, "AddAccessDeniedAceEx", "", AddDeniedAce);
+    n.Register(D, "LookupAccountSid0", "", LookupAccountSid0);
+    n.Register(D, "LookupAccountName0", "", LookupAccountName0);
+    n.Register(D, "GetLengthSid", "", GetLengthSid0);
+    n.Register(D, "ConvertSidToStringSid", "", ConvertSidToStringSid0);
+    n.Register(D, "ConvertStringSidToSid0", "", ConvertStringSidToSid0);
+    n.Register(D, "OpenProcessToken", "", OpenProcessToken0);
+    n.Register(D, "OpenThreadToken", "", OpenThreadToken0);
+    n.Register(D, "DuplicateTokenEx", "", DuplicateTokenEx0);
+    n.Register(D, "SetThreadToken", "", SetThreadToken0);
+    n.Register(D, "GetTokenInformation", "", GetTokenInformation0);
+    n.Register(D, "AdjustTokenPrivileges", "", AdjustTokenPrivileges0);
+    n.Register(D, "AccessCheck", "", AccessCheck0);
+    n.Register(D, "LookupPrivilegeValue0", "", LookupPrivilegeValue0);
+    n.Register(D, "CreateIoCompletionPort", "", CreateIoCompletionPort0);
+    n.Register(D, "GetQueuedCompletionStatus0", "", GetQueuedCompletionStatus0);
+    n.Register(D, "PostQueuedCompletionStatus", "", PostQueuedCompletionStatus0);
+    n.Register(D, "ReadDirectoryChangesW", "", ReadDirectoryChanges0);
+    n.Register(D, "CancelIo", "", CancelIo0);
+    n.Register(D, "GetOverlappedResult", "", GetOverlappedResult0);
     n.Register(D, "init", "()I", Init);
     n.Register(D, "CreateEvent", "", CreateEvent);
     n.Register(D, "CreateFile0", "", CreateFile0);
