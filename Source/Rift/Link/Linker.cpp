@@ -40,7 +40,8 @@ bool Linker::Layout(const Image& image, std::string& err) {
     std::unordered_map<std::pair<u32, u64>, u32, PairHash> checkIndex;
     std::vector<LinkedCheck> checks;
     std::vector<LinkedMethod> methods;
-    std::vector<u32> slotRefs, sites, checkRefs, callReturns, callSites;
+    std::vector<u32> slotRefs, sites, checkRefs, callReturns, callSites, inlinedSites, inlinedFrames;
+    std::vector<Runtime::LinkedInlined> inlined;
     methods.reserve(image.methods.size());
     for (const ImageMethod& im : image.methods) {
         LinkedMethod lm{};
@@ -110,6 +111,16 @@ bool Linker::Layout(const Image& image, std::string& err) {
         lm.sites = u32(sites.size());
         lm.siteCount = u32(im.siteBcis.size());
         sites.insert(sites.end(), im.siteBcis.begin(), im.siteBcis.end());
+        lm.inlined = u32(inlined.size());
+        lm.inlinedCount = u32(im.inlined.size());
+        for (const ImageMethod::Inlined& f : im.inlined)
+            inlined.push_back({str(f.method), f.bci, f.parent});
+        lm.inlinedSites = u32(inlinedSites.size());
+        lm.inlinedSiteCount = u32(im.inlinedSites.size());
+        for (auto [site, frame] : im.inlinedSites) {
+            inlinedSites.push_back(site);
+            inlinedFrames.push_back(frame);
+        }
         // The executable carries the classes and the runtime the code was compiled against, so layouts cannot
         // change under it: only the CPU it runs on can.
         lm.checks = u32(checkRefs.size());
@@ -127,7 +138,8 @@ bool Linker::Layout(const Image& image, std::string& err) {
     }
     slotCount = u32(slotNames.size());
     LinkedHeader h{LinkedMagic, LinkedVersion, u32(methods.size()), slotCount, u32(slotRefs.size()), u32(sites.size()),
-                   u32(checks.size()), u32(checkRefs.size()), u32(strings.size()), u32(callReturns.size())};
+                   u32(checks.size()), u32(checkRefs.size()), u32(strings.size()), u32(callReturns.size()),
+                   u32(inlined.size()), u32(inlinedSites.size())};
     metadata.resize(sizeof h);
     std::memcpy(metadata.data(), &h, sizeof h);
     Append(metadata, methods);
@@ -138,6 +150,9 @@ bool Linker::Layout(const Image& image, std::string& err) {
     Append(metadata, checkRefs);
     Append(metadata, callReturns);
     Append(metadata, callSites);
+    Append(metadata, inlined);
+    Append(metadata, inlinedSites);
+    Append(metadata, inlinedFrames);
     Append(metadata, strings);
     return true;
 }

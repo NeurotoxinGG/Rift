@@ -415,11 +415,9 @@ u64 Handle0(VmThread&, const u64*) { return RetLong(0); }
 
 u64 GetCallerClass(VmThread& t, const u64*) {
     Vm& vm = V(t);
-    Frame* f = t.top;
-    if (f)
-        f = f->parent;
-    for (; f; f = f->parent) {
-        JMethod* m = f->code->method;
+    auto frames = VirtualFrames(t.top);
+    for (usize i = 1; i < frames.size(); ++i) {
+        JMethod* m = frames[i].first;
         std::string_view owner = vm.Sym().Str(m->owner->name), name = vm.Sym().Str(m->name);
         if ((owner == "java/lang/reflect/Method" && name == "invoke") || owner.starts_with("jdk/internal/reflect/"))
             continue;
@@ -431,8 +429,7 @@ u64 GetCallerClass(VmThread& t, const u64*) {
 u64 GetClassContext(VmThread& t, const u64*) {
     Vm& vm = V(t);
     std::vector<RClass*> classes;
-    for (Frame* f = t.top; f; f = f->parent) {
-        JMethod* m = f->code->method;
+    for (auto [m, bci] : VirtualFrames(t.top)) {
         std::string_view owner = vm.Sym().Str(m->owner->name);
         if (owner.starts_with("jdk/internal/reflect/") ||
             (owner == "java/lang/reflect/Method" && vm.Sym().Str(m->name) == "invoke"))
@@ -450,8 +447,7 @@ u64 GetClassContext(VmThread& t, const u64*) {
 u64 WalkerCallerClass(VmThread& t, const u64*) {
     Vm& vm = V(t);
     int depth = 0;
-    for (Frame* f = t.top; f; f = f->parent) {
-        JMethod* m = f->code->method;
+    for (auto [m, bci] : VirtualFrames(t.top)) {
         std::string_view owner = vm.Sym().Str(m->owner->name);
         if (owner.starts_with("jdk/internal/reflect/") ||
             (owner == "java/lang/reflect/Method" && vm.Sym().Str(m->name) == "invoke"))

@@ -19,6 +19,13 @@ struct ImageMethod {
     std::vector<R6::Reloc> relocs;
     std::vector<u32> siteBcis;                       // bytecode index of each call site the frame pc names
     std::vector<std::pair<u32, u32>> callSites;      // return address offset and site of each call
+    struct Inlined {
+        std::string method; // key
+        u32 bci;
+        u32 parent;
+    };
+    std::vector<Inlined> inlined;                    // see FrameInfo::inlined
+    std::vector<std::pair<u32, u32>> inlinedSites;   // site and its innermost inlined frame
     std::vector<std::pair<std::string, u64>> checks; // layout facts the code relies on
     u32 literalBase = 0;                             // when built: see R6::CodeStats
     std::vector<std::pair<u32, u32>> literalUses;

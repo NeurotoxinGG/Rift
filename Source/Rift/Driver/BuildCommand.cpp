@@ -6,13 +6,16 @@
 #include "Rift/Cli/Diagnostics.h"
 #include "Rift/Cli/Progress.h"
 #include "Rift/ClassFile/ClassPath.h"
+#include "Rift/ClassFile/Descriptor.h"
 #include "Rift/Driver/Bundle.h"
+#include "Rift/Driver/Reachability.h"
 #include "Rift/Driver/ClassPathOptions.h"
 #include "Rift/Link/Linker.h"
 #include "Rift/Runtime/Image.h"
 #include "Rift/Runtime/Interpreter.h"
 #include "Rift/Runtime/Jit.h"
 #include "Rift/Runtime/Vm.h"
+#include "Rift/Universe/ProxyGenerator.h"
 #include "Rift/Universe/Universe.h"
 
 #include <algorithm>
@@ -23,6 +26,7 @@
 #include <cstdio>
 #include <format>
 #include <fstream>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -42,9 +46,13 @@ void DottedNames(std::span<const u8> b, std::unordered_set<std::string>& out) {
         usize start = i;
         while (i < b.size() && part(b[i]))
             ++i;
+        while (start < i && (b[start] == '.' || b[start] == '$'))
+            ++start;
         std::string n(reinterpret_cast<const char*>(b.data() + start), i - start);
         if (n.size() > 3 && n.find('.') != std::string::npos && n.front() != '.' && n.back() != '.') {
             std::replace(n.begin(), n.end(), '.', '/');
+            // Binary data written with writeUTF puts a length before each name, which can read as a letter.
+            out.insert(n.substr(1));
             out.insert(std::move(n));
         }
     }
@@ -231,25 +239,76 @@ int Build(const Args& args) {
     }
     pta.AddRuntimeRoots();
     pta.Run();
+    std::vector<std::pair<std::string, std::vector<u8>>> proxyFiles;
     // Service providers are found by name: those of a service the program loaded become roots, from the
     // application's service files and from the class library's module descriptors, within the modules it uses.
     {
         std::vector<std::pair<std::string, std::string>> provides;
-        std::vector<std::string> unused;
-        cp.ForEachLibraryModuleInfo([&](std::string_view, std::span<const u8> bytes) { ModuleInfo(bytes, unused, provides); });
+        std::unordered_map<std::string, std::vector<std::string>> moduleRequires;
+        cp.ForEachLibraryModuleInfo([&](std::string_view module, std::span<const u8> bytes) {
+            ModuleInfo(bytes, moduleRequires[std::string(module)], provides);
+        });
         std::unordered_map<std::string, std::string> moduleOf;
         cp.ForEachLibraryModuleFile([&](std::string_view path, std::string_view module) {
             if (path.ends_with(".class"))
                 moduleOf.emplace(path.substr(0, path.size() - 6), module);
         });
-        std::unordered_set<std::string> rooted, classNames, named;
+        std::unordered_set<std::string> rooted, classNames, named, namedPackages;
         std::unordered_set<const JMethod*> scanned;
         cp.ForEachClassName([&](std::string_view n) { classNames.emplace(n); });
-        // The application's metadata resources name classes for reflection, as plugin and service lists.
+        // The application's resources can name classes for reflection, as plugin and service lists. Those under
+        // META-INF are read always; others once reachable code names their path.
+        std::unordered_map<std::string, std::string> resourceOf;
         cp.ForEachApplicationResource([&](std::string_view path, std::span<const u8> bytes) {
-            if (path.starts_with("META-INF/"))
+            // Configuration files too, which libraries find by names they build, as logging configurations.
+            if (path.starts_with("META-INF/") ||
+                (bytes.size() < (64u << 10) && (path.ends_with(".xml") || path.ends_with(".properties"))))
                 DottedNames(bytes, named);
+            else if (bytes.size() < (1u << 20) && !path.ends_with(".png") && !path.ends_with(".ogg") &&
+                     !path.ends_with(".json") && !path.ends_with(".lang"))
+                resourceOf.emplace(path.substr(path.rfind('/') + 1), path);
         });
+        std::unordered_set<std::string> readResources;
+        std::vector<ReachabilityRule> rules = ParseReachability(BuiltinReachability());
+        for (std::string_view file : args.List("reflect")) {
+            std::ifstream in{std::string(file)};
+            if (!in) {
+                Diagnostics::Get().Error("cannot read " + std::string(file));
+                return 1;
+            }
+            std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            for (ReachabilityRule& r : ParseReachability(text))
+                rules.push_back(std::move(r));
+        }
+        std::vector<bool> applied(rules.size());
+        std::set<std::vector<JClass*>> proxies;
+        std::unordered_set<const JMethod*> proxyScanned;
+        std::unordered_set<const JClass*> annotationScanned, enumsRooted;
+        std::unordered_set<std::string> accessModes;
+        std::unordered_set<const JMethod*> varHandleRooted;
+        // A proxy class for each interface list the program can ask for; its methods are roots.
+        auto addProxy = [&](std::vector<JClass*> interfaces) -> bool {
+            if (interfaces.empty() || !proxies.insert(interfaces).second)
+                return false;
+            std::string error;
+            std::vector<u8> file;
+            JClass* p = ProxyClass(universe, interfaces, error, &file);
+            if (p && !file.empty())
+                proxyFiles.emplace_back(std::string(symbols.Str(p->name)) + ".class", std::move(file));
+            if (!p) {
+                Diagnostics::Get().Warning("proxy class: " + error);
+                return false;
+            }
+            if (std::getenv("RIFT_ROOT_TRACE"))
+                std::fprintf(stderr, "[root] proxy %s\n", symbols.Str(p->name).data());
+            for (JMethod& m : p->methods)
+                pta.AddRoot(&m);
+            return true;
+        };
+        std::unordered_map<std::string, std::vector<std::string>> classesIn;
+        for (const std::string& n : classNames)
+            if (usize slash = n.rfind('/'); slash != std::string::npos)
+                classesIn[n.substr(0, slash)].push_back(n);
         for (bool more = !std::getenv("RIFT_NO_NAMED_ROOTS"); more;) {
             more = false;
             std::unordered_set<std::string> modules{"java.base", "jdk.management", "jdk.zipfs", "jdk.crypto.mscapi",
@@ -258,6 +317,14 @@ int Build(const Args& args) {
             for (const auto& m : pta.Methods())
                 if (auto it = moduleOf.find(std::string(symbols.Str(m->method->owner->name))); it != moduleOf.end())
                     modules.insert(it->second);
+            // The modules those require come along in the executable, so the class library can find them by name.
+            for (std::vector<std::string> todo(modules.begin(), modules.end()); !todo.empty();) {
+                std::string mod = std::move(todo.back());
+                todo.pop_back();
+                for (const std::string& r : moduleRequires[mod])
+                    if (modules.insert(r).second)
+                        todo.push_back(r);
+            }
             auto provide = [&](const std::string& provider) {
                 if (auto it = moduleOf.find(provider); it != moduleOf.end() && !modules.contains(it->second))
                     return;
@@ -274,21 +341,48 @@ int Build(const Args& args) {
                         pta.AddRoot(&m), more = true;
                 }
             };
-            // A class that reachable code names in a string constant may be loaded by that name: its constructors and
-            // its annotated static methods are roots. Too broad to be the default: it doubles the code.
+            // String constants of reachable code: resource paths it reads, and with RIFT_NAMED_STRINGS, class names
+            // (too broad to be the default: it doubles the code).
+            static const bool namedStrings = std::getenv("RIFT_NAMED_STRINGS") != nullptr;
             for (const auto& m : pta.Methods()) {
-                if (!std::getenv("RIFT_NAMED_STRINGS") || !m->graph || !scanned.insert(m->method).second)
+                if (!m->graph || !scanned.insert(m->method).second)
                     continue;
                 for (u32 v = 0; v < m->graph->ValueCount(); ++v)
                     if (const HIR::Value& x = m->graph->V(v); x.op == HIR::Op::ConstString) {
                         std::string_view text = symbols.Str(Symbol{u32(x.aux)});
-                        if (text.find('.') != std::string_view::npos && text.find('/') == std::string_view::npos &&
-                            text.size() < 200) {
+                        if (usize slash = text.rfind('/'); slash != std::string_view::npos && text.size() < 300)
+                            if (auto it = resourceOf.find(std::string(text.substr(slash + 1)));
+                                it != resourceOf.end() && it->second.ends_with(text.substr(text.front() == '/')) &&
+                                readResources.insert(it->second).second) {
+                                std::vector<u8> bytes;
+                                bool fromLibrary = false;
+                                if (cp.Read(it->second, bytes, fromLibrary) && !fromLibrary)
+                                    DottedNames(bytes, named);
+                                if (std::getenv("RIFT_ROOT_TRACE"))
+                                    std::fprintf(stderr, "[root] resource %s\n", it->second.c_str());
+                            }
+                        if (namedStrings && text.find('.') != std::string_view::npos &&
+                            text.find('/') == std::string_view::npos && text.size() < 200) {
                             std::string n(text);
                             std::replace(n.begin(), n.end(), '.', '/');
                             named.insert(std::move(n));
                         }
                     }
+            }
+            // An application package named in a resource, as plugin packages in a logging configuration, names
+            // its annotated classes.
+            for (const std::string& n : std::vector<std::string>(named.begin(), named.end())) {
+                if (classNames.contains(n) || n.find('/') == std::string::npos || !namedPackages.insert(n).second)
+                    continue;
+                for (auto& [package, names] : classesIn) {
+                    if (package != n && !(package.starts_with(n) && package[n.size()] == '/'))
+                        continue;
+                    for (const std::string& cn : names) {
+                        JClass* c = universe.Lookup(cn);
+                        if (c && c->file && !cp.IsLibraryClass(c->name) && !c->file->annotations.empty())
+                            named.insert(cn);
+                    }
+                }
             }
             for (const std::string& n : named) {
                 if (!classNames.contains(n) || rooted.contains(n))
@@ -298,16 +392,184 @@ int Build(const Args& args) {
                 rooted.insert(n);
                 if (std::getenv("RIFT_ROOT_TRACE"))
                     std::fprintf(stderr, "[root] named %s\n", n.c_str());
+                // Loading by name initializes the class.
                 JClass* r = universe.Lookup(n);
-                if (!r || r->IsInterface())
+                if (!r)
                     continue;
                 for (JMethod& m : r->methods) {
                     std::string_view name = symbols.Str(m.name);
-                    if (m.info && m.info->code && name != "<clinit>" &&
-                        (name == "<init>" ? !r->IsAbstract() : m.IsStatic() && !m.info->annotations.empty()))
+                    if (m.info && m.info->code &&
+                        (name == "<clinit>" ||
+                         (!r->IsInterface() && (name == "<init>" ? !r->IsAbstract()
+                                                                 : m.IsStatic() && !m.info->annotations.empty()))))
                         pta.AddRoot(&m), more = true;
                 }
             }
+            // Reachability rules whose trigger has reachable code.
+            std::unordered_set<std::string> reachedOwners;
+            for (const auto& m : pta.Methods())
+                reachedOwners.emplace(symbols.Str(m->method->owner->name));
+            for (usize i = 0; i < rules.size(); ++i) {
+                const ReachabilityRule& r = rules[i];
+                if (applied[i] || r.action == "proxy" || (!r.trigger.empty() && !reachedOwners.contains(r.trigger)))
+                    continue;
+                applied[i] = true;
+                if (r.action == "strings") {
+                    std::vector<u8> bytes;
+                    bool fromLibrary = false;
+                    if (cp.Read(r.target + ".class", bytes, fromLibrary))
+                        DottedNames(bytes, named), more = true;
+                    continue;
+                }
+                std::vector<std::string> targets;
+                bool recursive = r.target.ends_with("/*");
+                std::string base = recursive ? r.target.substr(0, r.target.size() - 2) : r.target;
+                if (r.action != "package" && classNames.contains(base)) {
+                    targets.push_back(base);
+                } else {
+                    for (auto& [package, names] : classesIn)
+                        if (package == base || (recursive && package.starts_with(base + "/")))
+                            targets.insert(targets.end(), names.begin(), names.end());
+                }
+                for (const std::string& n : targets) {
+                    if (auto it = moduleOf.find(n); it != moduleOf.end() && !modules.contains(it->second))
+                        continue;
+                    JClass* c = universe.Lookup(n);
+                    if (!c)
+                        continue;
+                    if (std::getenv("RIFT_ROOT_TRACE"))
+                        std::fprintf(stderr, "[root] rule %s %s\n", r.action.c_str(), n.c_str());
+                    for (JMethod& m : c->methods) {
+                        std::string_view name = symbols.Str(m.name);
+                        if (!m.info || !m.info->code)
+                            continue;
+                        bool ctor = name == "<init>";
+                        bool take = name == "<clinit>" ? true
+                                    : c->IsInterface() ? r.action == "methods" && m.IsStatic()
+                                    : r.action == "methods" ? !(ctor && c->IsAbstract())
+                                    : r.action == "statics" ? m.IsStatic()
+                                                            : ctor && !c->IsAbstract();
+                        if (take)
+                            pta.AddRoot(&m), more = true;
+                    }
+                }
+            }
+            // Dynamic proxies: constant interface lists at the proxy factory's call sites, the annotations the
+            // application's reachable classes carry once annotations are read, and proxy rules.
+            for (const auto& m : pta.Methods()) {
+                if (!m->graph || !proxyScanned.insert(m->method).second)
+                    continue;
+                const HIR::Graph& G = *m->graph;
+                bool application = !cp.IsLibraryClass(m->method->owner->name);
+                for (u32 v = 0; v < G.ValueCount(); ++v) {
+                    const HIR::Value& x = G.V(v);
+                    // A class literal application code hands to a method taking a Class may be instantiated by
+                    // reflection, as plugin and driver registries do.
+                    if (application && (x.op == HIR::Op::InvokeStatic || x.op == HIR::Op::InvokeVirtual ||
+                                        x.op == HIR::Op::InvokeInterface || x.op == HIR::Op::InvokeSpecial)) {
+                        const JMethod* callee = x.Ptr<JMethod>();
+                        u32 k = callee->IsStatic() ? 0 : 1;
+                        MethodDescIterator it(symbols.Str(callee->desc));
+                        for (TypeDesc t; it.Next(t); ++k)
+                            if (k < x.operandCount && t.text == "Ljava/lang/Class;")
+                                if (const HIR::Value& a = G.V(G.Operand(v, k)); a.op == HIR::Op::ConstClass)
+                                    if (named.insert(std::string(symbols.Str(a.Ptr<JClass>()->name))).second)
+                                        more = true;
+                    }
+                    // A VarHandle access runs the same-named static method of the handle's implementation class.
+                    if (x.op == HIR::Op::InvokeHandle &&
+                        symbols.Str(x.Ptr<JMethod>()->owner->name) == "java/lang/invoke/VarHandle")
+                        if (accessModes.insert(std::string(symbols.Str(x.Ptr<JMethod>()->name))).second)
+                            more = true;
+                    if (x.op != HIR::Op::InvokeStatic || x.operandCount < 2)
+                        continue;
+                    const JMethod* target = x.Ptr<JMethod>();
+                    std::string_view tname = symbols.Str(target->name);
+                    if (symbols.Str(target->owner->name) != "java/lang/reflect/Proxy" ||
+                        (tname != "newProxyInstance" && tname != "getProxyClass"))
+                        continue;
+                    HIR::ValueId array = G.Operand(v, 1);
+                    std::vector<JClass*> list;
+                    for (u32 s = 0; s < G.ValueCount(); ++s) {
+                        const HIR::Value& st = G.V(s);
+                        if (st.op != HIR::Op::ArrayStore || G.Operand(s, 0) != array)
+                            continue;
+                        const HIR::Value& index = G.V(G.Operand(s, 1));
+                        const HIR::Value& value = G.V(G.Operand(s, 2));
+                        if (index.op != HIR::Op::Const || value.op != HIR::Op::ConstClass)
+                            continue;
+                        usize at = usize(index.aux);
+                        if (list.size() <= at)
+                            list.resize(at + 1, nullptr);
+                        list[at] = value.Ptr<JClass>();
+                    }
+                    if (!list.empty() && std::find(list.begin(), list.end(), nullptr) == list.end())
+                        more |= addProxy(list);
+                }
+            }
+            // JNA binds each native library interface through a proxy.
+            if (reachedOwners.contains("com/sun/jna/Library$Handler"))
+                if (JClass* library = universe.Loaded("com/sun/jna/Library"))
+                    for (JClass* c : std::vector<JClass*>(universe.Classes().begin(), universe.Classes().end()))
+                        if (c != library && c->IsInterface() && universe.IsAssignable(c, library))
+                            more |= addProxy({c});
+            if (reachedOwners.contains("sun/reflect/annotation/AnnotationParser")) {
+                // Annotation types, then the annotations on those types themselves, such as @Retention.
+                std::vector<JClass*> todo;
+                for (const auto& m : pta.Methods())
+                    todo.push_back(m->method->owner);
+                while (!todo.empty()) {
+                    JClass* c = todo.back();
+                    todo.pop_back();
+                    if (!c->file || !annotationScanned.insert(c).second)
+                        continue;
+                    std::vector<Symbol> types;
+                    AnnotationTypes(*c, c->file->annotations, types);
+                    for (const MethodInfo& mi : c->file->methods) {
+                        AnnotationTypes(*c, mi.annotations, types);
+                        AnnotationTypes(*c, mi.parameterAnnotations, types, true);
+                    }
+                    for (const FieldInfo& fi : c->file->fields)
+                        AnnotationTypes(*c, fi.annotations, types);
+                    for (Symbol t : types) {
+                        std::string_view d = symbols.Str(t);
+                        if (d.size() < 3 || d.front() != 'L')
+                            continue;
+                        if (JClass* a = universe.Lookup(d.substr(1, d.size() - 2)); a && a->IsInterface()) {
+                            more |= addProxy({a});
+                            todo.push_back(a);
+                        }
+                    }
+                }
+            }
+            for (const ReachabilityRule& r : rules)
+                if (r.action == "proxy" && (r.trigger.empty() || reachedOwners.contains(r.trigger))) {
+                    std::vector<JClass*> list;
+                    for (usize at = 0; at <= r.target.size();) {
+                        usize comma = std::min(r.target.find(',', at), r.target.size());
+                        if (JClass* i = universe.Lookup(r.target.substr(at, comma - at)))
+                            list.push_back(i);
+                        at = comma + 1;
+                    }
+                    more |= addProxy(list);
+                }
+            for (JClass* k : pta.Instantiated()) {
+                std::string_view n = symbols.Str(k->name);
+                if (!n.starts_with("java/lang/invoke/VarHandle"))
+                    continue;
+                for (JClass* c = k; c && symbols.Str(c->name) != "java/lang/invoke/VarHandle"; c = c->super)
+                    for (JMethod& m : c->methods)
+                        if (m.IsStatic() && m.info && m.info->code && accessModes.contains(std::string(symbols.Str(m.name))) &&
+                            varHandleRooted.insert(&m).second)
+                            pta.AddRoot(&m), more = true;
+            }
+            // Enum constants are read through values() by reflection, as EnumSet and valueOf do.
+            for (JClass* k : pta.Instantiated())
+                for (JClass* c = k; c && c->super; c = c->super)
+                    if (symbols.Str(c->super->name) == "java/lang/Enum" && enumsRooted.insert(c).second)
+                    for (JMethod& m : c->methods)
+                        if (m.IsStatic() && symbols.Str(m.name) == "values" && m.info && m.info->code)
+                            pta.AddRoot(&m), more = true;
             if (universe.Loaded("java/util/ServiceLoader"))
                 for (auto& [service, provider] : provides)
                     if (universe.Loaded(service))
@@ -342,15 +604,34 @@ int Build(const Args& args) {
                 pta.Run();
         }
     }
+    if (const char* dump = std::getenv("RIFT_PTA_DUMP"))
+        for (const auto& rm : pta.Methods()) {
+            std::string owner(symbols.Str(rm->method->owner->name));
+            if (!rm->graph || (owner + "." + std::string(symbols.Str(rm->method->name))).find(dump) == std::string::npos)
+                continue;
+            const HIR::Graph& G = *rm->graph;
+            for (HIR::ValueId v = 0; v < G.ValueCount(); ++v) {
+                const HIR::Value& x = G.V(v);
+                if (!HIR::IsInvoke(x.op) || !x.operandCount)
+                    continue;
+                auto types = pta.TypesOf(*rm, G.Operand(v, 0));
+                std::fprintf(stderr, "[pta] %s.%s -> %s.%s receivers=%zu:", owner.c_str(),
+                             symbols.Str(rm->method->name).data(), symbols.Str(x.Ptr<JMethod>()->owner->name).data(),
+                             symbols.Str(x.Ptr<JMethod>()->name).data(), types.size());
+                for (usize i = 0; i < types.size() && i < 6; ++i)
+                    std::fprintf(stderr, " %s", (types[i] & 0x80000000u) ? "<class>"
+                                                 : symbols.Str(universe.Classes()[types[i]]->name).data());
+                std::fprintf(stderr, "\n");
+            }
+        }
     std::vector<JMethod*> methods;
     for (const auto& m : pta.Methods())
-        // Static initializers run once; the interpreter handles them without spending image space.
-        if (m->method->info && m->method->info->code && !m->method->IsNative() && !m->method->IsAbstract() &&
-            symbols.Str(m->method->name) != "<clinit>")
+        // Static initializers too: the executable has no interpreter.
+        if (m->method->info && m->method->info->code && !m->method->IsNative() && !m->method->IsAbstract())
             methods.push_back(m->method);
     if (std::getenv("RIFT_ROOT_TRACE"))
         for (JMethod* m : methods)
-            std::fprintf(stderr, "[m] %s\n", symbols.Str(m->owner->name).data());
+            std::fprintf(stderr, "[m] %s.%s\n", symbols.Str(m->owner->name).data(), symbols.Str(m->name).data());
     std::vector<JClass*> instantiated(pta.Instantiated().begin(), pta.Instantiated().end());
     // Methods a training run reached that the analysis does not see, such as reflective calls.
     std::unordered_set<JMethod*> chosen(methods.begin(), methods.end());
@@ -426,6 +707,9 @@ int Build(const Args& args) {
                 }
                 b.jars.push_back({std::filesystem::path(e).filename().string(), std::move(data)});
             }
+            // Proxy classes made at build time load by name like any application class.
+            if (!proxyFiles.empty())
+                b.jars.push_back({"rift-proxies.jar", JarOf(proxyFiles)});
             // The class library classes the program was built against travel with it, so it runs without a JDK.
             // That is every class library class the program loaded, and the closure of the classes their constant
             // pools name, which covers annotation types and classes found by name in the library itself.

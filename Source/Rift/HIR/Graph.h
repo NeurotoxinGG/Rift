@@ -6,6 +6,7 @@
 #include "Rift/Support/Arena.h"
 
 #include <initializer_list>
+#include <unordered_map>
 #include <span>
 #include <vector>
 
@@ -98,6 +99,24 @@ public:
     const Stamp& StampOf(ValueId v) const { return m_stamps[v]; }
 
     ValueId AddParam(BlockId b, Type t);
+
+    // Calls that came from inlined code run in a chain of inlined frames: each a method at a bytecode index, called
+    // from its parent frame, or from the graph's own method at the call's bci when parent is 0. Ids count from 1.
+    struct InlineFrame {
+        JMethod* method;
+        u32 bci;
+        u32 parent;
+    };
+    std::vector<InlineFrame> inlineFrames;
+    std::unordered_map<ValueId, u32> inlineOf;
+    u32 InlineOf(ValueId v) const {
+        auto it = inlineOf.find(v);
+        return it == inlineOf.end() ? 0 : it->second;
+    }
+    u32 AddInlineFrame(JMethod* method, u32 bci, u32 parent) {
+        inlineFrames.push_back({method, bci, parent});
+        return u32(inlineFrames.size());
+    }
     ValueId Append(BlockId b, Op op, Type t, std::span<const ValueId> operands = {}, u64 aux = 0);
     ValueId Append(BlockId b, Op op, Type t, std::initializer_list<ValueId> operands, u64 aux = 0) {
         return Append(b, op, t, std::span<const ValueId>(operands.begin(), operands.size()), aux);

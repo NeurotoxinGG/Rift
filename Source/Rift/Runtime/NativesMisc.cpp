@@ -1,5 +1,6 @@
 #include "Rift/ClassFile/ClassPath.h"
 #include "Rift/Runtime/NativeSupport.h"
+#include "Rift/Universe/ProxyGenerator.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -43,6 +44,23 @@ u64 FindBootstrapClass(VmThread& t, const u64* a) {
 Object* Define(VmThread& t, const u8* data, i32 len) {
     Vm& vm = V(t);
     std::string err;
+    // A proxy class the build made ahead of time stands in for the one the class library generated.
+    std::vector<std::string> interfaces;
+    if (ProxyInterfaces({data, usize(len)}, interfaces)) {
+        std::vector<JClass*> classes;
+        for (const std::string& n : interfaces)
+            if (JClass* i = vm.U().Lookup(n))
+                classes.push_back(i);
+        if (classes.size() == interfaces.size())
+            if (JClass* p = vm.U().Lookup(ProxyName(vm.U(), classes)))
+                return vm.Mirror(t, vm.Class(p));
+        if (std::getenv("RIFT_IMAGE_TRACE")) {
+            std::string list;
+            for (const std::string& n : interfaces)
+                list += (list.empty() ? "" : ",") + n;
+            std::fprintf(stderr, "[image] no proxy class built for %s\n", list.c_str());
+        }
+    }
     JClass* c = vm.U().DefineClass(std::vector<u8>(data, data + len), err);
     if (!c) {
         Throw(t, "java/lang/ClassFormatError", err);

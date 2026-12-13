@@ -20,6 +20,14 @@ struct LinkedMethod {
     u32 slots, slotCount;
     u32 sites, siteCount;
     u32 checks, checkCount;
+    u32 inlined, inlinedCount;          // inlined frames
+    u32 inlinedSites, inlinedSiteCount; // sites inside inlined code, ascending, with their innermost frame
+};
+
+struct LinkedInlined {
+    u32 method; // string offset of its key
+    u32 bci;
+    u32 parent;
 };
 
 struct LinkedCheck {
@@ -30,11 +38,11 @@ struct LinkedCheck {
 
 struct LinkedHeader {
     u32 magic, version;
-    u32 methods, slots, slotRefs, sites, checks, checkRefs, stringBytes, calls;
+    u32 methods, slots, slotRefs, sites, checks, checkRefs, stringBytes, calls, inlined, inlinedSites;
 };
 
 constexpr u32 LinkedMagic = 0x4b4e4c52; // RLNK
-constexpr u32 LinkedVersion = 2;
+constexpr u32 LinkedVersion = 3;
 
 class LinkedImage {
 public:
@@ -75,6 +83,9 @@ public:
         take(checkRefs, h.checkRefs);
         take(callReturns, h.calls);
         take(callSites, h.calls);
+        take(inlined, h.inlined);
+        take(inlinedSites, h.inlinedSites);
+        take(inlinedFrames, h.inlinedSites);
         std::span<const char> strings;
         take(strings, h.stringBytes);
         m_strings = strings.data();
@@ -92,6 +103,8 @@ public:
     std::span<const LinkedCheck> checks;
     std::span<const u32> checkRefs;
     std::span<const u32> callReturns, callSites;
+    std::span<const LinkedInlined> inlined;
+    std::span<const u32> inlinedSites, inlinedFrames;
 
 private:
     const char* m_strings = nullptr;

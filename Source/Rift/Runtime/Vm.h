@@ -108,6 +108,12 @@ struct Frame {
 
 // The bytecode index a frame is at: compiled frames find their call by its return address on the stack.
 u32 FrameBci(const Frame* f);
+// The site a frame is suspended at.
+u32 FrameSite(const Frame* f);
+// The frames of methods a compiled frame inlined, innermost first, then the frame's own method: method and bci.
+void ForEachVirtualFrame(const Frame* f, const std::function<void(JMethod*, u32)>& fn);
+// The thread's frames as the program sees them, inlined ones included, innermost first.
+std::vector<std::pair<JMethod*, u32>> VirtualFrames(const Frame* top);
 
 // The interpreter's slot stack. Its pages are committed up front but zero-filled by the OS on first touch, so a
 // thread only costs the memory its deepest call chain used.

@@ -193,15 +193,14 @@ void Natives::FillInStackTrace(VmThread& t, Object* throwable) {
     }
     std::vector<i64> frames;
     bool skipping = true;
-    for (Frame* f = t.top; f; f = f->parent) {
-        JMethod* m = f->code->method;
+    for (auto [m, bci] : VirtualFrames(t.top)) {
         if (skipping) {
             std::string_view name = m_vm.Sym().Str(m->name);
             if (name == "fillInStackTrace" || (name == "<init>" && m_vm.IsInstance(throwable, m_vm.Class(m->owner))))
                 continue;
             skipping = false;
         }
-        frames.push_back(i64(m->id) << 32 | FrameBci(f));
+        frames.push_back(i64(m->id) << 32 | bci);
     }
     RClass* longArray = m_vm.ArrayClass(m_vm.PrimitiveClass(BasicType::Long));
     RootScope roots(t);

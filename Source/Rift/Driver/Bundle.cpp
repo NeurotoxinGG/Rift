@@ -430,6 +430,7 @@ int RunBundle(std::span<const u8> payload, int argc, char** argv) {
             }
             vm.Interp().GetJit().AddLinked(linked, text.data(),
                                            reinterpret_cast<u64*>(const_cast<u8*>(table.data())));
+            vm.Interp().SetClosedWorld();
             BootMark("image");
             (void)t;
             return true;

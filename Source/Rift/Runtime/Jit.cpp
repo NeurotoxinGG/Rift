@@ -632,6 +632,7 @@ private:
     MV m_bump = M::None;     // the heap's bump state, for functions that allocate
     std::unordered_map<u64, MB> m_throwers; // the throwing block by kind and exit
     u32 m_site = M::None;                   // the site of the calls being lowered
+    H::ValueId m_value = NoIndex;           // the value being lowered
     bool m_leaf = false;
     std::string m_error;
 };
@@ -688,6 +689,14 @@ void Lowering::SetSite(u32 bci) {
     m_frameCode.insns.push_back(in);
     // The calls that follow name the site by their return addresses.
     m_site = u32(m_frameCode.insns.size() - 1);
+    if (u32 frame = m_value == NoIndex ? 0 : G.InlineOf(m_value)) {
+        if (m_frameCode.inlinedStore.size() < G.inlineFrames.size())
+            for (usize i = m_frameCode.inlinedStore.size(); i < G.inlineFrames.size(); ++i)
+                m_frameCode.inlinedStore.push_back(
+                    {G.inlineFrames[i].method, G.inlineFrames[i].bci, G.inlineFrames[i].parent});
+        m_frameCode.inlinedSiteStore.push_back(m_site);
+        m_frameCode.inlinedFrameStore.push_back(frame);
+    }
 }
 
 void Lowering::PushFrame() {
@@ -2123,6 +2132,7 @@ bool Lowering::Run(std::string& error) {
             return false;
         }
         for (H::ValueId v = G.B(hb).first; v != NoIndex; v = G.V(v).next) {
+            m_value = v;
             bool ok = v == term ? LowerTerminator(hb, v) : LowerValue(v);
             if (!ok) {
                 error = m_error.empty() ? "lowering failed" : m_error;
@@ -2548,6 +2558,13 @@ bool Jit::CompileForImage(VmThread& t, JMethod* m, ImageMethod& out, std::string
     out.callSites = std::move(stats.callSites);
     for (const Insn& in : frameCode.insns)
         out.siteBcis.push_back(in.bci);
+    for (const FrameInfo::InlinedFrame& fr : frameCode.inlinedStore)
+        out.inlined.push_back({std::string(m_vm.Sym().Str(fr.method->owner->name)) + "." +
+                                   std::string(m_vm.Sym().Str(fr.method->name)) +
+                                   std::string(m_vm.Sym().Str(fr.method->desc)),
+                               fr.bci, fr.parent});
+    for (usize i = 0; i < frameCode.inlinedSiteStore.size(); ++i)
+        out.inlinedSites.push_back({frameCode.inlinedSiteStore[i], frameCode.inlinedFrameStore[i]});
     out.checks = lower.Checks();
     out.checks.push_back({"cpu", CpuMask(R6::Target())});
     return true;
@@ -2681,6 +2698,23 @@ bool Jit::InstallLinked(VmThread& t, u32 index, std::string& err) {
     frame->callCount = lm.callCount;
     frame->callReturns = m_linked.callReturns.data() + lm.calls;
     frame->callSites = m_linked.callSites.data() + lm.calls;
+    if (lm.inlinedSiteCount) {
+        for (u32 i = 0; i < lm.inlinedCount; ++i) {
+            const LinkedInlined& fr = m_linked.inlined[lm.inlined + i];
+            frame->inlinedStore.push_back({FindMethod(m_linked.Str(fr.method)), fr.bci, fr.parent});
+        }
+        for (u32 i = 0; i < lm.inlinedSiteCount; ++i) {
+            u32 id = m_linked.inlinedFrames[lm.inlinedSites + i];
+            if (id && id <= frame->inlinedStore.size() && frame->inlinedStore[id - 1].method) {
+                frame->inlinedSiteStore.push_back(m_linked.inlinedSites[lm.inlinedSites + i]);
+                frame->inlinedFrameStore.push_back(id);
+            }
+        }
+        frame->inlined = frame->inlinedStore.data();
+        frame->inlinedSiteCount = u32(frame->inlinedSiteStore.size());
+        frame->inlinedSites = frame->inlinedSiteStore.data();
+        frame->inlinedFrameOf = frame->inlinedFrameStore.data();
+    }
     for (u32 i = 0; i < lm.slotCount; ++i) {
         u32 slot = m_linked.slotRefs[lm.slots + i];
         if (m_slotFilled[slot])
@@ -2790,6 +2824,13 @@ bool Jit::Install(VmThread& t, const ImageMethod& im, std::string& err) {
         in.bci = bci;
         frame->insns.push_back(in);
     }
+    for (const ImageMethod::Inlined& fr : im.inlined)
+        frame->inlinedStore.push_back({FindMethod(fr.method), fr.bci, fr.parent});
+    for (auto [site, id] : im.inlinedSites)
+        if (id && id <= frame->inlinedStore.size() && frame->inlinedStore[id - 1].method) {
+            frame->inlinedSiteStore.push_back(site);
+            frame->inlinedFrameStore.push_back(id);
+        }
     frame->Publish();
     std::vector<u64> values(im.symbols.size());
     for (usize i = 0; i < im.symbols.size(); ++i)

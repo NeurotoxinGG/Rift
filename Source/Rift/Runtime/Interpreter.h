@@ -4,6 +4,8 @@
 #include "Rift/HIR/Type.h"
 #include "Rift/Runtime/Vm.h"
 
+#include <cstdlib>
+
 namespace Rift::Runtime {
 
 struct Insn {
@@ -74,6 +76,17 @@ struct FrameInfo {
     const u32* callReturns = nullptr;
     const u32* callSites = nullptr;
     static constexpr u32 ExplicitSite = 0xfffffffe;
+    // Sites inside inlined code: the innermost inlined frame of each, by ascending site. A frame runs its method at a
+    // bci and is called from its parent, or from this frame's own method at the site's bci when parent is 0.
+    struct InlinedFrame {
+        JMethod* method;
+        u32 bci;
+        u32 parent; // id counting from 1
+    };
+    const InlinedFrame* inlined = nullptr;
+    u32 inlinedSiteCount = 0;
+    const u32* inlinedSites = nullptr;
+    const u32* inlinedFrameOf = nullptr;
 };
 
 struct MethodCode : FrameInfo {
@@ -88,6 +101,8 @@ struct MethodCode : FrameInfo {
     std::vector<i32> switchKeys;
     std::vector<u32> bcis;
     std::vector<u32> returnStore, siteStore;
+    std::vector<InlinedFrame> inlinedStore;
+    std::vector<u32> inlinedSiteStore, inlinedFrameStore;
     void SetCalls(const u8* start, usize size, std::span<const std::pair<u32, u32>> calls) {
         code = start;
         codeSize = u32(size);
@@ -109,6 +124,10 @@ struct MethodCode : FrameInfo {
         siteCount = u32(bcis.size());
         siteBcis = bcis.data();
         refSlots = refSlotStore.data();
+        inlined = inlinedStore.data();
+        inlinedSiteCount = u32(inlinedSiteStore.size());
+        inlinedSites = inlinedSiteStore.data();
+        inlinedFrameOf = inlinedFrameStore.data();
     }
 };
 
@@ -139,6 +158,14 @@ private:
     MethodCode* Compile(VmThread& t, JMethod* m);
 
     JitEntry Tier(VmThread& t, JMethod* m);
+public:
+    // A closed world runs only code compiled ahead of time: no interpreter, no JIT.
+    void SetClosedWorld() {
+        m_closedWorld = !std::getenv("RIFT_ALLOW_INTERP");
+        m_threshold = ~0u;
+    }
+private:
+    bool m_closedWorld = false;
 
     Vm& m_vm;
     std::vector<MethodCode*> m_codes;

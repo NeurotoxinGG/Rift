@@ -1,3 +1,4 @@
+#include <set>
 #include "Rift/Analysis/PointsTo.h"
 
 #include "Rift/HIR/GraphBuilder.h"
@@ -113,6 +114,7 @@ struct PointsTo::State {
     JClass* javaLangClass = nullptr;
     std::vector<u32> classObjects;
     std::unordered_set<u32> classObjectSet;
+    std::unordered_set<u64> coneReflects; // api << 32 | member name of reflection on unknown classes
     std::unordered_set<u64> reflected;
     std::unordered_map<u64, JMethod*> dispatch;
     std::vector<DispatchGroup> groups;
@@ -186,6 +188,8 @@ struct PointsTo::State {
             Instantiate(javaLangClass);
             classObjects.push_back(id);
             FeedCones(javaLangClass, id);
+            for (u64 r : std::vector<u64>(coneReflects.begin(), coneReflects.end()))
+                Reflect(mirrored, ReflectApi(r >> 32), Symbol{u32(r)});
         }
         Add(n, std::span<const u32>(&id, 1));
     }
@@ -342,6 +346,11 @@ struct PointsTo::State {
             return true;
         }
         case SiteKind::Reflect:
+            // A member asked for by a constant name, on a class not known here: every class whose Class object
+            // the program has can answer it.
+            if (site.b != 0 && site.b != NoIndex && coneReflects.insert(u64(site.a) << 32 | site.b).second)
+                for (u32 id : std::vector<u32>(classObjects))
+                    Reflect(u.Classes()[id & ~ClassObjectBit], ReflectApi(site.a), Symbol{site.b});
             ++openReflectionSites;
             return true;
         case SiteKind::ArrayLoad:
@@ -634,10 +643,138 @@ struct PointsTo::State {
         }
     }
 
-    void ReflectionCall(JMethod* target, const Graph& G, ValueId v, const std::vector<u32>& args, u32 result,
-                        JMethod* caller) {
-        if (target->owner != javaLangClass || IsInternalReflectionCaller(sym.Str(caller->owner->name)))
+    // Methods that load a class by a name they are passed: the parameter, and the node the loaded class flows to.
+    std::unordered_map<JMethod*, std::vector<std::pair<u32, u32>>> nameParams;
+    struct Invoke {
+        ReachableMethod* caller;
+        ValueId value;
+        JMethod* target;
+    };
+    std::vector<Invoke> invokes;
+    std::set<std::tuple<usize, u32, u32>> namesDone;
+    // Methods that look up a member by a name they are passed: the parameter, the api and the class node.
+    struct MemberParam {
+        u32 param;
+        ReflectApi api;
+        u32 classNode;
+    };
+    std::unordered_map<JMethod*, std::vector<MemberParam>> memberParams;
+    std::set<std::tuple<usize, u32, u32, u32>> membersDone;
+
+    void MemberOperand(const Graph& G, ValueId name, ReflectApi api, u32 classNode, JMethod* caller) {
+        const Value& a = G.V(name);
+        if (a.op == Op::ConstString) {
+            Observe(classNode, NewSite(SiteKind::Reflect, u32(api), u32(a.aux)));
             return;
+        }
+        const auto& params = G.B(G.Entry()).params;
+        if (auto it = std::find(params.begin(), params.end(), name); it != params.end())
+            memberParams[caller].push_back({u32(it - params.begin()), api, classNode});
+    }
+
+    // A class name reaching a loader: a constant resolves now; a parameter makes the caller a loader by name too.
+    void NameOperand(const Graph& G, ValueId name, u32 result, JMethod* caller) {
+        const Value& a = G.V(name);
+        if (a.op == Op::ConstString) {
+            std::string internal(sym.Str(Symbol{u32(a.aux)}));
+            std::replace(internal.begin(), internal.end(), '.', '/');
+            if (internal.find('[') == std::string::npos)
+                if (JClass* c = u.Lookup(internal)) {
+                    Initialize(c);
+                    AddClassObject(result, c);
+                }
+            return;
+        }
+        const auto& params = G.B(G.Entry()).params;
+        if (auto it = std::find(params.begin(), params.end(), name); it != params.end())
+            nameParams[caller].push_back({u32(it - params.begin()), result});
+    }
+
+    // Constant names passed to loaders by name, through any number of calls. Returns whether anything was added.
+    bool ResolveNames() {
+        bool changed = false;
+        auto visit = [&](usize key, ReachableMethod* caller, ValueId value, JMethod* target) {
+            if (auto mt = memberParams.find(target); mt != memberParams.end() && caller && caller->graph) {
+                std::vector<MemberParam> list = mt->second;
+                const Graph& G = *caller->graph;
+                for (const MemberParam& p : list)
+                    if (p.param < G.V(value).operandCount &&
+                        membersDone.insert({key, p.param, u32(p.api), p.classNode}).second) {
+                        MemberOperand(G, G.Operand(value, p.param), p.api, p.classNode, caller->method);
+                        changed = true;
+                    }
+            }
+            auto it = nameParams.find(target);
+            if (it == nameParams.end() || !caller || !caller->graph)
+                return;
+            std::vector<std::pair<u32, u32>> list = it->second;
+            const Graph& G = *caller->graph;
+            for (auto [k, result] : list)
+                if (k < G.V(value).operandCount && namesDone.insert({key, k, result}).second) {
+                    NameOperand(G, G.Operand(value, k), result, caller->method);
+                    changed = true;
+                }
+        };
+        for (usize i = 0; i < invokes.size(); ++i)
+            visit(i, invokes[i].caller, invokes[i].value, invokes[i].target);
+        for (usize i = 0; i < calls.size(); ++i)
+            for (JMethod* t : calls[i].targets)
+                visit(invokes.size() + i, calls[i].method, calls[i].value, t);
+        return changed;
+    }
+
+    // The classes a value can only be: class literals and Class.forName of constant names, through block params.
+    bool ConstClasses(const Graph& G, ValueId value, std::vector<JClass*>& out, u32 depth) {
+        const Value& a = G.V(value);
+        if ((a.op == Op::NullCheck || a.op == Op::CheckCast) && a.operandCount && depth <= 8)
+            return ConstClasses(G, G.Operand(value, 0), out, depth + 1);
+        if (a.op == Op::ConstClass) {
+            out.push_back(a.Ptr<JClass>());
+            return true;
+        }
+        if (a.op == Op::InvokeStatic && a.operandCount >= 1 && a.Ptr<JMethod>()->owner == javaLangClass &&
+            sym.Str(a.Ptr<JMethod>()->name) == "forName") {
+            const Value& n = G.V(G.Operand(value, 0));
+            if (n.op != Op::ConstString)
+                return false;
+            std::string internal(sym.Str(Symbol{u32(n.aux)}));
+            std::replace(internal.begin(), internal.end(), '.', '/');
+            JClass* c = internal.find('[') == std::string::npos ? u.Lookup(internal) : nullptr;
+            if (c)
+                out.push_back(c);
+            return c != nullptr;
+        }
+        if (depth > 8)
+            return false;
+        const Block& b = G.B(a.block);
+        auto it = std::find(b.params.begin(), b.params.end(), value);
+        if (it == b.params.end() || b.preds.empty() || a.block == G.Entry())
+            return false;
+        u32 index = u32(it - b.params.begin());
+        std::vector<ValueId> scratch;
+        for (const PredEdge& p : b.preds) {
+            std::span<const ValueId> edgeArgs = G.EdgeArgs(p.block, p.succIndex, scratch);
+            if (index >= edgeArgs.size() || edgeArgs[index] == value ||
+                !ConstClasses(G, edgeArgs[index], out, depth + 1))
+                return false;
+        }
+        return true;
+    }
+
+    void ReflectionCall(JMethod* target, const Graph& G, ValueId v, const std::vector<u32>& args, u32 result,
+                        JMethod* caller, ReachableMethod* rm) {
+        invokes.push_back({rm, v, target});
+        if (IsInternalReflectionCaller(sym.Str(caller->owner->name)))
+            return;
+        if (sym.Str(target->name) == "loadClass" && G.V(v).operandCount >= 2 &&
+            sym.Str(target->desc).starts_with("(Ljava/lang/String;")) {
+            for (JClass* c = target->owner; c; c = c->super)
+                if (sym.Str(c->name) == "java/lang/ClassLoader") {
+                    NameOperand(G, G.Operand(v, 1), result, caller);
+                    break;
+                }
+            return;
+        }
         std::string_view name = sym.Str(target->name);
         auto constString = [&](u32 operand) -> Symbol {
             if (operand >= G.V(v).operandCount)
@@ -645,10 +782,29 @@ struct PointsTo::State {
             const Value& a = G.V(G.Operand(v, operand));
             return a.op == Op::ConstString ? Symbol{u32(a.aux)} : Symbol{};
         };
+        // Method handle lookups reach their members as reflection does: Lookup.findX(Class, String, ...).
+        if (sym.Str(target->owner->name) == "java/lang/invoke/MethodHandles$Lookup" && args.size() > 1 &&
+            args[1] != NoIndex) {
+            Symbol member = constString(2);
+            if (name == "findVirtual" || name == "findStatic" || name == "findSpecial") {
+                Observe(args[1], NewSite(SiteKind::Reflect, u32(ReflectApi::Methods), member.id));
+                Observe(args[1], NewSite(SiteKind::Reflect, u32(ReflectApi::PublicMethods), member.id));
+            } else if (name == "findConstructor") {
+                Observe(args[1], NewSite(SiteKind::Reflect, u32(ReflectApi::Constructors), 0));
+            } else if (name.starts_with("findGetter") || name.starts_with("findSetter") ||
+                       name.starts_with("findStaticGetter") || name.starts_with("findStaticSetter")) {
+                Observe(args[1], NewSite(SiteKind::Reflect, u32(ReflectApi::Fields), member.id));
+            }
+            return;
+        }
+        if (target->owner != javaLangClass)
+            return;
         if (name == "forName") {
             Symbol cls = constString(0);
             if (!cls.id) {
                 ++dynamicLoads;
+                if (G.V(v).operandCount)
+                    NameOperand(G, G.Operand(v, 0), result, caller);
                 return;
             }
             std::string internal(sym.Str(cls));
@@ -676,8 +832,17 @@ struct PointsTo::State {
             api = ReflectApi::Fields;
         else
             return;
+        // A receiver that is a known class is resolved here: its node may have merged into the cone of all classes.
+        std::vector<JClass*> known;
+        if (G.V(v).operandCount && ConstClasses(G, G.Operand(v, 0), known, 0))
+            for (JClass* c : known)
+                Reflect(c, api, member);
         if (!args.empty())
             Observe(args[0], NewSite(SiteKind::Reflect, u32(api), member.id));
+        // A member name passed in resolves at the callers that pass a constant.
+        if (!member.id && !args.empty() && args[0] != NoIndex && G.V(v).operandCount > 1 &&
+            (name == "getMethod" || name == "getDeclaredMethod" || name == "getField" || name == "getDeclaredField"))
+            MemberOperand(G, G.Operand(v, 1), api, args[0], caller);
     }
 
     void ApplyNative(JMethod* m, const std::vector<u32>& args, u32 result) {
@@ -698,6 +863,31 @@ struct PointsTo::State {
             Observe(args[2], s);
             return;
         }
+        // The standard streams are set by natives.
+        if (owner == "java/lang/System" && (name == "setOut0" || name == "setErr0" || name == "setIn0") &&
+            !args.empty()) {
+            std::string_view field = name == "setOut0" ? "out" : name == "setErr0" ? "err" : "in";
+            std::string_view type = name == "setIn0" ? "Ljava/io/InputStream;" : "Ljava/io/PrintStream;";
+            if (JField* f = m->owner->DeclaredField(sym.Intern(field), sym.Intern(type)))
+                AddEdge(args[0], FieldNode(f));
+            return;
+        }
+        // A reference's referent, which the collector keeps for get0.
+        if (owner == "java/lang/ref/Reference" && name == "get0" && result != NoIndex) {
+            if (JField* f = m->owner->DeclaredField(sym.Intern("referent"), sym.Intern("Ljava/lang/Object;")))
+                AddEdge(FieldNode(f), result);
+            return;
+        }
+        // Natives that make library objects.
+        if (name == "getConstantPool" && result != NoIndex)
+            if (JClass* pool = u.Lookup("jdk/internal/reflect/ConstantPool")) {
+                Instantiate(pool);
+                AddEdge(Declared(pool), result);
+                return;
+            }
+        if (owner == "java/net/NetworkInterface" && result != NoIndex)
+            if (JClass* ni = u.Lookup("java/net/NetworkInterface"))
+                Instantiate(ni);
         if (name == "start0" && owner == "java/lang/Thread") {
             if (JMethod* run = m->owner->DeclaredMethod(sym.Intern("run"), sym.Intern("()V")))
                 VirtualCall(run, {args[0]}, NoIndex);
@@ -900,7 +1090,7 @@ void PointsTo::State::Process(ReachableMethod& rm) {
                     if (cls && field.id)
                         MarkUnsafeField(cls, field);
                 }
-                ReflectionCall(target, G, v, args, result, m);
+                ReflectionCall(target, G, v, args, result, m, &rm);
                 if (x.op == Op::InvokeHandle) {
                     bool varHandle = target->owner->name == u.Names().javaLangInvokeVarHandle;
                     u32 obj = NoIndex;
@@ -1080,6 +1270,27 @@ void PointsTo::AddRuntimeRoots() {
             for (JMethod& m : c->methods)
                 if (s.sym.Str(m.name) == name)
                     AddRoot(&m);
+    // Reference fields the runtime writes: any object of the field's type may be there, and those it creates
+    // itself are instantiated.
+    static constexpr std::string_view RuntimeFields[][3] = {
+        {"java/lang/Class", "module", "Ljava/lang/Module;"},
+        {"java/lang/Class", "classLoader", "Ljava/lang/ClassLoader;"},
+        {"java/lang/Class", "componentType", "Ljava/lang/Class;"},
+        {"java/lang/Class", "name", "Ljava/lang/String;"},
+        {"java/lang/Throwable", "backtrace", "Ljava/lang/Object;"},
+        {"java/lang/StackTraceElement", "declaringClassObject", "Ljava/lang/Class;"},
+        {"java/lang/StackTraceElement", "declaringClass", "Ljava/lang/String;"},
+        {"java/lang/StackTraceElement", "methodName", "Ljava/lang/String;"},
+        {"java/lang/StackTraceElement", "fileName", "Ljava/lang/String;"},
+    };
+    for (const auto& f : RuntimeFields)
+        if (JClass* c = s.u.Lookup(f[0]))
+            if (JField* field = c->DeclaredField(s.sym.Intern(f[1]), s.sym.Intern(f[2]))) {
+                JClass* type = s.u.FromDescriptor(f[2]);
+                if (type && f[2] == "Ljava/lang/Module;")
+                    s.Instantiate(type);
+                s.AddEdge(s.Declared(type), s.FieldNode(field));
+            }
     // Methods the runtime itself calls.
     static constexpr std::string_view Upcalls[][3] = {
         {"java/lang/ClassLoader", "getSystemClassLoader", "()Ljava/lang/ClassLoader;"},
@@ -1142,7 +1353,11 @@ ApplyStats PointsTo::Apply() {
     return st;
 }
 
-void PointsTo::Run(const std::function<void(const PointsToStats&)>& progress) { m_s->Run(progress); }
+void PointsTo::Run(const std::function<void(const PointsToStats&)>& progress) {
+    do
+        m_s->Run(progress);
+    while (m_s->ResolveNames());
+}
 PointsToStats PointsTo::Stats() const { return m_s->Stats(); }
 std::span<const std::unique_ptr<ReachableMethod>> PointsTo::Methods() const { return m_s->methods; }
 std::span<JClass* const> PointsTo::Instantiated() const { return m_s->instantiatedList; }

@@ -11,7 +11,7 @@ namespace Rift::Runtime {
 
 namespace {
 
-constexpr char Magic[8] = {'R', 'I', 'F', 'T', 'I', 'M', 'G', '4'};
+constexpr char Magic[8] = {'R', 'I', 'F', 'T', 'I', 'M', 'G', '5'};
 
 struct Writer {
     std::vector<u8> out;
@@ -116,6 +116,17 @@ std::vector<u8> Image::Serialize() const {
         body.Var(m.checks.size());
         for (auto& c : m.checks)
             body.Var(check(c));
+        body.Var(m.inlined.size());
+        for (const ImageMethod::Inlined& f : m.inlined) {
+            body.Var(str(f.method));
+            body.Var(f.bci);
+            body.Var(f.parent);
+        }
+        body.Var(m.inlinedSites.size());
+        for (auto [site, frame] : m.inlinedSites) {
+            body.Var(site);
+            body.Var(frame);
+        }
     }
     if (std::getenv("RIFT_IMAGE_STATS")) {
         usize code = 0, syms = 0, relocs = 0, sites = 0, chk = 0, strBytes = 0;
@@ -237,6 +248,17 @@ bool Image::LoadMethod(u32 i, ImageMethod& m) const {
             r.ok = false;
         else
             m.checks.push_back({str(m_checks[usize(ci)].first), m_checks[usize(ci)].second});
+    }
+    u64 ni = r.Var();
+    for (u64 k = 0; k < ni && r.ok; ++k) {
+        std::string method = str(r.Var());
+        u32 bci = u32(r.Var());
+        m.inlined.push_back({std::move(method), bci, u32(r.Var())});
+    }
+    u64 nis = r.Var();
+    for (u64 k = 0; k < nis && r.ok; ++k) {
+        u32 site = u32(r.Var());
+        m.inlinedSites.push_back({site, u32(r.Var())});
     }
     for (const R6::Reloc& rel : m.relocs)
         if (rel.sym >= m.symbols.size() || usize(rel.offset) + 8 > m.view.size())

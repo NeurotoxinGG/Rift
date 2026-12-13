@@ -311,6 +311,25 @@ void Inliner::InlineAt(ValueId invoke, Graph& C) {
     for (u32 i = 0; i < inv.operandCount; ++i)
         args.push_back(G.Operand(invoke, i));
     Stamp resultStamp = G.StampOf(invoke);
+    // Calls copied from the callee run in its frames. The callee's own frame, at the bci of the call there, is
+    // called from the invoke's frame (or the graph's method); frames the callee inlined hang below it.
+    u32 invokeFrame = G.InlineOf(invoke);
+    std::unordered_map<u64, u32> frameMap;
+    std::function<u32(u32, u32)> frameOf = [&](u32 calleeFrame, u32 rootBci) -> u32 {
+        u64 key = u64(calleeFrame) << 32 | rootBci;
+        if (auto it = frameMap.find(key); it != frameMap.end())
+            return it->second;
+        u32 id;
+        if (calleeFrame == 0) {
+            id = G.AddInlineFrame(C.Method(), rootBci, invokeFrame);
+        } else {
+            const Graph::InlineFrame f = C.inlineFrames[calleeFrame - 1];
+            u32 parent = frameOf(f.parent, rootBci);
+            id = G.AddInlineFrame(f.method, f.bci, parent);
+        }
+        frameMap.emplace(key, id);
+        return id;
+    };
 
     BlockId post = SplitAfter(invoke);
     ValueId result = NoIndex;
@@ -350,6 +369,8 @@ void Inliner::InlineAt(ValueId invoke, Graph& C) {
             G.V(nv).bci = inv.bci;
             if (IsInvoke(x.op))
                 m_origin[nv] = {C.Method(), x.bci};
+            if (IsInvoke(x.op) || x.op == Op::New || x.op == Op::Throw)
+                G.inlineOf[nv] = frameOf(C.InlineOf(v), x.bci);
             G.StampOf(nv) = C.StampOf(v);
             vmap[v] = nv;
         }

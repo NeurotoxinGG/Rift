@@ -32,6 +32,12 @@ namespace Rift::Runtime {
 std::string_view RClass::Name() const { return CurrentThread ? CurrentThread->vm->Sym().Str(jc->name) : "?"; }
 
 u32 FrameBci(const Frame* f) {
+    u32 site = FrameSite(f);
+    const FrameInfo* c = f->code;
+    return site < c->siteCount ? c->siteBcis[site] : 0;
+}
+
+u32 FrameSite(const Frame* f) {
     const FrameInfo* c = f->code;
     u32 site = f->pc;
     if (c->callCount) {
@@ -50,7 +56,29 @@ u32 FrameBci(const Frame* f) {
             break;
         }
     }
-    return site < c->siteCount ? c->siteBcis[site] : 0;
+    return site;
+}
+
+std::vector<std::pair<JMethod*, u32>> VirtualFrames(const Frame* top) {
+    std::vector<std::pair<JMethod*, u32>> frames;
+    for (const Frame* f = top; f; f = f->parent)
+        ForEachVirtualFrame(f, [&](JMethod* m, u32 bci) { frames.push_back({m, bci}); });
+    return frames;
+}
+
+void ForEachVirtualFrame(const Frame* f, const std::function<void(JMethod*, u32)>& fn) {
+    const FrameInfo* c = f->code;
+    u32 bci = FrameBci(f);
+    if (c->inlinedSiteCount) {
+        u32 site = FrameSite(f);
+        const u32* end = c->inlinedSites + c->inlinedSiteCount;
+        const u32* at = std::lower_bound(c->inlinedSites, end, site);
+        if (at != end && *at == site) {
+            for (u32 id = c->inlinedFrameOf[at - c->inlinedSites]; id; id = c->inlined[id - 1].parent)
+                fn(c->inlined[id - 1].method, c->inlined[id - 1].bci);
+        }
+    }
+    fn(c->method, bci);
 }
 
 namespace {

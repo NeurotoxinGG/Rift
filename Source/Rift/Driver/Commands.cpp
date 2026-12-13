@@ -423,6 +423,8 @@ void RegisterCommands(App& app) {
                                         .defaultValue = "app.rimg"},
                                        {.name = "define", .shortName = 'D', .kind = Cli::OptionKind::List,
                                         .valueName = "key=value", .help = "Bake a system property into an executable"},
+                                       {.name = "reflect", .kind = Cli::OptionKind::List, .valueName = "file",
+                                        .help = "Reachability rules for classes the program loads by computed names"},
                                        {.name = "methods", .kind = Cli::OptionKind::List, .valueName = "file",
                                         .help = "Also compile the methods a run with RIFT_RECORD=file listed"}}),
              .positionals = {{.name = "main", .help = "Main class"}},
