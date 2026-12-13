@@ -110,8 +110,71 @@ template <u32 Kind> RIFT_AVX2 u32 VectorHash8(u32 h, const u8* base, u32 n) {
     return h;
 }
 
+// Reversed powers: Falling[j] = 31^(63 - j), then zeros, so the 8 weights of elements i.. of an n-element hash start at
+// 64 - n + i and are 0 past the end.
+alignas(32) constexpr std::array<u32, 72> Falling = [] {
+    std::array<u32, 72> f{};
+    u32 p = 1;
+    for (usize j = 64; j-- > 0;) {
+        f[j] = p;
+        p *= 31u;
+    }
+    return f;
+}();
+
+// Whether 32 bytes from p stay within its page, so a load may run past the data without faulting.
+bool PageSafe(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 4095) <= 4096 - 32; }
+
+// All ones from lane 8 on: loaded from Tail + r, lanes 8 - r and up.
+alignas(32) constexpr std::array<i32, 16> Tail = {0, 0, 0, 0, 0, 0, 0, 0, -1, -1, -1, -1, -1, -1, -1, -1};
+
+template <u32 Kind> RIFT_AVX2 __m256i Load8(const u8* p) {
+    if constexpr (Kind == TInt)
+        return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+    else if constexpr (Kind == TChar)
+        return _mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p)));
+    else if constexpr (Kind == TShort)
+        return _mm256_cvtepi16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p)));
+    else if constexpr (Kind == TBoolean)
+        return _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p)));
+    else
+        return _mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p)));
+}
+
+// Fewer than 64 elements: h * 31^n plus independent dot products of 8 elements with their weights, so no step waits
+// on the one before. From 8 elements on, the rest is the last 8, with the lanes already counted weighing 0: a copy
+// that just wrote the array ends with a store of that range, so the load is served from it. Below 8 the load runs
+// past the end, within the page, and those lanes weigh 0.
+template <u32 Kind> RIFT_AVX2 u32 ShortHash(u32 h, const u8* base, u32 n) {
+    constexpr u32 size = Kind == TInt ? 4 : Kind == TChar || Kind == TShort ? 2 : 1;
+    __m256i acc = _mm256_setzero_si256();
+    u32 i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256i w = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(Falling.data() + 64 - n + i));
+        acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(Load8<Kind>(base + usize(i) * size), w));
+    }
+    if (u32 rest = n - i; rest && n >= 8) {
+        __m256i w = _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(Falling.data() + 56)),
+                                     _mm256_loadu_si256(reinterpret_cast<const __m256i*>(Tail.data() + rest)));
+        acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(Load8<Kind>(base + usize(n - 8) * size), w));
+    } else if (rest) {
+        __m256i w = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(Falling.data() + 64 - n + i));
+        acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(Load8<Kind>(base + usize(i) * size), w));
+    }
+    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4e));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xb1));
+    u32 scale = n ? Falling[64 - n] * 31u : 1u; // 31^n
+    return h * scale + u32(_mm_cvtsi128_si32(s));
+}
+
 template <u32 Kind, typename T> u32 Hash(u32 h, const T* a, u32 n) {
     u32 done = 0;
+    if (g_avx2 && n < 64 && n > 1) {
+        // Below 8 elements the load reads 8 from the start, at most 32 bytes.
+        if (n >= 8 || PageSafe(a))
+            return ShortHash<Kind>(h, reinterpret_cast<const u8*>(a), n);
+    }
     if (g_avx2) {
         if (n >= 64) {
             h = VectorHash<Kind>(h, reinterpret_cast<const u8*>(a), n);
@@ -124,9 +187,6 @@ template <u32 Kind, typename T> u32 Hash(u32 h, const T* a, u32 n) {
     }
     return ScalarHash(h, a + done, n - done);
 }
-
-// Whether 32 bytes from p stay within its page, so a load may run past the data without faulting.
-bool PageSafe(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 4095) <= 4096 - 32; }
 
 // The first index in [from, to) whose byte equals c, or -1.
 RIFT_AVX2 i64 FindByteAvx2(const u8* p, u8 c, u64 from, u64 to) {
@@ -298,6 +358,40 @@ u64 KLatin1IndexOfChar(u64 value, u64 ch, u64 from, u64 max) {
     return u64(u32(i32(FindByte(Elements(value), u8(ch), u64(f), u64(m)))));
 }
 
+// The first start in [from, max] where s (st > 1 bytes) occurs in v, or -1: 32 starts a step, kept where both its
+// first and last byte match, so few are compared in full.
+RIFT_AVX2 i64 FindBytesAvx2(const u8* v, i64 from, i64 max, i64 vt, const u8* s, i64 st) {
+    __m256i first = _mm256_set1_epi8(char(s[0])), last = _mm256_set1_epi8(char(s[st - 1]));
+    i64 i = from;
+    for (; i <= max; i += 32) {
+        const u8* p = v + i;
+        // Past the data only within the page; the lanes beyond max are dropped.
+        if (i + 32 + st - 1 > vt && (!PageSafe(p) || !PageSafe(p + st - 1)))
+            break;
+        u32 m = u32(_mm256_movemask_epi8(
+            _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)), first),
+                             _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + st - 1)), last))));
+        if (max - i < 31)
+            m &= u32((u64(1) << (max - i + 1)) - 1);
+        for (; m; m &= m - 1) {
+            i64 k = std::countr_zero(m);
+            i64 j = 1;
+            while (j < st - 1 && p[k + j] == s[j])
+                ++j;
+            if (j >= st - 1)
+                return i + k;
+        }
+    }
+    for (; i <= max; ++i) {
+        i64 j = 0;
+        while (j < st && v[i + j] == s[j])
+            ++j;
+        if (j == st)
+            return i;
+    }
+    return -1;
+}
+
 u64 KLatin1IndexOf(u64 value, u64 valueTo, u64 str, u64 strTo, u64 from) {
     i64 vt = i32(valueTo), st = i32(strTo), f = i32(from);
     if (st == 0)
@@ -308,6 +402,8 @@ u64 KLatin1IndexOf(u64 value, u64 valueTo, u64 str, u64 strTo, u64 from) {
     const u8* s = Elements(str);
     u8 first = s[0];
     i64 max = vt - st;
+    if (g_avx2 && st > 1)
+        return u64(u32(i32(FindBytesAvx2(v, f, max, vt, s, st))));
     for (i64 i = f; i <= max;) {
         i64 hit = FindByte(v, first, u64(i), u64(max + 1));
         if (hit < 0)
