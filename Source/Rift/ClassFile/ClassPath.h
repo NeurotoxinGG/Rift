@@ -42,6 +42,7 @@ public:
     SymbolTable& Symbols() { return m_symbols; }
     const std::string& LastError() const { return m_lastError; }
     usize ArenaBytes() const { return m_arena.BytesAllocated(); }
+    usize RawBytes() const { return m_rawBytes; }
     bool IsLibraryClass(Symbol name) const { return m_libraryClasses.contains(name.id); }
 
 private:
@@ -49,6 +50,7 @@ private:
 
     SymbolTable& m_symbols;
     Arena m_arena{1 << 20};
+    usize m_rawBytes = 0;
     ClassFileParser m_parser;
     template <typename T> struct Source {
         T value;

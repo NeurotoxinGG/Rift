@@ -119,6 +119,7 @@ void ClassPath::ForEachClassName(const std::function<void(std::string_view)>& f,
 }
 
 const u8* ClassPath::Store(std::vector<u8>& bytes) {
+    m_rawBytes += bytes.size();
     auto* p = static_cast<u8*>(m_arena.Allocate(bytes.size(), 8));
     std::memcpy(p, bytes.data(), bytes.size());
     return p;
