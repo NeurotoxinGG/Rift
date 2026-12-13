@@ -135,6 +135,19 @@ private:
     void EmitInst(ValueId v);
     void EmitTerminator(BlockId b, ValueId v, BlockId next);
     void EmitEdge(BlockId from, u32 succ);
+    // Edges passing the same constants to a block's parameters share their moves in a pad laid out just before it.
+    struct Pad {
+        Label label;
+        std::vector<std::pair<u32, i64>> moves; // parameter, constant
+    };
+    std::vector<Pad> m_pads;
+    std::vector<i32> m_padOf;                  // per block
+    std::vector<std::vector<u8>> m_padUser;    // per block and successor
+    void Pads();
+    Label EdgeLabel(BlockId from, u32 succ) const {
+        BlockId t = F.B(from).succs[succ].target;
+        return !m_padUser[from].empty() && m_padUser[from][succ] ? m_pads[m_padOf[t]].label : m_labels[t];
+    }
     void EmitReturn();
 
     // Constants are rebuilt at each use, a wide one from the literals.
@@ -2366,8 +2379,10 @@ void Gen::EmitEdge(BlockId from, u32 succ) {
     const Succ& s = F.B(from).succs[succ];
     std::vector<std::pair<Loc, Loc>> moves;
     const auto& params = F.B(s.target).params;
+    const Pad* pad = m_padUser[from].empty() || !m_padUser[from][succ] ? nullptr : &m_pads[m_padOf[s.target]];
     for (u32 i = 0; i < s.argCount; ++i)
-        moves.push_back({L(params[i]), L(F.EdgeArg(s, i))});
+        if (!pad || std::none_of(pad->moves.begin(), pad->moves.end(), [&](const auto& m) { return m.first == i; }))
+            moves.push_back({L(params[i]), L(F.EdgeArg(s, i))});
     // A split parameter starting out in a register gets its argument there as well as in its slot.
     for (auto [x, reg] : m_entryRegs[s.target])
         if (m_defBlock[x] == s.target)
@@ -2402,7 +2417,7 @@ void Gen::EmitTerminator(BlockId b, ValueId v, BlockId next) {
     case Op::Jump:
         EmitEdge(b, 0);
         if (blk.succs[0].target != next)
-            A.Jmp(m_labels[blk.succs[0].target]);
+            A.Jmp(EdgeLabel(b, 0));
         break;
     case Op::Branch: {
         ValueId c = F.Operand(v, 0);
@@ -2456,11 +2471,11 @@ void Gen::EmitTerminator(BlockId b, ValueId v, BlockId next) {
         }
         EmitEdge(b, fs);
         if (f.target != next || stub)
-            A.Jmp(m_labels[f.target]);
+            A.Jmp(EdgeLabel(b, fs));
         if (stub) {
             A.Bind(jl);
             EmitEdge(b, js);
-            A.Jmp(m_labels[j.target]);
+            A.Jmp(EdgeLabel(b, js));
         }
         break;
     }
@@ -2484,11 +2499,11 @@ void Gen::EmitTerminator(BlockId b, ValueId v, BlockId next) {
             }
         }
         EmitEdge(b, 0);
-        A.Jmp(m_labels[blk.succs[0].target]);
+        A.Jmp(EdgeLabel(b, 0));
         for (auto [l, succ] : stubs) {
             A.Bind(l);
             EmitEdge(b, succ);
-            A.Jmp(m_labels[blk.succs[succ].target]);
+            A.Jmp(EdgeLabel(b, succ));
         }
         break;
     }
@@ -2505,7 +2520,66 @@ void Gen::EmitTerminator(BlockId b, ValueId v, BlockId next) {
     }
 }
 
+void Gen::Pads() {
+    m_padOf.assign(F.BlockCount(), -1);
+    m_padUser.assign(F.BlockCount(), {});
+    std::vector<std::vector<std::pair<BlockId, u32>>> in(F.BlockCount());
+    for (BlockId b : m_order)
+        for (u32 k = 0; k < F.B(b).succs.size(); ++k)
+            in[F.B(b).succs[k].target].push_back({b, k});
+    auto arg = [&](BlockId b, u32 k, u32 p) -> const Loc& { return m_loc[F.EdgeArg(F.B(b).succs[k], p)]; };
+    for (u32 i = 1; i < m_order.size(); ++i) {
+        BlockId t = m_order[i];
+        const auto& params = F.B(t).params;
+        if (params.empty() || in[t].size() < 2 || m_loopHead[t])
+            continue;
+        std::vector<std::pair<u32, i64>> moves;
+        for (u32 p = 0; p < params.size(); ++p) {
+            if (m_loc[params[p]].kind == Loc::None ||
+                std::any_of(m_entryRegs[t].begin(), m_entryRegs[t].end(), [&](const auto& e) { return e.first == params[p]; }))
+                continue;
+            std::map<i64, u32> count;
+            for (auto [b, k] : in[t])
+                if (p < F.B(b).succs[k].argCount && arg(b, k, p).kind == Loc::Imm)
+                    ++count[arg(b, k, p).imm];
+            auto best = std::max_element(count.begin(), count.end(),
+                                         [](const auto& x, const auto& y) { return x.second < y.second; });
+            if (best != count.end() && best->second >= 2)
+                moves.push_back({p, best->first});
+        }
+        if (moves.empty())
+            continue;
+        auto user = [&](BlockId b, u32 k) {
+            return std::all_of(moves.begin(), moves.end(), [&](const auto& m) {
+                return m.first < F.B(b).succs[k].argCount && arg(b, k, m.first).kind == Loc::Imm &&
+                       arg(b, k, m.first).imm == m.second;
+            });
+        };
+        u32 users = 0;
+        for (auto [b, k] : in[t])
+            users += user(b, k);
+        // The block laid out before may fall into t only by way of the pad.
+        BlockId prev = m_order[i - 1];
+        bool ok = users >= 2;
+        for (u32 k = 0; ok && k < F.B(prev).succs.size(); ++k)
+            if (F.B(prev).succs[k].target == t)
+                ok = F.Terminator(prev) != None && F.I(F.Terminator(prev)).op == Op::Jump && user(prev, k);
+        if (!ok)
+            continue;
+        m_padOf[t] = i32(m_pads.size());
+        m_pads.push_back({A.NewLabel(), std::move(moves)});
+    }
+}
+
 void Gen::EmitBlock(BlockId b, BlockId next) {
+    if (m_padOf[b] >= 0) {
+        const Pad& pad = m_pads[m_padOf[b]];
+        A.Bind(pad.label);
+        std::vector<std::pair<Loc, Loc>> moves;
+        for (auto [p, imm] : pad.moves)
+            moves.push_back({m_loc[F.B(b).params[p]], Loc{Loc::Imm, 0, 0, imm}});
+        ParallelMove(moves);
+    }
     if (m_loopHead[b])
         A.Align(16);
     A.Bind(m_labels[b]);
@@ -2597,6 +2671,7 @@ void Gen::Emit() {
             for (const Succ& s : F.B(p).succs)
                 if (m_layoutPos[s.target] <= m_layoutPos[p] && !F.B(s.target).cold)
                     m_loopHead[s.target] = 1;
+    Pads();
     for (usize i = 0; i < m_order.size() && m_error.empty(); ++i)
         EmitBlock(m_order[i], i + 1 < m_order.size() ? m_order[i + 1] : None);
     A.FinishShort();
