@@ -867,9 +867,7 @@ u64 Interpreter::Execute(VmThread& t, MethodCode& code, const u64* args, u32 arg
             Object* o = Ref(s[in.a]);
             auto* target = reinterpret_cast<RClass*>(in.aux);
             if (o && !m_vm.IsAssignable(o->klass, target))
-                THROW_NEW("java/lang/ClassCastException",
-                          std::format("class {} cannot be cast to class {}", JavaName(o->klass->Name()),
-                                      JavaName(target->Name())))
+                THROW_NEW("java/lang/ClassCastException", m_vm.CastMessage(t, o->klass, target))
             *d = s[in.a];
             break;
         }

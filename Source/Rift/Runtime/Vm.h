@@ -395,6 +395,8 @@ public:
     Object* ConstantString(VmThread& t, Symbol s);
     std::u16string StringChars(Object* s);
     std::string StringUtf8(Object* s);
+    // The message of a ClassCastException casting an object of class from to class to, as HotSpot words it.
+    std::string CastMessage(VmThread& t, RClass* from, RClass* to);
 
     Object* Mirror(VmThread& t, RClass* c);
     RClass* FromMirror(Object* mirror);

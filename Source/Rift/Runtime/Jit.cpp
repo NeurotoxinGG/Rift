@@ -86,9 +86,7 @@ u64 HThrow(VmThread* t, u64 kind, u64 a, u64 b) {
     case ThrowKind::ClassCast: {
         auto* o = reinterpret_cast<Object*>(a);
         auto* target = reinterpret_cast<RClass*>(b);
-        vm.Throw(*t, "java/lang/ClassCastException",
-                 std::format("class {} cannot be cast to class {}", JavaName(o->klass->Name()),
-                             JavaName(target->Name())));
+        vm.Throw(*t, "java/lang/ClassCastException", vm.CastMessage(*t, o->klass, target));
         break;
     }
     case ThrowKind::Internal:

@@ -742,6 +742,63 @@ std::u16string Vm::StringChars(Object* s) {
 
 std::string Vm::StringUtf8(Object* s) { return EncodeUtf8(StringChars(s)); }
 
+namespace {
+
+std::string DottedName(std::string_view internal) {
+    std::string s(internal);
+    std::replace(s.begin(), s.end(), '/', '.');
+    return s;
+}
+
+} // namespace
+
+// "module java.base of loader 'bootstrap'", "unnamed module of loader 'app'" or "... of loader com.x.L @1b6d3586".
+static std::string ClassPlace(Vm& vm, VmThread& t, RClass* c) {
+    while (c->isArray)
+        c = c->component;
+    if (c->isPrimitive)
+        return "module java.base of loader 'bootstrap'";
+    Object* mirror = vm.Mirror(t, c);
+    auto call = [&](const char* owner, const char* name, const char* desc, Object* self) -> Object* {
+        JMethod* m = vm.Method(owner, name, desc);
+        if (!m || t.exception)
+            return nullptr;
+        auto* r = reinterpret_cast<Object*>(vm.Call(t, m, {reinterpret_cast<u64>(self)}));
+        return t.exception ? nullptr : r;
+    };
+    std::string place = "unnamed module";
+    if (Object* module = call("java/lang/Class", "getModule", "()Ljava/lang/Module;", mirror))
+        if (Object* name = call("java/lang/Module", "getName", "()Ljava/lang/String;", module))
+            place = "module " + vm.StringUtf8(name);
+    Object* loader = call("java/lang/Class", "getClassLoader0", "()Ljava/lang/ClassLoader;", mirror);
+    if (!loader)
+        return place + " of loader 'bootstrap'";
+    std::string_view kind = loader->klass->Name();
+    Object* name = call("java/lang/ClassLoader", "getName", "()Ljava/lang/String;", loader);
+    if (kind == "jdk/internal/loader/ClassLoaders$AppClassLoader" ||
+        kind == "jdk/internal/loader/ClassLoaders$PlatformClassLoader")
+        return place + " of loader '" + (name ? vm.StringUtf8(name) : DottedName(kind)) + "'";
+    JMethod* hash = vm.Method("java/lang/System", "identityHashCode", "(Ljava/lang/Object;)I");
+    u32 h = hash ? u32(vm.Call(t, hash, {reinterpret_cast<u64>(loader)})) : 0;
+    return place + " of loader " + (name ? "'" + vm.StringUtf8(name) + "'" : DottedName(kind)) +
+           std::format(" @{:x}", h);
+}
+
+std::string Vm::CastMessage(VmThread& t, RClass* from, RClass* to) {
+    std::string a = DottedName(from->Name()), b = DottedName(to->Name());
+    std::string message = "class " + a + " cannot be cast to class " + b;
+    Object* pending = t.exception;
+    t.exception = nullptr;
+    std::string pa = ClassPlace(*this, t, from), pb = ClassPlace(*this, t, to);
+    bool failed = t.exception != nullptr;
+    t.exception = pending;
+    if (failed)
+        return message;
+    if (pa == pb)
+        return message + " (" + a + " and " + b + " are in " + pa + ")";
+    return message + " (" + a + " is in " + pa + "; " + b + " is in " + pb + ")";
+}
+
 bool Vm::IsInterned(Object* s) {
     auto it = m_interned.find(StringChars(s));
     return it != m_interned.end() && m_internedStrings[it->second] == s;
