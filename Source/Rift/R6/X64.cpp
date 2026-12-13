@@ -385,6 +385,15 @@ void Assembler::Align(u32 bytes) {
 
 void Assembler::CallR(Gpr r) { OpRR(false, {0xff}, 2, R(r)); }
 
+u32 Assembler::CallRip() {
+    Byte(0xff);
+    Byte(0x15);
+    u32 at = Offset();
+    for (int i = 0; i < 4; ++i)
+        Byte(0);
+    return at;
+}
+
 void Assembler::Call(const void* target) {
     MovRI(Gpr::R11, i64(reinterpret_cast<uintptr_t>(target)));
     CallR(Gpr::R11);

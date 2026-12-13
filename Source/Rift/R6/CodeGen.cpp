@@ -9,6 +9,7 @@
 #include <cmath>
 #include <bit>
 #include <format>
+#include <cstring>
 #include <unordered_map>
 
 namespace Rift::R6 {
@@ -164,6 +165,18 @@ private:
     const Function& F;
     std::string& m_error;
     std::vector<Reloc> m_relocs;
+    // Call targets read from a table after the code: the address, or a symbol's relocated one, and each call's
+    // displacement to its entry.
+    std::vector<std::pair<i64, u32>> m_literals;
+    std::vector<std::pair<u32, u32>> m_literalUses;
+    void CallLiteral(i64 target, u32 sym) {
+        u32 index = 0;
+        while (index < m_literals.size() && m_literals[index] != std::pair{target, sym})
+            ++index;
+        if (index == m_literals.size())
+            m_literals.push_back({target, sym});
+        m_literalUses.push_back({A.CallRip(), index});
+    }
     Assembler A;
     std::vector<BlockId> m_order;
     std::vector<u32> m_pos;
@@ -1555,11 +1568,8 @@ void Gen::EmitInst(ValueId v) {
             A.CallR(target);
         } else if (in.sym == None && in.imm == SelfCall) {
             A.CallL(m_entry);
-        } else if (in.sym != None) {
-            m_relocs.push_back({A.MovRI64(Scratch1, in.imm), in.sym});
-            A.CallR(Scratch1);
         } else {
-            A.Call(reinterpret_cast<const void*>(in.imm));
+            CallLiteral(in.imm, in.sym);
         }
         if (in.ty != Ty::Void)
             FromGpr(L(v), Gpr::Rax);
@@ -1915,6 +1925,22 @@ void Gen::Emit() {
     for (usize i = 0; i < m_order.size() && m_error.empty(); ++i)
         EmitBlock(m_order[i], i + 1 < m_order.size() ? m_order[i + 1] : None);
     A.Finish();
+    if (m_literals.empty())
+        return;
+    std::vector<u8>& code = A.Code();
+    while (code.size() % 8)
+        code.push_back(0xcc);
+    u32 base = u32(code.size());
+    for (auto [value, sym] : m_literals) {
+        if (sym != None)
+            m_relocs.push_back({u32(code.size()), sym});
+        for (int i = 0; i < 8; ++i)
+            code.push_back(u8(u64(value) >> (8 * i)));
+    }
+    for (auto [at, index] : m_literalUses) {
+        i32 disp = i32(base + 8 * index) - i32(at + 4);
+        std::memcpy(code.data() + at, &disp, 4);
+    }
 }
 
 bool Gen::Run(std::vector<u8>& out, CodeStats* stats) {

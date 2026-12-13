@@ -94,6 +94,7 @@ public:
     void Jcc(Cc c, Label l);
     void JmpR(Gpr r);
     void CallR(Gpr r);
+    u32 CallRip(); // call [rip + disp32]; returns the offset of the displacement
     void Call(const void* target); // through r11 when out of rel32 range is unknown: always absolute
     void Ret();
     void Push(Gpr r);
