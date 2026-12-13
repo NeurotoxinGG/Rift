@@ -174,13 +174,52 @@ RClass* Vm::Class(JClass* c) {
     auto* rc = new RClass();
     rc->jc = c;
     m_classes[c->id] = rc;
+    if (c->IsInterface()) {
+        rc->ifaceIndex = m_ifaceCount++;
+        rc->ifaceWord = rc->ifaceIndex / 64;
+        rc->ifaceMask = 1ull << (rc->ifaceIndex % 64);
+    }
     Link(rc);
+    SetInterfaceBits(rc);
     return rc;
 }
 
 RClass* Vm::ArrayClass(RClass* component) { return Class(m_u.ArrayOf(component->jc)); }
 
 RClass* Vm::PrimitiveClass(BasicType t) { return Class(m_u.Primitive(t)); }
+
+void Vm::SetInterfaceBits(RClass* rc) {
+    std::vector<u64> bits;
+    auto add = [&](RClass* i) {
+        if (!i)
+            return;
+        if (bits.size() < i->ifaceWords)
+            bits.resize(i->ifaceWords);
+        for (u32 w = 0; w < i->ifaceWords; ++w)
+            bits[w] |= i->ifaceBits[w];
+        if (i->ifaceIndex != ~0u) {
+            if (bits.size() <= i->ifaceWord)
+                bits.resize(usize(i->ifaceWord) + 1);
+            bits[i->ifaceWord] |= i->ifaceMask;
+        }
+    };
+    JClass* c = rc->jc;
+    if (rc->ifaceIndex != ~0u)
+        add(rc);
+    if (c->IsArray()) {
+        add(Class(m_u.Lookup("java/lang/Cloneable")));
+        add(Class(m_u.Lookup("java/io/Serializable")));
+    } else if (!c->isPrimitive) {
+        add(rc->super);
+        for (JClass* i : c->interfaces)
+            add(Class(i));
+    }
+    rc->ifaceWords = u32(bits.size());
+    if (!bits.empty()) {
+        rc->ifaceBits = new u64[bits.size()];
+        std::copy(bits.begin(), bits.end(), rc->ifaceBits);
+    }
+}
 
 void Vm::SetDisplay(RClass* rc) {
     if (RClass* s = rc->super) {
@@ -460,6 +499,8 @@ bool Vm::IsAssignable(RClass* from, RClass* to) {
         return true;
     if (UsesDisplay(to))
         return from->display[to->depth] == to;
+    if (to->ifaceIndex != ~0u && from->ifaceBits)
+        return to->ifaceWord < from->ifaceWords && (from->ifaceBits[to->ifaceWord] & to->ifaceMask);
     auto it = from->assignable.find(to);
     bool r;
     if (it != from->assignable.end()) {

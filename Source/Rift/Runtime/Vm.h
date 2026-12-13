@@ -60,6 +60,14 @@ struct RClass {
     u32 depth = 0;
     RClass* display[DisplayDepth] = {};
     RClass* lastSuper = nullptr;
+    // Interface tests: an interface owns bit ifaceIndex, kept as the word at ifaceWord and the mask ifaceMask; a
+    // class sets the bits of every interface it implements. Compiled code reads the target's word and mask, so the
+    // numbering, which follows load order, never enters an image.
+    u32 ifaceIndex = ~0u;
+    u32 ifaceWord = 0;
+    u64 ifaceMask = 0;
+    u32 ifaceWords = 0;
+    u64* ifaceBits = nullptr;
     // Virtual dispatch. vtable[slot] is what a call of the slot's method runs on this class; slots belong to the
     // public and protected methods classes declare. itable holds, for each interface a call reached this class
     // through, what each of the interface's methods runs here, up to a null interface. Compiled code reads both.
@@ -379,6 +387,8 @@ private:
     u32 m_mirrorSlot = 0;
     u32 m_poolSlot = 0;
     u32 m_hashSeed = 0x9e3779b9;
+    u32 m_ifaceCount = 0;
+    void SetInterfaceBits(RClass* rc);
     bool m_booted = false;
     bool m_trace = false;
     Object* m_pendingRefs = nullptr;

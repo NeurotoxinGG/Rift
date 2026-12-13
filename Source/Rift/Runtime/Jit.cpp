@@ -327,6 +327,10 @@ constexpr i64 OffInit = offsetof(RClass, init);
 constexpr i64 OffComponent = offsetof(RClass, component);
 constexpr i64 OffDisplay = offsetof(RClass, display);
 constexpr i64 OffLastSuper = offsetof(RClass, lastSuper);
+constexpr i64 OffIfaceWord = offsetof(RClass, ifaceWord);
+constexpr i64 OffIfaceMask = offsetof(RClass, ifaceMask);
+constexpr i64 OffIfaceWords = offsetof(RClass, ifaceWords);
+constexpr i64 OffIfaceBits = offsetof(RClass, ifaceBits);
 constexpr i64 OffVtable = offsetof(RClass, vtableData);
 constexpr i64 OffItable = offsetof(RClass, itable);
 constexpr i64 OffMethodId = offsetof(JMethod, id);
@@ -577,6 +581,23 @@ private:
     bool m_aot = false;
     std::string m_aotError;
     std::vector<std::pair<std::string, u64>> m_checks;
+    // 1 when class k implements interface target: its bit, read through the target's word and mask, is set.
+    MV ImplementsBit(MV k, RClass* target) {
+        MV t = KClass(target);
+        MV word = Ld(M::Mem::U32, Ty::I32, t, OffIfaceWord);
+        MB in = NewBlock(), join = NewBlock();
+        MV res = F.AddParam(join, Ty::I32);
+        F.Branch(m_cur, Cmp(M::Cond::Below, word, Ld(M::Mem::U32, Ty::I32, k, OffIfaceWords)), in, join, {},
+                 {K(0, Ty::I32)});
+        m_cur = in;
+        MV bits = Ld(M::Mem::U64, Ty::I64, k, OffIfaceBits);
+        MV w = Ld(M::Mem::U64, Ty::I64, bits, 0, E(M::Op::ZExt32, Ty::I64, {word}), 8);
+        MV hit = E(M::Op::And, Ty::I64, {w, Ld(M::Mem::U64, Ty::I64, t, OffIfaceMask)});
+        F.Jump(m_cur, join, {Cmp(M::Cond::Ne, hit, K(0))});
+        m_cur = join;
+        return res;
+    }
+
     void Check(std::string key, u64 value) {
         if (m_aot)
             m_checks.push_back({std::move(key), value});
@@ -1083,6 +1104,12 @@ bool Lowering::LowerValue(H::ValueId v) {
             m_cur = done;
             break;
         }
+        if (target->ifaceIndex != ~0u) {
+            Branch(Cmp(M::Cond::Eq, ImplementsBit(k, target), K(0, Ty::I32)),
+                   ThrowBlock(ThrowKind::ClassCast, r, KClass(target), x.bci), done);
+            m_cur = done;
+            break;
+        }
         MB cached = NewBlock(), slow = NewBlock();
         Branch(Cmp(M::Cond::Eq, k, KClass(target)), done, cached);
         m_cur = cached;
@@ -1152,6 +1179,11 @@ bool Lowering::LowerValue(H::ValueId v) {
             Check("depth:" + std::string(target->Name()), target->depth);
             MV entry = Ld(M::Mem::U64, Ty::I64, k, OffDisplay + i64(target->depth) * 8);
             F.Jump(m_cur, join, {Cmp(M::Cond::Eq, entry, KClass(target))});
+            m_cur = join;
+            break;
+        }
+        if (target->ifaceIndex != ~0u) {
+            F.Jump(m_cur, join, {ImplementsBit(k, target)});
             m_cur = join;
             break;
         }
