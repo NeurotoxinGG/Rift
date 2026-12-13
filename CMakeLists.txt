@@ -40,5 +40,9 @@ target_include_directories(riftrt PRIVATE "${RIFT_JDK}/include" "${RIFT_JDK}/inc
 target_link_libraries(riftrt PRIVATE RiftCore)
 add_dependencies(rift riftrt)
 if(WIN32)
-  target_link_libraries(RiftCore PUBLIC dbghelp ws2_32 synchronization bcrypt iphlpapi psapi winmm)
+  target_link_libraries(RiftCore PUBLIC dbghelp ws2_32 synchronization bcrypt iphlpapi psapi winmm delayimp)
+  # Libraries only some programs use load on first call, so a program that never touches them does not pay for them.
+  foreach(dll dbghelp.dll ws2_32.dll bcrypt.dll iphlpapi.dll winmm.dll)
+    target_link_options(riftrt PRIVATE /DELAYLOAD:${dll})
+  endforeach()
 endif()
