@@ -278,20 +278,6 @@ u64 HYield(VmThread* t) {
     return 0;
 }
 
-u64 HCas32(u64 addr, u64 expected, u64 value) {
-    u32 e = u32(expected);
-    return std::atomic_ref(*reinterpret_cast<u32*>(addr)).compare_exchange_strong(e, u32(value));
-}
-
-u64 HCas64(u64 addr, u64 expected, u64 value) {
-    return std::atomic_ref(*reinterpret_cast<u64*>(addr)).compare_exchange_strong(expected, value);
-}
-
-u64 HFence() {
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    return 0;
-}
-
 u64 HFRem32(u64 a, u64 b) {
     return std::bit_cast<u32>(std::fmod(std::bit_cast<f32>(u32(a)), std::bit_cast<f32>(u32(b))));
 }
@@ -325,7 +311,7 @@ template <typename F> i64 Fn(F* f) { return i64(reinterpret_cast<uintptr_t>(f));
 #define RIFT_JIT_HELPERS(X)                                                                                            \
     X(HThrow) X(HLinkError) X(HInitClass) X(HNew) X(HNewArray) X(HNewMulti) X(HAssignable) X(HArrayStoreCheck)         \
     X(HInvoke) X(HInvokeVirtual) X(HInvokeHandle) X(HResolveConstant) X(HMonitorEnter) X(HMonitorExit) X(HYield)       \
-    X(HTierUp) X(HProfileReceiver) X(HNative) X(HCas32) X(HCas64) X(HFence)                                           \
+    X(HTierUp) X(HProfileReceiver) X(HNative)                                           \
     X(HFRem32) X(HFRem64) X(HRound64) X(HRound32) X(HFma64) X(HFma32) X(HMemMove)                                     \
     X(KHashCode) X(KMismatch) X(KLatin1IndexOfChar) X(KLatin1IndexOf) X(KLatin1IndexOfAll) X(KLatin1Equals)            \
     X(KLatin1CompareTo) X(KUtf16IndexOfChar) X(KCountPositives) X(KInflate) X(KCompress) X(KUtf16IndexOf)              \
@@ -396,6 +382,8 @@ constexpr i64 OffFrameCode = offsetof(Frame, code);
 constexpr i64 OffFrameSlots = offsetof(Frame, slots);
 constexpr i64 OffFramePc = offsetof(Frame, pc);
 constexpr i64 OffKlass = offsetof(Object, klass);
+constexpr i64 OffFlags = offsetof(Object, flags);
+constexpr i64 OffThreadIndex = offsetof(VmThread, index);
 constexpr i64 OffLength = offsetof(Array, length);
 constexpr i64 OffInit = offsetof(RClass, init);
 constexpr i64 OffComponent = offsetof(RClass, component);
@@ -662,6 +650,11 @@ private:
     u32 m_tierUp;
     // Counting stops at the tier-up threshold: past it, threads running the same loop only read the counter, and
     // its cache line stays shared.
+    // The lock word of a thin lock this thread holds once.
+    MV LockId() {
+        MV index = Ld(M::Mem::U32, Ty::I32, m_thread, OffThreadIndex);
+        return E(M::Op::Or, Ty::I32, {E(M::Op::Shl, Ty::I32, {index, K(OwnerShift, Ty::I32)}), K(i64(LockBit), Ty::I32)});
+    }
     void Count() {
         MV addr = K(Ptr(m_counter));
         MV n = Ld(M::Mem::U32, Ty::I32, addr, 0);
@@ -1372,7 +1365,7 @@ bool Lowering::LowerValue(H::ValueId v) {
         Check("offset:" + FieldKey(x.Ptr<JField>()), off);
         St(StoreMem(opType(1)), op(0), off, op(1));
         if (x.Ptr<JField>()->IsVolatile())
-            Call(Fn(&HFence), Ty::I64, {});
+            E(M::Op::Fence, Ty::Void, {});
         return true;
     }
     case H::Op::GetStatic: {
@@ -1386,7 +1379,7 @@ bool Lowering::LowerValue(H::ValueId v) {
         u8* addr = m_vm.StaticAddress(x.Ptr<JField>());
         St(StoreMem(opType(0)), KS(addr, StaticSym(x.Ptr<JField>())), 0, op(0));
         if (x.Ptr<JField>()->IsVolatile())
-            Call(Fn(&HFence), Ty::I64, {});
+            E(M::Op::Fence, Ty::Void, {});
         return true;
     }
     case H::Op::ArrayLoad: {
@@ -1419,7 +1412,7 @@ bool Lowering::LowerValue(H::ValueId v) {
     case H::Op::RawStore:
         St(StoreMem(H::Type(x.aux & 0xff)), op(0), 0, op(2), op(1), 1);
         if (x.aux & Opt::RawFence)
-            Call(Fn(&HFence), Ty::I64, {});
+            E(M::Op::Fence, Ty::Void, {});
         return true;
     case H::Op::ProfileReceiver: {
         // The first two classes of the site are counted inline, the others by a call; a null receiver is not.
@@ -1460,8 +1453,8 @@ bool Lowering::LowerValue(H::ValueId v) {
         H::Type mt = H::Type(x.aux);
         bool wide = mt == H::Type::I64 || mt == H::Type::Ref;
         MV addr = E(M::Op::Add, Ty::I64, {op(0), op(1)});
-        r = E(M::Op::Trunc, Ty::I32,
-              {Call(wide ? Fn(&HCas64) : Fn(&HCas32), Ty::I64, {addr, To64(mt, op(2)), To64(mt, op(3))})});
+        MV old = E(M::Op::Cas, wide ? Ty::I64 : Ty::I32, {addr, op(2), op(3)});
+        r = Cmp(M::Cond::Eq, old, op(2));
         break;
     }
     case H::Op::VecLoad:
@@ -1772,14 +1765,37 @@ bool Lowering::LowerValue(H::ValueId v) {
         MV o = op(0);
         Guard(Cmp(M::Cond::Eq, o, K(0)), ThrowBlock(ThrowKind::Null, M::None, M::None, x.bci));
         SetSite(x.bci);
+        // Thin lock fast path: an unlocked word without a hash takes this thread's index in one CAS.
+        MV f = Ld(M::Mem::U32, Ty::I32, o, OffFlags);
+        MB fast = NewBlock(), slow = NewBlock(true), done = NewBlock();
+        Branch(Cmp(M::Cond::Eq, E(M::Op::And, Ty::I32, {f, K(i64(LockWordMask), Ty::I32)}), K(0, Ty::I32)), fast, slow);
+        m_cur = fast;
+        MV old = E(M::Op::Cas, Ty::I32, {E(M::Op::Add, Ty::I64, {o, K(OffFlags)}), f, E(M::Op::Or, Ty::I32, {f, LockId()})});
+        Branch(Cmp(M::Cond::Eq, old, f), done, slow);
+        m_cur = slow;
         Call(Fn(&HMonitorEnter), Ty::I64, {m_thread, o});
+        F.Jump(m_cur, done);
+        m_cur = done;
         return true;
     }
-    case H::Op::MonitorExit:
+    case H::Op::MonitorExit: {
+        MV o = op(0);
         SetSite(x.bci);
-        Call(Fn(&HMonitorExit), Ty::I64, {m_thread, op(0)});
+        // A thin lock this thread holds once goes back to unlocked in one CAS.
+        MV f = Ld(M::Mem::U32, Ty::I32, o, OffFlags);
+        MB fast = NewBlock(), slow = NewBlock(true), done = NewBlock();
+        Branch(Cmp(M::Cond::Eq, E(M::Op::And, Ty::I32, {f, K(i64(LockWordMask), Ty::I32)}), LockId()), fast, slow);
+        m_cur = fast;
+        MV old = E(M::Op::Cas, Ty::I32,
+                   {E(M::Op::Add, Ty::I64, {o, K(OffFlags)}), f, E(M::Op::And, Ty::I32, {f, K(i64(~LockWordMask), Ty::I32)})});
+        Branch(Cmp(M::Cond::Eq, old, f), done, slow);
+        m_cur = slow;
+        Call(Fn(&HMonitorExit), Ty::I64, {m_thread, o});
         CheckException();
+        F.Jump(m_cur, done);
+        m_cur = done;
         return true;
+    }
     default:
         m_error = std::format("unsupported HIR op {}", H::OpName(x.op));
         return false;
