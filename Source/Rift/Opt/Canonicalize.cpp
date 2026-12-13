@@ -873,8 +873,13 @@ bool Canonicalizer::ThreadJumps() {
         return ok;
     };
     // Tail duplication: a jump into a deciding block with several predecessors takes a copy of the decision, so
-    // constants flowing along the jump can then pick the branch.
-    for (BlockId b : m_g.ReversePostOrder()) {
+    // constants flowing along the jump can then pick the branch. Never a loop header's decision: copied into the
+    // entry or a latch, it lets the loop be entered past the header, and the loop stops being reducible.
+    std::vector<BlockId> rpo = m_g.ReversePostOrder();
+    std::vector<u32> rpoIndex(m_g.BlockCount(), NoIndex);
+    for (u32 i = 0; i < rpo.size(); ++i)
+        rpoIndex[rpo[i]] = i;
+    for (BlockId b : rpo) {
         if (m_g.B(b).dead)
             continue;
         ValueId jt = m_g.Terminator(b);
@@ -882,6 +887,11 @@ bool Canonicalizer::ThreadJumps() {
             continue;
         BlockId c = m_g.B(b).succs[0].target;
         if (c == b || m_g.B(c).preds.size() < 2 || !decides(c))
+            continue;
+        bool header = false;
+        for (const PredEdge& p : m_g.B(c).preds)
+            header |= rpoIndex[p.block] == NoIndex || rpoIndex[c] <= rpoIndex[p.block];
+        if (header)
             continue;
         auto argSpan = m_g.EdgeArgs(b, 0, scratch);
         std::vector<ValueId> args(argSpan.begin(), argSpan.end());
@@ -1051,7 +1061,7 @@ void Canonicalizer::Visit(ValueId v) {
         return;
     }
     bool removable = (IsPure(x.op) && !MayThrow(x.op)) || x.op == Op::GetField || x.op == Op::GetStatic ||
-                     x.op == Op::ArrayLoad || x.op == Op::ArrayLength;
+                     x.op == Op::ArrayLoad || x.op == Op::ArrayLength || x.op == Op::Pi;
     if (removable && !m_g.HasUses(v)) {
         for (u32 i = 0; i < x.operandCount; ++i)
             Push(m_g.Operand(v, i));
