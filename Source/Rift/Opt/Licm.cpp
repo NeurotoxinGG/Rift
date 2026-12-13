@@ -335,6 +335,7 @@ private:
     void Promote(const Analysis::Loop& loop, const std::unordered_set<BlockId>& in, BlockId pre) {
         std::map<std::pair<ValueId, const JField*>, bool> keys;
         std::unordered_map<const JField*, ValueId> baseOf;
+        std::unordered_map<const JField*, ValueId> rawOf; // an access's own operand from outside the loop
         std::unordered_set<const JField*> bad;
         for (BlockId b : in)
             for (ValueId v = G.B(b).first; v != NoIndex; v = G.V(v).next) {
@@ -346,27 +347,29 @@ private:
                 auto [it, fresh] = baseOf.emplace(f, base);
                 if (!fresh && it->second != base)
                     bad.insert(f);
-                if (!HasField(base, f))
+                ValueId raw = G.Operand(v, 0);
+                if (!HasField(raw, f))
                     bad.insert(f);
+                if (!in.count(G.V(raw).block))
+                    rawOf.emplace(f, raw);
                 if (in.count(G.V(base).block) || f->IsVolatile())
                     bad.insert(f);
                 if (x.op == Op::PutField)
                     keys[{base, f}] = true;
             }
         for (auto& [key, stored] : keys) {
-            if (bad.count(key.second))
+            if (bad.count(key.second) || !rawOf.count(key.second))
                 continue;
-            PromoteOne(loop, in, pre, key.first, key.second);
+            PromoteOne(loop, in, pre, key.first, rawOf[key.second], key.second);
             ++m_stats.promoted;
         }
     }
 
     void PromoteOne(const Analysis::Loop& loop, const std::unordered_set<BlockId>& in, BlockId pre, ValueId base,
-                    const JField* field) {
+                    ValueId baseRef, const JField* field) {
         Analysis::Dominators dom(G);
         Type vt = FromBasicType(field->type);
         // The initial value, loaded once before the loop. A non-null base: the loop's own accesses prove it.
-        ValueId baseRef = base;
         ValueId init = G.InsertBefore(G.Terminator(pre), Op::GetField, vt, {baseRef}, reinterpret_cast<u64>(field));
         // Parameters at the header and every merge inside the loop hold the current value.
         std::unordered_map<BlockId, ValueId> param;
