@@ -203,6 +203,23 @@ u64 HTierUp(VmThread* t, JMethod* m) {
     return 0;
 }
 
+// Counts a receiver class that is not among the first two of a site, adding it while there is room.
+u64 HProfileReceiver(SiteCache* c, RClass* k) {
+    ++c->count;
+    if (c->mega)
+        return 0;
+    for (u32 i = 0; i < 4; ++i) {
+        if (!c->seen[i])
+            c->seen[i] = k;
+        if (c->seen[i] == k) {
+            ++c->hits[i];
+            return 0;
+        }
+    }
+    c->mega = true;
+    return 0;
+}
+
 u64 HYield(VmThread* t) {
     t->vm->YieldLock(*t);
     return 0;
@@ -241,7 +258,7 @@ template <typename F> i64 Fn(F* f) { return i64(reinterpret_cast<uintptr_t>(f));
 #define RIFT_JIT_HELPERS(X)                                                                                            \
     X(HThrow) X(HLinkError) X(HInitClass) X(HNew) X(HNewArray) X(HNewMulti) X(HAssignable) X(HArrayStoreCheck)         \
     X(HInvoke) X(HInvokeVirtual) X(HInvokeHandle) X(HResolveConstant) X(HMonitorEnter) X(HMonitorExit) X(HYield)       \
-    X(HTierUp)                                                                                                         \
+    X(HTierUp) X(HProfileReceiver)                                                                                     \
     X(HFRem32) X(HFRem64) X(HRound64) X(HRound32) X(HFma64) X(HFma32) X(HMemMove)
 
 // Method handle forms are spun at run time and named by a counter, so an image cannot name them. Call site classes
@@ -1194,6 +1211,40 @@ bool Lowering::LowerValue(H::ValueId v) {
     case H::Op::RawStore:
         St(StoreMem(H::Type(x.aux)), op(0), 0, op(2), op(1), 1);
         return true;
+    case H::Op::ProfileReceiver: {
+        // The first two classes of the site are counted inline, the others by a call; a null receiver is not.
+        auto* c = x.Ptr<SiteCache>();
+        MV cache = K(Ptr(c));
+        MB nonNull = NewBlock(), second = NewBlock(), slow = NewBlock(true), done = NewBlock();
+        Branch(Cmp(M::Cond::Eq, op(0), K(0)), done, nonNull);
+        m_cur = nonNull;
+        MV k = Ld(M::Mem::U64, Ty::I64, op(0), OffKlass);
+        auto count = [&](i64 off) {
+            St(M::Mem::U32, cache, off, E(M::Op::Add, Ty::I32, {Ld(M::Mem::U32, Ty::I32, cache, off), K(1, Ty::I32)}));
+        };
+        MB first = NewBlock();
+        Branch(Cmp(M::Cond::Eq, Ld(M::Mem::U64, Ty::I64, cache, offsetof(SiteCache, seen)), k), first, second);
+        m_cur = first;
+        count(offsetof(SiteCache, hits));
+        count(offsetof(SiteCache, count));
+        F.Jump(m_cur, done);
+        m_cur = second;
+        MB hitSecond = NewBlock();
+        Branch(Cmp(M::Cond::Eq, Ld(M::Mem::U64, Ty::I64, cache, offsetof(SiteCache, seen) + 8), k), hitSecond, slow);
+        m_cur = hitSecond;
+        count(offsetof(SiteCache, hits) + 4);
+        count(offsetof(SiteCache, count));
+        F.Jump(m_cur, done);
+        m_cur = slow;
+        // A megamorphic site has nothing left to learn.
+        MB record = NewBlock(true);
+        Branch(Cmp(M::Cond::Ne, Ld(M::Mem::U8, Ty::I32, cache, offsetof(SiteCache, mega)), K(0, Ty::I32)), done, record);
+        m_cur = record;
+        Call(Fn(&HProfileReceiver), Ty::I64, {cache, k});
+        F.Jump(m_cur, done);
+        m_cur = done;
+        return true;
+    }
     case H::Op::RawCas: {
         H::Type mt = H::Type(x.aux);
         MV base = op(0), off = op(1);
@@ -2062,6 +2113,10 @@ std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot,
                     out.push_back(k->jc);
                 return out;
             };
+            if (quick)
+                io.receiverProfile = [&](JMethod* method, u32 bci) -> void* {
+                    return m_vm.Interp().VirtualSite(method, bci);
+                };
             io.frequency = [&](JMethod* method, u32 bci) -> i64 {
                 SiteProfile p = m_vm.Interp().Profile(method, bci);
                 return p.known ? i64(p.count) : -1;

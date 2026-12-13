@@ -60,6 +60,8 @@ X(VecStore, Effect)
 // Unsafe memory access at an object (or null) plus a byte offset; aux holds the memory type. RawCas stores its
 // last operand when the memory holds the one before it and yields whether it did.
 X(RawLoad, Read)
+// Counts the receiver class of a virtual call in first-tier code; aux is the interpreter's cache of the call site.
+X(ProfileReceiver, Effect)
 X(RawStore, Effect)
 X(RawCas, Effect)
 

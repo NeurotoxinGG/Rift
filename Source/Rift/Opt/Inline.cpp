@@ -84,6 +84,26 @@ private:
     }
     bool m_broken = false;
 
+    // Keeps counting the receivers of virtual call v in the code compiled now, so a later compile sees the classes
+    // that run there by then rather than those of startup.
+    void ProfileReceiver(ValueId v) {
+        const Value& x = G.V(v);
+        if (!O.receiverProfile || (x.op != Op::InvokeVirtual && x.op != Op::InvokeInterface) || m_profiled.count(v))
+            return;
+        m_profiled.insert(v);
+        ValueId recv = G.Operand(v, 0);
+        if (G.StampOf(recv).IsExact())
+            return;
+        auto it = m_origin.find(v);
+        auto [method, bci] = it != m_origin.end() ? it->second : std::pair{G.Method(), x.bci};
+        if (void* cache = O.receiverProfile(method, bci)) {
+            ValueId p = G.InsertBefore(v, Op::ProfileReceiver, Type::Void, std::span<const ValueId>(&recv, 1),
+                                       reinterpret_cast<u64>(cache));
+            G.V(p).bci = x.bci;
+        }
+    }
+    std::unordered_set<ValueId> m_profiled;
+
     void Trace(JMethod* m, const char* why, u32 size) const {
         static const bool on = std::getenv("RIFT_INLINE_TRACE") != nullptr;
         if (!on)
@@ -450,6 +470,7 @@ InlineStats Inliner::Run() {
         u32 before = m_stats.inlined;
         for (usize i = 0; i < sites.size(); ++i) {
             ValueId v = sites[i];
+            ProfileReceiver(v);
             JMethod* m = Target(v);
             if (!m) {
                 JMethod* r = G.V(v).Ptr<JMethod>();

@@ -38,6 +38,8 @@ struct InlineOptions {
     // How often the call at bci in method ran while profiled, or -1 without a profile. Calls that never ran stay
     // calls, and hotter calls are inlined first.
     std::function<i64(JMethod* method, u32 bci)> frequency;
+    // Where first-tier code counts the receivers of the virtual call at bci in method, or nullptr.
+    std::function<void*(JMethod* method, u32 bci)> receiverProfile;
 };
 
 struct InlineStats {

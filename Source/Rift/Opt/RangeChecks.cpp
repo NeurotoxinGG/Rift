@@ -252,7 +252,7 @@ void MemoryOptimizer::ForwardLoads(BlockId b) {
         case Op::NewMultiArray:
             break;
         default:
-            if (HasEffect(x.op))
+            if (HasEffect(x.op) && x.op != Op::ProfileReceiver)
                 known.clear();
             break;
         }
