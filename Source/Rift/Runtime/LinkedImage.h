@@ -42,7 +42,7 @@ struct LinkedHeader {
 };
 
 constexpr u32 LinkedMagic = 0x4b4e4c52; // RLNK
-constexpr u32 LinkedVersion = 3;
+constexpr u32 LinkedVersion = 4;
 
 class LinkedImage {
 public:

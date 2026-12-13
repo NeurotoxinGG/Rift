@@ -1,5 +1,6 @@
 #include "Rift/Link/Linker.h"
 
+#include <algorithm>
 #include <format>
 #include <cstring>
 #include <unordered_map>
@@ -136,6 +137,10 @@ bool Linker::Layout(const Image& image, std::string& err) {
         }
         methods.push_back(lm);
     }
+    // Methods in key order: the runtime finds them by binary search without sorting anything.
+    std::sort(methods.begin(), methods.end(), [&](const LinkedMethod& a, const LinkedMethod& b) {
+        return std::string_view(strings.data() + a.key) < std::string_view(strings.data() + b.key);
+    });
     slotCount = u32(slotNames.size());
     LinkedHeader h{LinkedMagic, LinkedVersion, u32(methods.size()), slotCount, u32(slotRefs.size()), u32(sites.size()),
                    u32(checks.size()), u32(checkRefs.size()), u32(strings.size()), u32(callReturns.size()),

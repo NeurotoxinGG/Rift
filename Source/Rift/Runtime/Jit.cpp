@@ -2757,7 +2757,9 @@ void Jit::SortImageIndex(u32 count) {
     m_imageIndex.resize(count);
     for (u32 i = 0; i < count; ++i)
         m_imageIndex[i] = i;
-    std::sort(m_imageIndex.begin(), m_imageIndex.end(), [&](u32 a, u32 b) { return ImageKey(a) < ImageKey(b); });
+    // A linked image keeps its methods in key order already.
+    if (!m_linkedText)
+        std::sort(m_imageIndex.begin(), m_imageIndex.end(), [&](u32 a, u32 b) { return ImageKey(a) < ImageKey(b); });
     m_imageIndex.shrink_to_fit();
 }
 
@@ -2803,7 +2805,8 @@ JitEntry Jit::FromImage(VmThread& t, JMethod* m) {
 bool Jit::CheckFact(std::string_view k, u64 value, std::string_view method, std::string& err) {
     u64 actual = 0;
     if (k == "cpu") {
-        if ((value & ~CpuMask(R6::HostCpu())) != 0) {
+        static const u64 host = CpuMask(R6::HostCpu());
+        if ((value & ~host) != 0) {
             err = "image needs CPU features this machine lacks";
             return false;
         }
