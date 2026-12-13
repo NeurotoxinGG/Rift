@@ -63,7 +63,11 @@ std::string JavaName(std::string_view internal) {
     return s;
 }
 
+// Helpers run from compiled Java code; those that touch VM state take the VM lock through a VmScope. The others are
+// leaves: they neither block nor touch shared VM structures.
+
 u64 HThrow(VmThread* t, u64 kind, u64 a, u64 b) {
+    VmScope scope(*t);
     Vm& vm = *t->vm;
     switch (ThrowKind(kind)) {
     case ThrowKind::Null:
@@ -107,6 +111,7 @@ u64 HThrow(VmThread* t, u64 kind, u64 a, u64 b) {
 }
 
 u64 HLinkError(VmThread* t, u64 sym) {
+    VmScope scope(*t);
     std::string_view what = t->vm->Sym().Str(Symbol{u32(sym)});
     usize nl = what.find('\n');
     t->vm->Throw(*t, what.substr(0, nl), what.substr(nl + 1));
@@ -114,47 +119,73 @@ u64 HLinkError(VmThread* t, u64 sym) {
 }
 
 u64 HInitClass(VmThread* t, RClass* c) {
+    VmScope scope(*t);
     t->vm->Initialize(*t, c);
     return 0;
 }
 
-u64 HNew(VmThread* t, RClass* c) { return reinterpret_cast<u64>(t->vm->New(*t, c)); }
+u64 HNew(VmThread* t, RClass* c) {
+    VmScope scope(*t);
+    return reinterpret_cast<u64>(t->vm->New(*t, c));
+}
 
 u64 HNewArray(VmThread* t, RClass* c, u64 length) {
+    VmScope scope(*t);
     return reinterpret_cast<u64>(t->vm->NewArray(*t, c, i32(length)));
 }
 
 u64 HNewMulti(VmThread* t, RClass* c, const u64* dims, u64 n) {
+    VmScope scope(*t);
     std::vector<i32> d(n);
     for (u64 i = 0; i < n; ++i)
         d[i] = i32(dims[i]);
     return reinterpret_cast<u64>(t->vm->Native().NewMultiArray(*t, c, d));
 }
 
-u64 HAssignable(VmThread* t, RClass* from, RClass* to) { return t->vm->IsAssignable(from, to); }
+u64 HAssignable(VmThread* t, RClass* from, RClass* to) {
+    VmScope scope(*t);
+    return t->vm->IsAssignable(from, to);
+}
 
 u64 HArrayStoreCheck(VmThread* t, Array* arr, Object* v) {
+    VmScope scope(*t);
     if (!t->vm->IsAssignable(v->klass, arr->klass->component))
         t->vm->Throw(*t, "java/lang/ArrayStoreException", JavaName(v->klass->Name()));
     return 0;
 }
 
-u64 HInvoke(VmThread* t, JMethod* m, const u64* args, u64 n) { return t->vm->Interp().Invoke(*t, m, args, u32(n)); }
+u64 HInvoke(VmThread* t, JMethod* m, const u64* args, u64 n) {
+    VmScope scope(*t);
+    return t->vm->Interp().Invoke(*t, m, args, u32(n));
+}
+
+// A native called from compiled code runs under the VM lock unless it is a leaf.
+u64 HNative(VmThread* t, const u64* args, NativeFn fn) {
+    VmScope scope(*t);
+    return fn(*t, args);
+}
 
 // What a call slot's stub runs: the compiled calling convention, plus the method and its argument count the stub
 // carries.
+// A stub for a leaf native carries the native itself, flagged in the argument count, and calls it without the lock.
+constexpr u64 LeafStub = 0x80000000;
+
 u64 HStubInvoke(VmThread* t, u64 a0, u64 a1, u64 a2, const u64* rest, JMethod* m, u64 argc) {
     u64 args[256];
     args[0] = a0;
     args[1] = a1;
     args[2] = a2;
-    for (u64 i = 3; i < argc; ++i)
+    for (u64 i = 3; i < (argc & 0xff); ++i)
         args[i] = rest[i - 3];
+    if (argc & LeafStub)
+        return reinterpret_cast<NativeFn>(m)(*t, args);
+    VmScope scope(*t);
     return t->vm->Interp().Invoke(*t, m, args, u32(argc));
 }
 
 // A bimorphic call-site cache. Compiled code compares the receiver class with both classes and calls the matching
-// entry when its target is compiled; everything else goes through HInvokeVirtual, which fills the slots in turn.
+// entry when its target is compiled; everything else goes through HInvokeVirtual, which fills each slot once: other
+// threads read the slots without a lock, so a class never changes its entry's target.
 struct InlineCache {
     RClass* klass[2] = {};
     JitEntry entry[2] = {};
@@ -163,6 +194,7 @@ struct InlineCache {
 };
 
 u64 HInvokeVirtual(VmThread* t, JMethod* m, const u64* args, u64 n, InlineCache* cache) {
+    VmScope scope(*t);
     auto* recv = reinterpret_cast<Object*>(args[0]);
     Vm& vm = *t->vm;
     if (!recv) {
@@ -183,24 +215,27 @@ u64 HInvokeVirtual(VmThread* t, JMethod* m, const u64* args, u64 n, InlineCache*
                      std::format("{}.{}", recv->klass->Name(), vm.Sym().Str(m->name)));
             return 0;
         }
-        slot = cache->next;
-        cache->next ^= 1;
-        cache->klass[slot] = recv->klass;
-        cache->target[slot] = target;
-        cache->entry[slot] = jit.Entry(target);
+        if (cache->next < 2) {
+            slot = cache->next++;
+            cache->target[slot] = target;
+            std::atomic_ref(cache->entry[slot]).store(jit.Entry(target), std::memory_order_release);
+            std::atomic_ref(cache->klass[slot]).store(recv->klass, std::memory_order_release);
+        }
     }
     u64 r = vm.Interp().Invoke(*t, target, args, u32(n));
-    // The call may have compiled the target, or refilled the slot meanwhile.
-    if (cache->target[slot] == target)
-        cache->entry[slot] = jit.Entry(target);
+    // The call may have compiled the target meanwhile.
+    if (slot < 2 && cache->target[slot] == target)
+        std::atomic_ref(cache->entry[slot]).store(jit.Entry(target), std::memory_order_release);
     return r;
 }
 
 u64 HInvokeHandle(VmThread* t, JMethod* m, u64 desc, const u64* args, u64 n) {
+    VmScope scope(*t);
     return t->vm->Native().InvokeHandle(*t, m, Symbol{u32(desc)}, args, u32(n));
 }
 
 u64 HResolveConstant(VmThread* t, JMethod* m, u64 op, u64 aux) {
+    VmScope scope(*t);
     return t->vm->Native().ResolveConstant(*t, m, H::Op(op), aux);
 }
 
@@ -210,12 +245,15 @@ u64 HMonitorEnter(VmThread* t, Object* o) {
 }
 
 u64 HMonitorExit(VmThread* t, Object* o) {
-    if (!t->vm->MonitorExit(*t, o))
+    if (!t->vm->MonitorExit(*t, o)) {
+        VmScope scope(*t);
         t->vm->Throw(*t, "java/lang/IllegalMonitorStateException");
+    }
     return 0;
 }
 
 u64 HTierUp(VmThread* t, JMethod* m) {
+    VmScope scope(*t);
     t->vm->Interp().GetJit().TierUp(*t, m);
     return 0;
 }
@@ -238,7 +276,21 @@ u64 HProfileReceiver(SiteCache* c, RClass* k) {
 }
 
 u64 HYield(VmThread* t) {
-    t->vm->YieldLock(*t);
+    t->vm->Poll(*t);
+    return 0;
+}
+
+u64 HCas32(u64 addr, u64 expected, u64 value) {
+    u32 e = u32(expected);
+    return std::atomic_ref(*reinterpret_cast<u32*>(addr)).compare_exchange_strong(e, u32(value));
+}
+
+u64 HCas64(u64 addr, u64 expected, u64 value) {
+    return std::atomic_ref(*reinterpret_cast<u64*>(addr)).compare_exchange_strong(expected, value);
+}
+
+u64 HFence() {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     return 0;
 }
 
@@ -275,7 +327,7 @@ template <typename F> i64 Fn(F* f) { return i64(reinterpret_cast<uintptr_t>(f));
 #define RIFT_JIT_HELPERS(X)                                                                                            \
     X(HThrow) X(HLinkError) X(HInitClass) X(HNew) X(HNewArray) X(HNewMulti) X(HAssignable) X(HArrayStoreCheck)         \
     X(HInvoke) X(HInvokeVirtual) X(HInvokeHandle) X(HResolveConstant) X(HMonitorEnter) X(HMonitorExit) X(HYield)       \
-    X(HTierUp) X(HProfileReceiver)                                                                                     \
+    X(HTierUp) X(HProfileReceiver) X(HNative) X(HCas32) X(HCas64) X(HFence)                                           \
     X(HFRem32) X(HFRem64) X(HRound64) X(HRound32) X(HFma64) X(HFma32) X(HMemMove)                                     \
     X(KHashCode) X(KMismatch) X(KLatin1IndexOfChar) X(KLatin1IndexOf) X(KLatin1IndexOfAll) X(KLatin1Equals)            \
     X(KLatin1CompareTo) X(KUtf16IndexOfChar) X(KCountPositives) X(KInflate) X(KCompress) X(KUtf16IndexOf)              \
@@ -340,6 +392,7 @@ constexpr i64 OffException = offsetof(VmThread, exception);
 constexpr i64 OffCaught = offsetof(VmThread, caught);
 constexpr i64 OffTop = offsetof(VmThread, top);
 constexpr i64 OffStackLimit = offsetof(VmThread, stackLimit);
+constexpr i64 OffTlab = offsetof(VmThread, tlab);
 constexpr i64 OffFrameParent = offsetof(Frame, parent);
 constexpr i64 OffFrameCode = offsetof(Frame, code);
 constexpr i64 OffFrameSlots = offsetof(Frame, slots);
@@ -527,6 +580,13 @@ private:
     std::string StaticSym(JField* f) const { return "static:" + FieldKey(f); }
     MV KClass(RClass* c) { return KS(c, ClassSym(c)); }
     MV KMethod(JMethod* m) { return KS(m, "method:" + MethodKey(m)); }
+    MV CallNative(JMethod* m, MV area) {
+        NativeFn fn = m_vm.Native().Find(m);
+        if (m_vm.Native().IsLeaf(fn))
+            return CallNamed(Fn(fn), "native:" + MethodKey(m), Ty::I64, {m_thread, area});
+        MV f = KS(reinterpret_cast<const void*>(fn), "native:" + MethodKey(m));
+        return Call(Fn(&HNative), Ty::I64, {m_thread, area, f});
+    }
     void Unrelocatable(std::string_view what) {
         if (m_aot && m_aotError.empty())
             m_aotError = std::format("not relocatable: {}", what);
@@ -638,8 +698,8 @@ private:
     MB m_cur = M::None;
     H::BlockId m_hb = 0;
     MV m_thread = M::None, m_frame = M::None, m_argArea = M::None;
-    MV m_pollAddr = M::None; // the lock's waiter count, which loops poll; defined once so it can stay in a register
-    MV m_bump = M::None;     // the heap's bump state, for functions that allocate
+    MV m_pollAddr = M::None; // the safepoint word, which loops poll; defined once so it can stay in a register
+    MV m_bump = M::None;     // the thread's allocation buffer, for functions that allocate
     std::unordered_map<u64, MB> m_throwers; // the throwing block by kind and exit
     u32 m_site = M::None;                   // the site of the calls being lowered
     H::ValueId m_value = NoIndex;           // the value being lowered
@@ -885,7 +945,7 @@ M::ValueId Lowering::StoreArgs(H::ValueId v, u32 first) {
 
 // Bump-allocates bytes (an I64, a multiple of 8) inline, falling back to slow() for refills and collections.
 M::ValueId Lowering::Allocate(MV bytes, RClass* klass, MV length, const std::function<MV()>& slow) {
-    MV bump = m_bump != M::None ? m_bump : KS(m_vm.GetHeap().BumpState(), "vm:heap.bump");
+    MV bump = m_bump != M::None ? m_bump : E(M::Op::Add, Ty::I64, {m_thread, K(OffTlab)});
     MB join = NewBlock(), fits = NewBlock(), fast = NewBlock(), slowB = NewBlock(true);
     MV r = F.AddParam(join, Ty::I64);
     MV top = Ld(M::Mem::U64, Ty::I64, bump, 0);
@@ -917,8 +977,8 @@ M::ValueId Lowering::Allocate(MV bytes, RClass* klass, MV length, const std::fun
 void Lowering::Poll() {
     if (m_counter && !m_leaf)
         Count();
-    MV waiters = Ld(M::Mem::U32, Ty::I32, m_pollAddr, 0);
-    MV c = Cmp(M::Cond::Ne, waiters, K(0, Ty::I32));
+    MV word = Ld(M::Mem::U32, Ty::I32, m_pollAddr, 0);
+    MV c = Cmp(M::Cond::Ne, word, K(0, Ty::I32));
     MB slow = NewBlock(true), cont = NewBlock();
     Branch(c, slow, cont);
     m_cur = slow;
@@ -1296,6 +1356,8 @@ bool Lowering::LowerValue(H::ValueId v) {
         u32 off = m_vm.FieldOffset(x.Ptr<JField>());
         Check("offset:" + FieldKey(x.Ptr<JField>()), off);
         St(StoreMem(opType(1)), op(0), off, op(1));
+        if (x.Ptr<JField>()->IsVolatile())
+            Call(Fn(&HFence), Ty::I64, {});
         return true;
     }
     case H::Op::GetStatic: {
@@ -1308,6 +1370,8 @@ bool Lowering::LowerValue(H::ValueId v) {
     case H::Op::PutStatic: {
         u8* addr = m_vm.StaticAddress(x.Ptr<JField>());
         St(StoreMem(opType(0)), KS(addr, StaticSym(x.Ptr<JField>())), 0, op(0));
+        if (x.Ptr<JField>()->IsVolatile())
+            Call(Fn(&HFence), Ty::I64, {});
         return true;
     }
     case H::Op::ArrayLoad: {
@@ -1338,7 +1402,9 @@ bool Lowering::LowerValue(H::ValueId v) {
         break;
     }
     case H::Op::RawStore:
-        St(StoreMem(H::Type(x.aux)), op(0), 0, op(2), op(1), 1);
+        St(StoreMem(H::Type(x.aux & 0xff)), op(0), 0, op(2), op(1), 1);
+        if (x.aux & Opt::RawFence)
+            Call(Fn(&HFence), Ty::I64, {});
         return true;
     case H::Op::ProfileReceiver: {
         // The first two classes of the site are counted inline, the others by a call; a null receiver is not.
@@ -1376,17 +1442,10 @@ bool Lowering::LowerValue(H::ValueId v) {
     }
     case H::Op::RawCas: {
         H::Type mt = H::Type(x.aux);
-        MV base = op(0), off = op(1);
-        MB yes = NewBlock(), no = NewBlock(), join = NewBlock();
-        r = F.AddParam(join, Ty::I32);
-        MV cur = Ld(LoadMem(mt), MirTy(mt), base, 0, off, 1);
-        Branch(Cmp(M::Cond::Eq, cur, op(2)), yes, no);
-        m_cur = yes;
-        St(StoreMem(mt), base, 0, op(3), off, 1);
-        F.Jump(m_cur, join, {K(1, Ty::I32)});
-        m_cur = no;
-        F.Jump(m_cur, join, {K(0, Ty::I32)});
-        m_cur = join;
+        bool wide = mt == H::Type::I64 || mt == H::Type::Ref;
+        MV addr = E(M::Op::Add, Ty::I64, {op(0), op(1)});
+        r = E(M::Op::Trunc, Ty::I32,
+              {Call(wide ? Fn(&HCas64) : Fn(&HCas32), Ty::I64, {addr, To64(mt, op(2)), To64(mt, op(3))})});
         break;
     }
     case H::Op::VecLoad:
@@ -1667,15 +1726,14 @@ bool Lowering::LowerValue(H::ValueId v) {
             }
             m_cur = slow;
             MV area = StoreArgs(v, 0);
-            NativeFn fn = m_vm.Native().Find(m);
-            CallNamed(Fn(fn), "native:" + MethodKey(m), Ty::I64, {m_thread, area});
+            CallNative(m, area);
             CheckException();
             F.Jump(m_cur, join, {});
             m_cur = join;
             res = K(0);
-        } else if (NativeFn fn = m_vm.Native().Find(m)) {
+        } else if (m_vm.Native().Find(m)) {
             MV area = StoreArgs(v, 0);
-            res = CallNamed(Fn(fn), "native:" + MethodKey(m), Ty::I64, {m_thread, area});
+            res = CallNative(m, area);
         } else if (m->IsNative() || m->IsAbstract() || m->id >= Jit::TableSize) {
             MV area = StoreArgs(v, 0);
             res = Call(Fn(&HInvoke), Ty::I64, {m_thread, KMethod(m), area, n});
@@ -2068,13 +2126,13 @@ bool Lowering::Run(std::string& error) {
         for (const H::Edge& e : G.B(b).succs)
             loops |= rpoIndex[e.target] != NoIndex && rpoIndex[e.target] <= rpoIndex[b];
     if (loops)
-        m_pollAddr = KS(m_vm.Lock().WaitersCounter(), "vm:lock.waiters");
+        m_pollAddr = KS(m_vm.SafepointWord(), "vm:safepoint");
     bool allocates = false;
     for (H::BlockId b : rpo)
         for (H::ValueId v = G.B(b).first; v != NoIndex && !allocates; v = G.V(v).next)
             allocates = G.V(v).op == H::Op::New || G.V(v).op == H::Op::NewArray || G.V(v).op == H::Op::Box;
     if (allocates)
-        m_bump = KS(m_vm.GetHeap().BumpState(), "vm:heap.bump");
+        m_bump = E(M::Op::Add, Ty::I64, {m_thread, K(OffTlab)});
     const auto& entryParams = G.B(G.Entry()).params;
     std::vector<MV> incoming;
     for (u32 i = 0; i < std::min<u32>(u32(entryParams.size()), RegisterArgs); ++i)
@@ -2276,9 +2334,12 @@ JitEntry* Jit::CallSlot(JMethod* m) {
     MethodDescIterator it(m_vm.Sym().Str(m->desc));
     for (TypeDesc t; it.Next(t);)
         ++argc;
+    NativeFn leaf = m_vm.Native().Find(m);
+    if (leaf && !m_vm.Native().IsLeaf(leaf))
+        leaf = nullptr;
     R6::Assembler a;
-    a.MovRI64(R6::Gpr::R10, i64(m));
-    a.MovRI(R6::Gpr::R11, argc);
+    a.MovRI64(R6::Gpr::R10, leaf ? i64(leaf) : i64(m));
+    a.MovRI(R6::Gpr::R11, leaf ? u32(argc | LeafStub) : argc);
     a.MovRI64(R6::Gpr::Rax, i64(m_stubCommon));
     a.JmpR(R6::Gpr::Rax);
     a.Finish();
@@ -2655,13 +2716,7 @@ bool Jit::Resolve(VmThread& t, std::string_view sym, FrameInfo* frame, u64& out,
     if (kind == "symid")
         return out = m_vm.Sym().Intern(name).id, true;
     if (kind == "vm") {
-        Heap::InlineState h = m_vm.GetHeap().Inline();
-        const void* p = name == "heap.top" ? static_cast<const void*>(h.top)
-                        : name == "heap.end" ? static_cast<const void*>(h.end)
-                        : name == "heap.base" ? static_cast<const void*>(h.base)
-                        : name == "heap.starts" ? static_cast<const void*>(h.starts)
-                        : name == "heap.bump" ? m_vm.GetHeap().BumpState()
-                        : name == "lock.waiters" ? static_cast<const void*>(m_vm.Lock().WaitersCounter())
+        const void* p = name == "safepoint" ? static_cast<const void*>(m_vm.SafepointWord())
                         : name == "jit.table" ? static_cast<const void*>(m_table)
                         : name == "jit.calls" ? static_cast<const void*>(m_calls)
                                                  : nullptr;

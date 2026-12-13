@@ -34,6 +34,9 @@ constexpr usize MinOldTrigger = usize(64) << 20;
 constexpr usize MinHole = 256;
 const u8* const HighestAddress = reinterpret_cast<const u8*>(~uintptr_t(0));
 
+u8* AlignUp(u8* p) { return reinterpret_cast<u8*>((uintptr_t(p) + Heap::TlabAlign - 1) & ~uintptr_t(Heap::TlabAlign - 1)); }
+u8* AlignDown(u8* p) { return reinterpret_cast<u8*>(uintptr_t(p) & ~uintptr_t(Heap::TlabAlign - 1)); }
+
 usize EnvSize(const char* name, usize fallback) {
     const char* v = std::getenv(name);
     return v ? std::strtoull(v, nullptr, 10) : fallback;
@@ -84,6 +87,7 @@ Heap::Heap(Vm& vm) : m_vm(vm) {
     m_workers = std::make_unique<GcWorkers>(u32(std::clamp<usize>(EnvSize("RIFT_GC_THREADS", std::min(8u, (cores + 1) / 2)), 1, 64)));
     m_survivorLimit = m_nursery / 2;
     m_nextCollection = m_nursery;
+    m_tlabSize = std::clamp(m_nursery / 16, usize(4) << 10, usize(32) << 10) & ~(TlabAlign - 1);
 
     m_reserved = ((m_limit * 2 + (usize(256) << 20)) + RegionSize - 1) & ~(RegionSize - 1);
     m_bump.base = VM::Reserve(m_reserved, true, m_watched);
@@ -250,7 +254,9 @@ bool Heap::RefillYoung(usize bytes) {
         Region& r = m_regions[m_holed[m_holedCursor]];
         while (r.kind == Kind::Young && r.nextFree < r.free.size()) {
             Range g = r.free[r.nextFree++];
-            if (usize(g.end - g.begin) >= bytes) {
+            g.begin = AlignUp(g.begin);
+            g.end = AlignDown(g.end);
+            if (g.end > g.begin && usize(g.end - g.begin) >= bytes) {
                 m_current = &r;
                 m_bump.top = m_zeroed = m_accounted = g.begin;
                 m_youngLimit = g.end;
@@ -340,9 +346,39 @@ void Heap::ExtendYoung(usize bytes) {
 
 void* Heap::Allocate(usize bytes) {
     bytes = (bytes + 7) & ~usize(7);
-    SyncUsed();
-    if (m_permanentDepth && bytes < LargeObjectSize)
+    if (m_permanentDepth && bytes < LargeObjectSize) {
+        SyncUsed();
         return AllocatePermanent(bytes);
+    }
+    VmThread* t = CurrentThread;
+    if (!t || bytes > m_tlabSize / 4)
+        return AllocateShared(bytes);
+    Tlab& l = t->tlab;
+    if (usize(l.end - l.top) < bytes) {
+        u8* chunk = static_cast<u8*>(AllocateShared(m_tlabSize, true));
+        if (!chunk)
+            return nullptr;
+        ClearStart(chunk);
+        l.top = chunk;
+        l.end = chunk + m_tlabSize;
+        l.base = m_bump.base;
+        l.starts = m_bump.starts;
+    }
+    u8* p = l.top;
+    l.top += bytes;
+    SetStart(p);
+    return p;
+}
+
+void Heap::RetireTlabs() {
+    m_vm.ForEachThread([](VmThread& t) { t.tlab.top = t.tlab.end = nullptr; });
+}
+
+// Nursery space shared by all threads: buffers, and objects too big for one. Allocations take whole multiples of
+// TlabAlign.
+void* Heap::AllocateShared(usize bytes, bool buffer) {
+    bytes = (bytes + TlabAlign - 1) & ~(TlabAlign - 1);
+    SyncUsed();
     if (bytes >= LargeObjectSize) {
         // Large objects count against the nursery, so the scavenge that follows frees those that died young.
         if (m_used + bytes >= m_nextCollection && !m_collecting)
@@ -369,7 +405,7 @@ void* Heap::Allocate(usize bytes) {
         usize left = m_current ? usize(m_youngLimit - m_bump.top) : 0;
         if (left >= bytes)
             ExtendYoung(bytes);
-        else if (bytes > MediumObject && left >= MediumObject)
+        else if (!buffer && bytes > MediumObject && left >= MediumObject)
             return AllocateOld(bytes, true);
         else if (!RefillYoung(bytes))
             return nullptr;
@@ -502,7 +538,7 @@ void* Heap::AllocateLarge(usize bytes, bool young) {
 }
 
 void Heap::PinForever(Object* o) {
-    o->flags |= PermanentBit;
+    std::atomic_ref<u32>(o->flags).fetch_or(PermanentBit);
     if (IsYoung(o) && !(o->flags & TenuredBit))
         m_foreverYoung.push_back(o);
 }
@@ -821,6 +857,7 @@ void Heap::Scavenge(bool promoteAll) {
     m_holedCursor = 0;
     m_current = nullptr;
     m_bump.top = m_bump.end = m_zeroed = m_accounted = m_youngLimit = nullptr;
+    RetireTlabs();
     m_survTop = m_survEnd = nullptr;
     m_survivorRegions.clear();
 
@@ -982,6 +1019,7 @@ void Heap::AdaptTenuring() {
 void Heap::CollectYoung() {
     if (m_collecting)
         return;
+    m_vm.StopTheWorld();
     m_collecting = true;
     ++m_collections;
     auto start = std::chrono::steady_clock::now();
@@ -990,6 +1028,7 @@ void Heap::CollectYoung() {
     m_collecting = false;
     if (m_oldUsed >= m_oldTrigger || (m_stress && m_youngCollections % 4 == 0))
         CollectFull();
+    m_vm.ResumeTheWorld();
 }
 
 void Heap::AdaptNursery(double pauseMs) {
@@ -1012,6 +1051,7 @@ void Heap::AdaptNursery(double pauseMs) {
     }
     m_survivorLimit = m_nursery / 2;
     m_nextCollection = m_nursery;
+    m_tlabSize = std::clamp(m_nursery / 16, usize(4) << 10, usize(32) << 10) & ~(TlabAlign - 1);
 }
 
 void Heap::Collect() { CollectFull(); }
@@ -1274,6 +1314,7 @@ void Heap::Sweep() {
 void Heap::CollectFull() {
     if (m_collecting)
         return;
+    m_vm.StopTheWorld();
     m_collecting = true;
     ++m_collections;
     Scavenge(true);
@@ -1334,6 +1375,7 @@ void Heap::CollectFull() {
                      double(compacted) / (1 << 20), double(m_committed) / (1 << 20), m_workers->Count(),
                      Millis(start));
     m_collecting = false;
+    m_vm.ResumeTheWorld();
 }
 
 template <typename F> void Heap::ForEachLiveObject(F&& f) {

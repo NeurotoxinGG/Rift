@@ -25,6 +25,7 @@ u32 Offset(Vm& vm, std::string_view cls, std::string_view name) {
 } // namespace
 
 void InitLayout() {
+    Runtime::VmScope scope(*Runtime::CurrentThread);
     Vm& vm = *Runtime::CurrentThread->vm;
     Layout l;
     l.strValue = Offset(vm, "java/lang/String", "value");
@@ -106,6 +107,7 @@ Object* NewStringAscii(VmThread& t, std::string_view s) {
 }
 
 u64 Throw(VmThread& t, std::string_view cls, std::string_view msg) {
+    Runtime::VmScope scope(t);
     t.vm->Throw(t, cls, msg);
     return 0;
 }

@@ -15,8 +15,11 @@ void RegisterStdLib(Runtime::Natives& n) {
     if (mode == "0")
         return;
     for (const LibIntrinsic& e : LibIntrinsics())
-        if (!(e.flags & TableOnly) || mode == "all")
+        if (!(e.flags & TableOnly) || mode == "all") {
             n.Register(e.owner, e.name, e.desc, e.native);
+            if ((e.flags & NoSafepoint) && (e.flags & NoAlloc))
+                n.Leaf(e.native);
+        }
 }
 
 } // namespace Rift::Lib

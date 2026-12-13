@@ -63,6 +63,7 @@ inline Object* NewDirectBuffer(VmThread& t, void* address, i64 capacity) {
 }
 
 inline u64 Throw(VmThread& t, std::string_view cls, std::string_view msg = {}) {
+    VmScope scope(t);
     V(t).Throw(t, cls, msg);
     return 0;
 }

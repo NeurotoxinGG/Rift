@@ -36,23 +36,14 @@ public:
     static constexpr u32 RegionShift = 20;
     static constexpr usize RegionSize = usize(1) << RegionShift;
 
-    // Addresses of the nursery bump-allocation state, for compiled code that allocates inline. Memory between top
-    // and end is zeroed and within the budget before the next collection; an allocation only moves top and sets its
-    // start bit, bit (p - base) / 8 of the bitmap at starts.
-    struct InlineState {
-        u8** top;
-        u8** end;
-        u8* const* base;
-        u64* const* starts;
-    };
-    InlineState Inline() { return {&m_bump.top, &m_bump.end, &m_bump.base, &m_bump.starts}; }
-    // Where compiled code finds the bump state: top, end, base and starts at offsets 0, 8, 16 and 24.
-    const void* BumpState() const { return &m_bump; }
-
     explicit Heap(Vm& vm);
     ~Heap();
 
+    // Allocates from the current thread's buffer, refilling it from the nursery as needed.
     void* Allocate(usize bytes);
+    // Buffers and directly allocated nursery objects start and end on this boundary, so no word of the start bitmap
+    // is written by two threads.
+    static constexpr usize TlabAlign = 512;
     void* AllocateTenured(usize bytes);
     usize Used() const { return m_used + usize(m_bump.top - m_accounted) + m_oldUsed; }
     usize Committed() const { return m_committed; }
@@ -124,6 +115,9 @@ private:
     usize RetireNurseryRegion(Region& r, bool afterMark);
     usize RetireKept(Region& r, std::span<Object*> kept);
     void ExtendYoung(usize bytes);
+    void* AllocateShared(usize bytes, bool buffer = false);
+    void RetireTlabs();
+    usize m_tlabSize = usize(32) << 10;
     void* AllocateOld(usize bytes, bool zero);
     void* AllocatePermanent(usize bytes);
     bool RefillOld(usize bytes);

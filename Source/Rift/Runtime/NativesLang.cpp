@@ -22,7 +22,13 @@ u64 Null(VmThread&, const u64*) { return 0; }
 
 // java.lang.Object
 
-u64 GetClass(VmThread& t, const u64* a) { return Ret(V(t).Mirror(t, ArgRef(a, 0)->klass)); }
+u64 GetClass(VmThread& t, const u64* a) {
+    RClass* c = ArgRef(a, 0)->klass;
+    if (Object* m = std::atomic_ref(c->mirror).load(std::memory_order_acquire))
+        return Ret(m);
+    VmScope scope(t);
+    return Ret(V(t).Mirror(t, c));
+}
 u64 HashCode(VmThread& t, const u64* a) { return RetInt(i32(V(t).IdentityHash(ArgRef(a, 0)))); }
 u64 IdentityHashCode(VmThread& t, const u64* a) {
     Object* o = ArgRef(a, 0);
@@ -69,15 +75,28 @@ u64 ArrayCopy(VmThread& t, const u64* a) {
                      std::format("arraycopy: last source index {} out of bounds for length {}", i64(sp) + len,
                                  src->length));
     u32 shift = src->klass->elemShift;
-    if (src->klass->elemType == BasicType::Object && src->klass != dst->klass &&
-        !V(t).IsAssignable(src->klass->component, dst->klass->component)) {
-        Object** s = src->Elements<Object*>();
-        Object** d = dst->Elements<Object*>();
-        for (i32 i = 0; i < len; ++i) {
-            Object* o = s[sp + i];
-            if (o && !V(t).IsAssignable(o->klass, dst->klass->component))
-                return Throw(t, "java/lang/ArrayStoreException", "arraycopy: element type mismatch");
-            d[dp + i] = o;
+    if (src->klass->elemType == BasicType::Object) {
+        // References move a word at a time, so threads reading either array never see half of one.
+        Object** s = src->Elements<Object*>() + sp;
+        Object** d = dst->Elements<Object*>() + dp;
+        if (src->klass != dst->klass) {
+            VmScope scope(t);
+            if (!V(t).IsAssignable(src->klass->component, dst->klass->component)) {
+                for (i32 i = 0; i < len; ++i) {
+                    Object* o = s[i];
+                    if (o && !V(t).IsAssignable(o->klass, dst->klass->component))
+                        return Throw(t, "java/lang/ArrayStoreException", "arraycopy: element type mismatch");
+                    d[i] = o;
+                }
+                return 0;
+            }
+        }
+        if (d < s || d >= s + len) {
+            for (i32 i = 0; i < len; ++i)
+                std::atomic_ref(d[i]).store(s[i], std::memory_order_relaxed);
+        } else {
+            for (i32 i = len; i-- > 0;)
+                std::atomic_ref(d[i]).store(s[i], std::memory_order_relaxed);
         }
         return 0;
     }
@@ -119,7 +138,7 @@ u64 SleepNanos0(VmThread& t, const u64* a) {
     if (nanos > 0 && !t.interrupted) {
         auto until = std::chrono::steady_clock::now() + std::chrono::nanoseconds(nanos);
         t.blockedOn = &t.sleepCv;
-        t.sleepCv.wait_until(V(t).Lock(), until, [&] { return t.interrupted; });
+        t.sleepCv.wait_until(V(t).Lock(), until, [&] { return t.interrupted.load(); });
         t.blockedOn = nullptr;
     }
     if (t.interrupted) {
@@ -141,11 +160,8 @@ u64 HoldsLock(VmThread& t, const u64* a) {
 u64 Interrupt0(VmThread& t, const u64* a) {
     Object* jt = ArgRef(a, 0);
     auto* vt = reinterpret_cast<VmThread*>(jt->At<i64>(Off(t, "java/lang/Thread", "eetop")));
-    if (vt) {
-        vt->interrupted = true;
-        if (vt->blockedOn)
-            vt->blockedOn->notify_all();
-    }
+    if (vt)
+        V(t).Interrupt(*vt);
     return 0;
 }
 
@@ -611,6 +627,16 @@ void RegisterLangNatives(Natives& n) {
     n.Register("java/lang/ref/Reference", "waitForReferencePendingList", "()V", WaitForPendingList);
     n.Register("java/lang/ref/Finalizer", "isFinalizationEnabled", "()Z", False);
 
+    for (NativeFn fn : {NativeFn(GetClass), NativeFn(HashCode), NativeFn(IdentityHashCode), NativeFn(CurrentTimeMillis), NativeFn(NanoTime),
+                        NativeFn(ArrayCopy), NativeFn(CurrentThreadFn), NativeFn(Noop), NativeFn(False), NativeFn(Null),
+                        NativeFn(FloatToRawIntBits), NativeFn(IntBitsToFloat), NativeFn(IdentityBits),
+                        NativeFn(AvailableProcessors), NativeFn(Math1<Sin>), NativeFn(Math1<Cos>), NativeFn(Math1<Tan>),
+                        NativeFn(Math1<Asin>), NativeFn(Math1<Acos>), NativeFn(Math1<Atan>), NativeFn(Math1<Exp>),
+                        NativeFn(Math1<Log>), NativeFn(Math1<Log10>), NativeFn(Math1<Sqrt>), NativeFn(Math1<Cbrt>),
+                        NativeFn(Math1<Sinh>), NativeFn(Math1<Cosh>), NativeFn(Math1<Tanh>), NativeFn(Math1<Expm1>),
+                        NativeFn(Math1<Log1p>), NativeFn(Math2<Atan2>), NativeFn(Math2<Pow>), NativeFn(Math2<Hypot>),
+                        NativeFn(Math2<Remainder>)})
+        n.Leaf(fn);
     n.Register("jdk/internal/util/SystemProps$Raw", "platformProperties", "()[Ljava/lang/String;", PlatformProperties);
     n.Register("jdk/internal/util/SystemProps$Raw", "vmProperties", "()[Ljava/lang/String;", VmProperties);
     n.Register("jdk/internal/misc/VM", "initialize", "()V", Noop);

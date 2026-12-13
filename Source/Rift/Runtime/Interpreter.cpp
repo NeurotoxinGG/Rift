@@ -488,8 +488,10 @@ u64 Interpreter::Invoke(VmThread& t, JMethod* m, const u64* args, u32 argc) {
                    std::format("{}.{}", m_vm.Sym().Str(m->owner->name), m_vm.Sym().Str(m->name)));
         return 0;
     }
-    if (JitEntry e = Tier(t, m))
+    if (JitEntry e = Tier(t, m)) {
+        JavaScope java(t);
         return e(&t, argc > 0 ? args[0] : 0, argc > 1 ? args[1] : 0, argc > 2 ? args[2] : 0, args + 3);
+    }
     MethodCode* code = Code(t, m);
     if (!code) {
         if (!t.exception)
@@ -1031,7 +1033,10 @@ u64 Interpreter::Execute(VmThread& t, MethodCode& code, const u64* args, u32 arg
             std::vector<u64> rest(in.b > RegisterArgs ? in.b - RegisterArgs : 0);
             for (u32 i = 0; i < in.b; ++i)
                 (i < RegisterArgs ? a[i] : rest[i - RegisterArgs]) = s[code.operands[in.a + i]];
-            result = p.entry(&t, a[0], a[1], a[2], rest.data());
+            {
+                JavaScope java(t);
+                result = p.entry(&t, a[0], a[1], a[2], rest.data());
+            }
             if (t.exception)
                 goto unwind;
             goto done;

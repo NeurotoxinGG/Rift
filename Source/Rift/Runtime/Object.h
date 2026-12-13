@@ -37,8 +37,20 @@ inline constexpr u32 TenuredBit = 8;     // old, though it sits in a nursery reg
 inline constexpr u32 PermanentBit = 16;  // never moves: compiled code embeds its address
 inline constexpr u32 AgeShift = 5;       // scavenges survived
 inline constexpr u32 AgeMask = 0xfu << AgeShift;
-inline constexpr u32 HashShift = 9;      // the identity hash, 0 until asked for, takes the bits from here up
-inline constexpr u32 HashMask = ~0u << HashShift;
+// The lock word, bits 9 to 31. With LockBit clear it holds the identity hash, 0 until asked for. With LockBit set
+// it holds a thin lock (the owner's thread index and the recursion count; the object has no hash) or, with
+// InflatedBit, the index of the monitor that holds the lock state and the hash.
+inline constexpr u32 HashShift = 9;
+inline constexpr u32 HashMask = 0x3fffffu << HashShift;
+inline constexpr u32 LockBit = 1u << 31;
+inline constexpr u32 InflatedBit = 1u << 30;
+inline constexpr u32 LockWordMask = ~0u << HashShift;
+inline constexpr u32 OwnerShift = 9;
+inline constexpr u32 OwnerMask = 0x3fffu << OwnerShift;
+inline constexpr u32 CountShift = 23;
+inline constexpr u32 CountMask = 0x7fu << CountShift;
+inline constexpr u32 MonitorShift = 9;
+inline constexpr u32 MonitorMask = 0x1fffffu << MonitorShift;
 
 inline u32 ElementShift(BasicType t) {
     switch (t) {
