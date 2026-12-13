@@ -75,6 +75,17 @@ private:
         return std::find(loop.blocks.begin(), loop.blocks.end(), b) != loop.blocks.end();
     }
     bool Guarded(ValueId idx, BlockId at, ValueId arr, bool needNonNegative) const;
+    // An int comparison a k b that a dominating branch decided.
+    struct Fact {
+        ValueId a;
+        Cond k;
+        ValueId b;
+    };
+    // The facts that hold along the edge out of 'from' to its successor succ, or at 'from' when succ is NoIndex.
+    void FactsAt(BlockId from, u32 succ, std::vector<Fact>& out) const;
+    static bool Implies(const std::vector<Fact>& facts, ValueId x, Cond k, ValueId y);
+    bool AtLeastZero(const std::vector<Fact>& facts, ValueId x) const;
+    bool BoundedLoopIndex(ValueId idx, BlockId at, ValueId arr) const;
     void EliminateBoundsChecks();
     // Key: (kind, base, index or field). Kinds: 0 array element, 1 instance field, 2 static field.
     using Key = std::tuple<u8, ValueId, u64>;
@@ -188,6 +199,124 @@ bool MemoryOptimizer::Guarded(ValueId idx, BlockId at, ValueId arr, bool needNon
     return false;
 }
 
+void MemoryOptimizer::FactsAt(BlockId from, u32 succ, std::vector<Fact>& out) const {
+    auto add = [&](BlockId p, u32 s) {
+        ValueId term = G.Terminator(p);
+        if (term == NoIndex || G.V(term).op != Op::Branch || G.B(p).succs[0].target == G.B(p).succs[1].target)
+            return;
+        ValueId cond = G.Operand(term, 0);
+        const Value& c = G.V(cond);
+        if (c.op != Op::Compare || (c.aux & CompareUnordered) || G.V(G.Operand(cond, 0)).type != Type::I32)
+            return;
+        Cond k = CompareCond(c.aux);
+        out.push_back({G.Operand(cond, 0), s == 0 ? k : Negate(k), G.Operand(cond, 1)});
+    };
+    if (succ != NoIndex)
+        add(from, succ);
+    u32 steps = 0;
+    for (BlockId d = from; d != NoIndex && d != G.Entry() && steps++ < 64;) {
+        const Block& blk = G.B(d);
+        if (blk.preds.size() == 1)
+            add(blk.preds[0].block, blk.preds[0].succIndex);
+        BlockId idom = m_dom.Idom(d);
+        if (idom == d)
+            break;
+        d = idom;
+    }
+}
+
+// Whether some fact gives x k y, for k one of Lt and Le.
+bool MemoryOptimizer::Implies(const std::vector<Fact>& facts, ValueId x, Cond k, ValueId y) {
+    for (const Fact& f : facts)
+        for (u32 side = 0; side < 2; ++side) {
+            ValueId a = side ? f.b : f.a, b = side ? f.a : f.b;
+            Cond c = side ? Swap(f.k) : f.k;
+            if (a != x || b != y)
+                continue;
+            if (c == Cond::Lt || (k == Cond::Le && (c == Cond::Le || c == Cond::Eq)))
+                return true;
+        }
+    return false;
+}
+
+bool MemoryOptimizer::AtLeastZero(const std::vector<Fact>& facts, ValueId x) const {
+    if (NonNegative(x))
+        return true;
+    for (const Fact& f : facts)
+        for (u32 side = 0; side < 2; ++side) {
+            ValueId a = side ? f.b : f.a, b = side ? f.a : f.b;
+            Cond c = side ? Swap(f.k) : f.k;
+            i32 n;
+            if (a != x || !ConstI32(b, n))
+                continue;
+            if (((c == Cond::Ge || c == Cond::Eq) && n >= 0) || (c == Cond::Gt && n >= -1))
+                return true;
+        }
+    return false;
+}
+
+// A loop counter that enters at least zero, steps by one, and is below one invariant bound on every edge into the
+// header, where the bound is at most the array's length.
+bool MemoryOptimizer::BoundedLoopIndex(ValueId p, BlockId at, ValueId arr) const {
+    if (m_loops.HasIrreducible() || G.V(p).op != Op::Param || G.V(p).type != Type::I32)
+        return false;
+    BlockId h = G.V(p).block;
+    if (!m_loops.IsHeader(h))
+        return false;
+    const Analysis::Loop& loop = m_loops.Loops()[m_loops.LoopOf(h)];
+    u32 index = u32(G.V(p).aux);
+    std::vector<ValueId> scratch;
+    std::vector<ValueId> bounds;
+    bool first = true;
+    for (const PredEdge& pe : G.B(h).preds) {
+        if (!m_dom.Reachable(pe.block))
+            continue;
+        ValueId arg = G.EdgeArgs(pe.block, pe.succIndex, scratch)[index];
+        std::vector<Fact> facts;
+        FactsAt(pe.block, pe.succIndex, facts);
+        if (InLoop(loop, pe.block)) {
+            const Value& x = G.V(arg);
+            i32 c;
+            bool step = x.op == Op::Add && ((G.Operand(arg, 0) == p && ConstI32(G.Operand(arg, 1), c) && c == 1) ||
+                                            (G.Operand(arg, 1) == p && ConstI32(G.Operand(arg, 0), c) && c == 1));
+            if (!step && arg != p)
+                return false;
+        } else if (!AtLeastZero(facts, arg)) {
+            return false;
+        }
+        if (first) {
+            for (const Fact& f : facts) {
+                if (f.a == arg && f.k == Cond::Lt)
+                    bounds.push_back(f.b);
+                if (f.b == arg && f.k == Cond::Gt)
+                    bounds.push_back(f.a);
+            }
+            first = false;
+        }
+        std::erase_if(bounds, [&](ValueId b) {
+            return (arg != p && !Implies(facts, arg, Cond::Lt, b)) || InLoop(loop, G.V(b).block);
+        });
+        if (bounds.empty())
+            return false;
+    }
+    std::vector<Fact> facts;
+    FactsAt(at, NoIndex, facts);
+    ValueId base = Strip(arr);
+    for (ValueId b : bounds) {
+        if (WithinLength(b, arr))
+            return true;
+        for (const Fact& f : facts)
+            for (u32 side = 0; side < 2; ++side) {
+                ValueId x = side ? f.b : f.a, len = side ? f.a : f.b;
+                Cond c = side ? Swap(f.k) : f.k;
+                if (x == b && (c == Cond::Le || c == Cond::Lt || c == Cond::Eq) && G.V(len).op == Op::ArrayLength &&
+                    Strip(G.Operand(len, 0)) == base)
+                    return true;
+            }
+    }
+    return false;
+}
+
 void MemoryOptimizer::EliminateBoundsChecks() {
     std::vector<ValueId> checks;
     for (BlockId b : m_dom.ReversePostOrder())
@@ -219,6 +348,8 @@ void MemoryOptimizer::EliminateBoundsChecks() {
                     safe = c < len;
             }
         }
+        if (!safe)
+            safe = BoundedLoopIndex(idx, b, arr);
         if (!safe)
             continue;
         m_touched.push_back(G.V(v).block);
