@@ -130,6 +130,13 @@ private:
 
     bool InRegion(ValueId v) const { return m_in[G.V(v).block]; }
 
+    // A narrowing inside the loop is only as true as the guard it sits behind: the chain looks at what it narrows.
+    ValueId Source(ValueId v) const {
+        while (G.V(v).op == Op::Pi && InRegion(v))
+            v = G.Operand(v, 0);
+        return v;
+    }
+
     // The loop's blocks plus the blocks off it that only lead to a throw and are entered from nowhere else.
     void BuildRegion(const Analysis::Loop& loop) {
         m_in.assign(G.BlockCount(), 0);
@@ -202,7 +209,7 @@ private:
                     if (m_avail.count(v) || m_speculated.count(v) || m_elided.count(v))
                         continue;
                     if (x.op == Op::ClassIs) {
-                        ValueId r = G.Operand(v, 0);
+                        ValueId r = Source(G.Operand(v, 0));
                         if (!avail(r) || m_class.count(r) || !UsedAsBranch(v))
                             continue;
                         m_items.push_back({Item::Class, v});
@@ -211,7 +218,7 @@ private:
                         m_speculated.insert(v);
                         learned = changed = true;
                     } else if (x.op == Op::NullCheck) {
-                        ValueId r = G.Operand(v, 0);
+                        ValueId r = Source(G.Operand(v, 0));
                         if (!avail(r))
                             continue;
                         m_items.push_back({Item::NonNull, v, !nonNull(r)});
@@ -222,7 +229,7 @@ private:
                         m_avail.insert(v);
                         changed = true;
                     } else if (x.op == Op::BoundsCheck) {
-                        ValueId arr = G.Operand(v, 0), idx = G.Operand(v, 1);
+                        ValueId arr = Source(G.Operand(v, 0)), idx = G.Operand(v, 1);
                         if (!avail(arr) || !nonNull(arr))
                             continue;
                         Item it{Item::Index, v};
@@ -236,7 +243,7 @@ private:
                         m_elided.insert(v);
                         learned = changed = true;
                     } else if (x.op == Op::GetField) {
-                        ValueId o = G.Operand(v, 0);
+                        ValueId o = Source(G.Operand(v, 0));
                         const JField* f = x.Ptr<JField>();
                         if (!avail(o) || !f->IsFinal() || f->IsVolatile() || !nonNull(o) || m_stored.count(f))
                             continue;
@@ -375,7 +382,7 @@ private:
         for (const Item& it : m_items) {
             switch (it.kind) {
             case Item::Class: {
-                ValueId r = G.Operand(it.value, 0);
+                ValueId r = Source(G.Operand(it.value, 0));
                 ValueId c = G.Append(cur, Op::ClassIs, Type::Bool, {get(r)}, G.V(it.value).aux);
                 fail(c);
                 narrow(r, G.V(it.value).Ptr<JClass>(), true);
@@ -383,7 +390,7 @@ private:
                 break;
             }
             case Item::NonNull: {
-                ValueId r = G.Operand(it.value, 0);
+                ValueId r = Source(G.Operand(it.value, 0));
                 if (it.test) {
                     ValueId null = G.Append(cur, Op::ConstNull, Type::Ref);
                     ValueId c = G.Append(cur, Op::Compare, Type::Bool, {get(r), null}, u64(Cond::Ne));
@@ -396,7 +403,7 @@ private:
             }
             case Item::Index:
             case Item::Range: {
-                ValueId arr = get(G.Operand(it.value, 0));
+                ValueId arr = get(Source(G.Operand(it.value, 0)));
                 ValueId len = G.Append(cur, Op::ArrayLength, Type::I32, {arr});
                 if (it.kind == Item::Index) {
                     ValueId idx = get(G.Operand(it.value, 1));
@@ -419,7 +426,7 @@ private:
             }
             case Item::Load: {
                 const Value& x = G.V(it.value);
-                ValueId o = G.Operand(it.value, 0);
+                ValueId o = Source(G.Operand(it.value, 0));
                 ValueId l = G.Append(cur, Op::GetField, x.type, {get(o)}, x.aux);
                 G.StampOf(l) = G.StampOf(it.value);
                 map[it.value] = l;

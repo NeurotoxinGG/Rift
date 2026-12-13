@@ -2660,7 +2660,7 @@ std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot,
     u32 versioned = 0;
     // Invariant loads leave the loops first, so the versions can test what they load.
     if (!quick)
-        if (Opt::LicmStats ls = Opt::OptimizeLoops(*g); ls.hoisted || ls.promoted)
+        if (Opt::LicmStats ls = Opt::OptimizeLoops(*g, true); ls.hoisted)
             Opt::Optimize(*g, st);
     // Second-tier code only: the copies cost compile time that only hot code repays.
     while (!quick && versioned < 8 && Opt::VersionLoops(*g).loops)
