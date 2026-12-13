@@ -34,6 +34,7 @@ private:
         case Op::ConstClass:
         case Op::ConstMethodType:
         case Op::ConstMethodHandle:
+        case Op::ConstDynamic:
         case Op::ExceptionObject:
             return false;
         default:

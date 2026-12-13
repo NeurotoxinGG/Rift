@@ -29,6 +29,13 @@ public:
 
     void PushInt(i32 v);
     void PushString(std::string_view s);
+    void PushLong(i64 v);
+    void Box(BasicType t);
+    void Unbox(BasicType t, std::string_view wrapper);
+    // Corrects the tracked stack depth where control does not fall through, as after a goto.
+    void SetDepth(i32 depth) { m_depth = depth; }
+    void PushFloat(f32 v);
+    void PushDouble(f64 v);
     void PushNull() { Op(Bc::AConstNull, 1); }
     void Load(BasicType t, u16 slot);
     void Store(BasicType t, u16 slot);
@@ -59,8 +66,6 @@ private:
         if (m_depth > m_maxStack)
             m_maxStack = m_depth;
     }
-    void Box(BasicType t);
-    void Unbox(BasicType t, std::string_view wrapper);
 
     ClassWriter& m_cw;
     std::vector<u8> m_code;
@@ -85,6 +90,9 @@ public:
     u16 Class(std::string_view name);
     u16 String(std::string_view s);
     u16 Int(i32 v);
+    u16 Long(i64 v);
+    u16 Float(f32 v);
+    u16 Double(f64 v);
     u16 NameAndType(std::string_view name, std::string_view desc);
     u16 FieldRef(std::string_view owner, std::string_view name, std::string_view desc);
     u16 MethodRef(std::string_view owner, std::string_view name, std::string_view desc, bool isInterface);

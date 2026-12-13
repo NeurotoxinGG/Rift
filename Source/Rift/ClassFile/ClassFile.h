@@ -72,6 +72,7 @@ struct FieldInfo {
     Symbol desc;
     Symbol signature;
     Blob annotations;
+    Blob typeAnnotations;
 };
 
 // The attributes few methods have, kept apart so a method costs little without them.
@@ -81,6 +82,7 @@ struct MethodExtras {
     Blob annotations;
     Blob parameterAnnotations;
     Blob annotationDefault;
+    Blob typeAnnotations;
 };
 
 struct MethodInfo {

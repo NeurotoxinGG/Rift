@@ -662,8 +662,19 @@ bool Builder::Ldc(State& s, u16 index) {
         v = Emit(Op::ConstMethodHandle, Type::Ref, {}, index);
         m_g->StampOf(v).flags = Stamp::NonNull;
         break;
+    case CpTag::Dynamic: {
+        u16 bootstrap;
+        Symbol name, desc;
+        if (!cp.Dynamic(index, bootstrap, name, desc))
+            return Fail("bad dynamic constant");
+        std::string_view d = m_u.Symbols().Str(desc);
+        Type t = d == "J" ? Type::I64 : d == "F" ? Type::F32 : d == "D" ? Type::F64
+                 : d.size() == 1 ? Type::I32 : Type::Ref;
+        v = Emit(Op::ConstDynamic, t, {}, index);
+        break;
+    }
     default:
-        return Fail("unsupported ldc constant (dynamic constants pending)");
+        return Fail("unsupported ldc constant");
     }
     Push(s, v);
     return true;

@@ -181,6 +181,9 @@ bool Parser::ParseField(FieldInfo& f) {
         case Attr::RuntimeVisibleAnnotations:
             f.annotations = {r.Cursor(), len};
             break;
+        case Attr::RuntimeVisibleTypeAnnotations:
+            f.typeAnnotations = {r.Cursor(), len};
+            break;
         default:
             break;
         }
@@ -285,12 +288,15 @@ bool Parser::ParseMethod(MethodInfo& m) {
         case Attr::AnnotationDefault:
             extras.annotationDefault = blob;
             break;
+        case Attr::RuntimeVisibleTypeAnnotations:
+            extras.typeAnnotations = blob;
+            break;
         default:
             break;
         }
     }
     if (!extras.exceptions.empty() || !extras.parameters.empty() || !extras.annotations.empty() ||
-        !extras.parameterAnnotations.empty() || !extras.annotationDefault.empty())
+        !extras.parameterAnnotations.empty() || !extras.annotationDefault.empty() || !extras.typeAnnotations.empty())
         m.extras = m_arena.New<MethodExtras>(extras);
     return m_r.Ok() && m.name && m.desc ? true : Fail("bad method");
 }

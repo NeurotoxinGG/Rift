@@ -283,6 +283,7 @@ std::unique_ptr<Graph> Inliner::Callee(JMethod* m, bool hot) {
             case Op::InvokeDynamic:
             case Op::ConstMethodType:
             case Op::ConstMethodHandle:
+            case Op::ConstDynamic:
                 ok = false; // resolved against the frame's own method and bytecode index
                 break;
             default:

@@ -1122,6 +1122,10 @@ void PointsTo::State::Process(ReachableMethod& rm) {
             case Op::ConstMethodHandle:
                 AddEdge(Declared(u.Lookup("java/lang/invoke/MethodHandle")), n);
                 break;
+            case Op::ConstDynamic:
+                if (x.type == Type::Ref)
+                    AddEdge(Declared(u.Lookup("java/lang/Object")), n);
+                break;
             case Op::GetField:
             case Op::GetStatic:
                 if (x.type == Type::Ref)

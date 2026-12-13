@@ -10,7 +10,7 @@ namespace Rift {
 namespace {
 
 constexpr u32 Magic = 0x534C4352; // "RCLS"
-constexpr u32 Version = 2;
+constexpr u32 Version = 3;
 
 struct Header {
     u32 magic;
@@ -107,6 +107,7 @@ void WriteClass(Writer& w, const ClassFile& cf) {
         w.Sym(f.desc);
         w.Sym(f.signature);
         w.Array(f.annotations);
+        w.Array(f.typeAnnotations);
     }
     w.Put<u32>(u32(cf.methods.size()));
     for (const MethodInfo& m : cf.methods) {
@@ -129,6 +130,7 @@ void WriteClass(Writer& w, const ClassFile& cf) {
             w.Array(m.extras->annotations);
             w.Array(m.extras->parameterAnnotations);
             w.Array(m.extras->annotationDefault);
+            w.Array(m.extras->typeAnnotations);
         }
     }
 }
@@ -183,6 +185,7 @@ const ClassFile* ReadClass(Reader& r, Arena& arena) {
         f.desc = r.Sym();
         f.signature = r.Sym();
         f.annotations = r.Array<u8>();
+        f.typeAnnotations = r.Array<u8>();
     }
     cf->fields = fields;
     auto methods = NewArray<MethodInfo>(arena, r.Get<u32>());
@@ -211,6 +214,7 @@ const ClassFile* ReadClass(Reader& r, Arena& arena) {
             extras->annotations = r.Array<u8>();
             extras->parameterAnnotations = r.Array<u8>();
             extras->annotationDefault = r.Array<u8>();
+            extras->typeAnnotations = r.Array<u8>();
             m.extras = extras;
         }
     }

@@ -3,6 +3,7 @@
 #include "Rift/ClassFile/ClassFile.h"
 #include "Rift/Support/Assert.h"
 
+#include <bit>
 #include <cstring>
 
 namespace Rift {
@@ -124,6 +125,27 @@ void CodeWriter::PushInt(i32 v) {
 }
 
 void CodeWriter::PushString(std::string_view s) { Ldc(m_cw.String(s), false); }
+
+void CodeWriter::PushLong(i64 v) {
+    if (v == 0 || v == 1)
+        Op(Bc(u8(Bc::LConst0) + v), 2);
+    else
+        Ldc(m_cw.Long(v), true);
+}
+
+void CodeWriter::PushFloat(f32 v) {
+    if (std::bit_cast<u32>(v) == 0 || v == 1.0f || v == 2.0f)
+        Op(Bc(u8(Bc::FConst0) + i32(v)), 1);
+    else
+        Ldc(m_cw.Float(v), false);
+}
+
+void CodeWriter::PushDouble(f64 v) {
+    if (std::bit_cast<u64>(v) == 0 || v == 1.0)
+        Op(Bc(u8(Bc::DConst0) + i32(v)), 2);
+    else
+        Ldc(m_cw.Double(v), true);
+}
 
 void CodeWriter::Ldc(u16 index, bool wide) {
     if (wide) {
@@ -373,6 +395,27 @@ u16 ClassWriter::Int(i32 v) {
     std::vector<u8> p;
     Put4(p, u32(v));
     return Add(CpTag::Integer, std::to_string(v), p);
+}
+
+u16 ClassWriter::Long(i64 v) {
+    std::vector<u8> p;
+    Put4(p, u32(u64(v) >> 32));
+    Put4(p, u32(v));
+    return Add(CpTag::Long, std::to_string(v), p);
+}
+
+u16 ClassWriter::Float(f32 v) {
+    std::vector<u8> p;
+    Put4(p, std::bit_cast<u32>(v));
+    return Add(CpTag::Float, std::to_string(std::bit_cast<u32>(v)), p);
+}
+
+u16 ClassWriter::Double(f64 v) {
+    std::vector<u8> p;
+    u64 bits = std::bit_cast<u64>(v);
+    Put4(p, u32(bits >> 32));
+    Put4(p, u32(bits));
+    return Add(CpTag::Double, std::to_string(bits), p);
 }
 
 u16 ClassWriter::NameAndType(std::string_view name, std::string_view desc) {

@@ -7,6 +7,7 @@ X(ConstString, Pure)
 X(ConstClass, Pure)
 X(ConstMethodType, Pure)
 X(ConstMethodHandle, Pure)
+X(ConstDynamic, Pure)
 X(ExceptionObject, Pure)
 
 X(Add, Pure)
