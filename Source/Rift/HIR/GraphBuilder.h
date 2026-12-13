@@ -22,6 +22,8 @@ struct BuildOptions {
     u32 osrBci = NoIndex;
     std::vector<u16> osrLocals;
     std::vector<Type> osrTypes;
+    // Exact classes of the parameters (receiver first; null where unknown) that every caller of this copy passes.
+    std::vector<JClass*> paramExact;
 };
 
 std::unique_ptr<Graph> BuildGraph(Universe& universe, JMethod* method, const BuildOptions& options, std::string& error);

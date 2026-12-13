@@ -589,11 +589,16 @@ ValueId Canonicalizer::SimplifyGuard(ValueId v) {
         for (ValueId p = x.prev; p != NoIndex; p = m_g.V(p).prev)
             if (m_g.V(p).op == Op::NullCheck && m_g.Operand(p, 0) == a)
                 return removed(p);
-        // Inlining may have given the operand a class the check, built from a parameter, did not know.
-        if (const Stamp& in = m_g.StampOf(a); in.klass && !m_g.StampOf(v).klass) {
-            m_g.StampOf(v).klass = in.klass;
-            m_g.StampOf(v).flags |= in.flags & Stamp::Exact;
-            PushUsers(v);
+        // Inlining or a loop parameter may have given the operand a sharper class than the check was built with.
+        if (const Stamp& in = m_g.StampOf(a); in.klass) {
+            Stamp& out = m_g.StampOf(v);
+            bool sharper = !out.klass || (in.klass != out.klass && m_u.IsAssignable(in.klass, out.klass));
+            bool exact = in.klass == out.klass && (in.flags & Stamp::Exact) && !(out.flags & Stamp::Exact);
+            if (sharper || exact) {
+                out.klass = in.klass;
+                out.flags = u8((out.flags & ~Stamp::Exact) | (in.flags & Stamp::Exact));
+                PushUsers(v);
+            }
         }
         break;
     case Op::DivZeroCheck:
@@ -837,6 +842,20 @@ ValueId Canonicalizer::Simplify(ValueId v) {
             Track(value, 1);
         }
         return ++m_stats.simplified, value;
+    }
+    case Op::ArrayLoad: {
+        // An element has the array's component class, which may have sharpened since the load was built: a loop's
+        // parameters only learn their classes here.
+        if (x.type != Type::Ref)
+            return NoIndex;
+        const Stamp& as = m_g.StampOf(m_g.Operand(v, 0));
+        JClass* component = as.klass && as.klass->IsArray() ? as.klass->component : nullptr;
+        Stamp& s = m_g.StampOf(v);
+        if (component && component != s.klass && (!s.klass || m_u.IsAssignable(component, s.klass))) {
+            s.klass = component;
+            PushUsers(v);
+        }
+        return NoIndex;
     }
     case Op::ArrayLength: {
         ValueId arr = m_g.Operand(v, 0);

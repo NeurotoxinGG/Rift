@@ -41,6 +41,8 @@ struct JMethod {
     u32 id;
     BasicType returnType;
     bool signaturePolymorphic;
+    // The number of a copy compiled for more precise argument types (see Opt::Specialize); 0 for the method itself.
+    u16 clone = 0;
     const MethodInfo* info;
     // A JNI native's binding once its first call resolved it, read without the VM lock (see Natives::CallBound).
     void* jni = nullptr;
@@ -115,6 +117,8 @@ public:
     std::function<JClass*(const JField*)> exactField;
     std::function<JClass*(const JMethod*)> exactReturn;
     std::function<JClass*(const JMethod*, u32)> exactParam;
+    // Every class the receiver of the virtual call at bci in a method can have, when the analysis knows few.
+    std::function<std::vector<JClass*>(const JMethod*, u32)> siteReceivers;
 
     JClass* Lookup(Symbol name);
     usize ArenaBytes() const { return m_arena.BytesAllocated(); }

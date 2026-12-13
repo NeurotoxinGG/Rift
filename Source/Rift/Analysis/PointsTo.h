@@ -76,6 +76,8 @@ public:
     JClass* ExactField(const JField* f) const;
     JClass* ExactReturn(const JMethod* m) const;
     JClass* ExactParam(const JMethod* m, u32 i) const;
+    // Every class the receiver of the virtual call at bci in m can have, or nothing when unknown or more than limit.
+    std::vector<JClass*> SiteReceivers(const JMethod* m, u32 bci, u32 limit) const;
     // Rewrites the reachable graphs with the results: direct calls and exact stamps.
     ApplyStats Apply();
     const std::vector<std::string>& Errors() const;

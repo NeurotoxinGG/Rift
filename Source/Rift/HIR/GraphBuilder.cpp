@@ -876,6 +876,8 @@ std::unique_ptr<Graph> Builder::Run() {
         m_g->StampOf(self) = {m_method->owner, Stamp::NonNull};
         if (m_u.exactParam)
             SetExactStamp(self, m_u.exactParam(m_method, 0));
+        if (!m_options.paramExact.empty())
+            SetExactStamp(self, m_options.paramExact[0]);
         s.locals[slot++] = self;
     }
     MethodDescIterator it(m_symbols.Str(m_method->desc));
@@ -888,6 +890,8 @@ std::unique_ptr<Graph> Builder::Run() {
             SetDeclaredStamp(v, td.text);
             if (m_u.exactParam)
                 SetExactStamp(v, m_u.exactParam(m_method, paramIndex));
+            if (paramIndex < m_options.paramExact.size())
+                SetExactStamp(v, m_options.paramExact[paramIndex]);
         }
         ++paramIndex;
         Store(s, slot, ToStack(v));

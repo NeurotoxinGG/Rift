@@ -2097,6 +2097,10 @@ bool Lowering::LowerValue(H::ValueId v) {
             std::vector<MV> args = EntryArgs(M::None, v);
             args.erase(args.begin());
             res = Tagged(F.EmitN(m_cur, M::Op::Call, Ty::I64, args, M::SelfCall));
+        } else if (m->clone) {
+            // A specialized copy: only images have them, each called through its own cell.
+            MV e = Ld(M::Mem::U64, Ty::I64, KS(nullptr, std::format("copy:{}#{}", MethodKey(m), m->clone)), 0);
+            res = Tagged(F.EmitN(m_cur, M::Op::CallInd, Ty::I64, EntryArgs(e, v)));
         } else {
             JitEntry* slot = m_vm.Interp().GetJit().CallSlot(m);
             MV e = Ld(M::Mem::U64, Ty::I64, KS(slot, "slot:" + MethodKey(m)), 0);
@@ -2607,6 +2611,9 @@ u64 CpuMask(const R6::CpuFeatures& f) {
 }
 
 std::string MethodName(Vm& vm, JMethod* m) {
+    if (m->clone)
+        return std::format("{}.{}{}#{}", vm.Sym().Str(m->owner->name), vm.Sym().Str(m->name), vm.Sym().Str(m->desc),
+                           m->clone);
     return std::format("{}.{}{}", vm.Sym().Str(m->owner->name), vm.Sym().Str(m->name), vm.Sym().Str(m->desc));
 }
 
@@ -2752,6 +2759,9 @@ std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot,
     check("intrinsics");
     Opt::Optimize(*g, st);
     check("optimizing");
+    // A specialized copy: what its callers promised of its parameters' fields.
+    if (m->clone && m_specializer && m_specializer->Apply(*g))
+        Opt::Optimize(*g, st);
     Opt::InlineOptions io;
     if (m_options.inlining) {
         if (aot) {
@@ -2822,6 +2832,15 @@ std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot,
                 return p.known ? i64(p.count) : -1;
             };
         }
+        // Ahead of time the whole program stands in for a profile: the classes a call's receiver can have.
+        if (aot && m_vm.U().siteReceivers) {
+            io.unrankedWideTarget = 40;
+            io.profile = [&](JMethod* method, u32 bci) {
+                if (m_specializer)
+                    method = m_specializer->Original(method);
+                return m_vm.U().siteReceivers(method, bci);
+            };
+        }
         if (aot) {
             u32 size = 0;
             for (H::BlockId b : g->ReversePostOrder())
@@ -2864,7 +2883,7 @@ std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot,
     u32 versioned = 0;
     // Invariant loads leave the loops first, so the versions can test what they load.
     if (!quick)
-        if (Opt::LicmStats ls = Opt::OptimizeLoops(*g); ls.hoisted || ls.promoted)
+        if (Opt::LicmStats ls = Opt::OptimizeLoops(*g, true); ls.hoisted)
             Opt::Optimize(*g, st);
     // Second-tier code only: the copies cost compile time that only hot code repays.
     while (!quick && versioned < 8 && Opt::VersionLoops(*g).loops)
@@ -2912,11 +2931,27 @@ std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot,
     if (Opt::MemoryStats ms = Opt::OptimizeMemory(*g); ms.boundsChecksRemoved || ms.loadsForwarded)
         Opt::Optimize(*g, st);
     check("OptimizeMemory");
+    if (aot && m_specializer)
+        m_specializer->Run(*g);
     check("the pipeline");
     return g;
 }
 
 JitEntry Jit::Compile(VmThread& t, JMethod* m) { return CompileTier(t, m, m_options.tiered); }
+
+void Jit::EnableSpecialization(u32 maxCopies, std::function<bool(JMethod*)> root) {
+    Opt::SpecializeOptions o;
+    o.maxCopies = maxCopies;
+    o.root = std::move(root);
+    o.allow = [this](JMethod* callee) {
+        Opt::BoxMethod box;
+        Opt::Kernel kernel;
+        return !Generated(m_vm.Sym().Str(callee->owner->name)) && !m_vm.Native().Find(callee) &&
+               !Opt::FindIntrinsic(m_vm.U(), callee) && !Opt::IsUnsafeAccess(m_vm.U(), callee) &&
+               !Opt::FindBox(m_vm.U(), callee, box) && !Opt::FindKernel(m_vm.U(), callee, kernel);
+    };
+    m_specializer = std::make_unique<Opt::Specializer>(m_vm.U(), std::move(o));
+}
 
 void Jit::TierUp(VmThread& t, JMethod* m) {
     m_counters[m->id] = 0;
@@ -3023,7 +3058,10 @@ bool Jit::CompileForImage(VmThread& t, JMethod* m, ImageMethod& out, std::string
         return false;
     }
     m_vm.compilingImage = true;
-    auto g = Optimized(m, err, true);
+    H::BuildOptions copy;
+    if (m->clone)
+        copy.paramExact = m_specializer->ParamsOf(m);
+    auto g = Optimized(m, err, true, false, m->clone ? &copy : nullptr);
     m_vm.compilingImage = false;
     if (!g)
         return false;
@@ -3077,6 +3115,8 @@ bool Jit::CompileForImage(VmThread& t, JMethod* m, ImageMethod& out, std::string
 }
 
 JMethod* Jit::FindMethod(std::string_view key) {
+    // A specialized copy runs as its method.
+    key = key.substr(0, key.find('#'));
     usize paren = key.find('(');
     usize dot = key.rfind('.', paren);
     if (paren == std::string_view::npos || dot == std::string_view::npos)
@@ -3136,6 +3176,26 @@ bool Jit::Resolve(VmThread& t, std::string_view sym, FrameInfo* frame, u64& out,
             return fail();
         return out != 0 || fail();
     }
+    if (kind == "copy") {
+        auto [it, fresh] = m_copyCells.try_emplace(std::string(name), nullptr);
+        if (fresh) {
+            // Installed right away: a copy has no slot whose stub would install it on its first call. The cell is
+            // known before, so copies calling each other find it.
+            JitEntry* cell = &m_copyCellStore.emplace_back(nullptr);
+            it->second = cell;
+            JMethod* m = FindMethod(name);
+            if (!m || m->id >= TableSize)
+                return fail();
+            std::string why;
+            if (!InstallCopy(t, name, cell, why)) {
+                if (m_imageTrace)
+                    std::fprintf(stderr, "[image] %s\n", why.c_str());
+                // The method itself does the same.
+                *cell = *CallSlot(m);
+            }
+        }
+        return out = u64(Ptr(it->second)), true;
+    }
     if (kind == "static") {
         JField* f = FindField(name);
         u8* addr = f ? m_vm.StaticAddress(f) : nullptr;
@@ -3172,7 +3232,26 @@ void Jit::AddLinked(LinkedImage image, const u8* text, u64* table) {
     m_imageTrace = std::getenv("RIFT_IMAGE_TRACE") != nullptr;
 }
 
-bool Jit::InstallLinked(VmThread& t, u32 index, std::string& err) {
+bool Jit::InstallCopy(VmThread& t, std::string_view key, JitEntry* cell, std::string& err) {
+    i64 index = FindImageMethod(key);
+    if (index < 0) {
+        err = std::format("copy not found: {}", key);
+        return false;
+    }
+    Object* pending = t.exception;
+    t.exception = nullptr;
+    bool ok;
+    if (m_linkedText) {
+        ok = InstallLinked(t, u32(index), err, cell);
+    } else {
+        ImageMethod im;
+        ok = m_image.LoadMethod(u32(index), im) ? Install(t, im, err, cell) : (err = "corrupt image method", false);
+    }
+    t.exception = pending;
+    return ok;
+}
+
+bool Jit::InstallLinked(VmThread& t, u32 index, std::string& err, JitEntry* cell) {
     const LinkedMethod& lm = m_linked.methods[index];
     std::string_view key = m_linked.Str(lm.key);
     JMethod* m = FindMethod(key);
@@ -3229,7 +3308,10 @@ bool Jit::InstallLinked(VmThread& t, u32 index, std::string& err) {
         m_linkedTable[slot] = value;
         m_slotFilled[slot] = !name.starts_with("self:");
     }
-    SetEntry(m, reinterpret_cast<JitEntry>(const_cast<u8*>(m_linkedText + lm.code)));
+    if (cell)
+        *cell = reinterpret_cast<JitEntry>(const_cast<u8*>(m_linkedText + lm.code));
+    else
+        SetEntry(m, reinterpret_cast<JitEntry>(const_cast<u8*>(m_linkedText + lm.code)));
     if (Sampling())
         SamplerNameCode(m_linkedText + lm.code, lm.size, std::string(key));
     ++m_compiled;
@@ -3328,7 +3410,7 @@ bool Jit::CheckFact(std::string_view k, u64 value, std::string_view method, std:
     return true;
 }
 
-bool Jit::Install(VmThread& t, const ImageMethod& im, std::string& err) {
+bool Jit::Install(VmThread& t, const ImageMethod& im, std::string& err, JitEntry* cell) {
     JMethod* m = FindMethod(im.key);
     if (!m || m->id >= TableSize) {
         err = "method not found: " + im.key;
@@ -3370,7 +3452,10 @@ bool Jit::Install(VmThread& t, const ImageMethod& im, std::string& err) {
         return false;
     }
     frame->SetCalls(static_cast<const u8*>(entry), code.size(), im.callSites);
-    SetEntry(m, reinterpret_cast<JitEntry>(entry));
+    if (cell)
+        *cell = reinterpret_cast<JitEntry>(entry);
+    else
+        SetEntry(m, reinterpret_cast<JitEntry>(entry));
     if (Sampling())
         SamplerNameCode(entry, code.size(), im.key);
     ++m_compiled;

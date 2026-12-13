@@ -10,7 +10,8 @@ struct LicmStats {
 };
 
 // Hoists loop-invariant values and loads into preheaders and keeps fields of invariant objects in registers
-// across loops that neither call nor throw.
-LicmStats OptimizeLoops(HIR::Graph& g);
+// across loops that neither call nor throw. With hoistOnly, only values every iteration computes move: loads
+// behind class tests stay where loop versioning can test them.
+LicmStats OptimizeLoops(HIR::Graph& g, bool hoistOnly = false);
 
 } // namespace Rift::Opt

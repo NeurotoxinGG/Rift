@@ -18,7 +18,7 @@ namespace {
 
 class LoopOptimizer {
 public:
-    explicit LoopOptimizer(Graph& g) : G(g) {}
+    LoopOptimizer(Graph& g, bool hoistOnly) : G(g), m_hoistOnly(hoistOnly) {}
 
     LicmStats Run() {
         // Each transformation adds blocks, so analyses are rebuilt per loop; loops are visited innermost first.
@@ -141,6 +141,9 @@ private:
         const Value& x = G.V(v);
         if (x.op == Op::Param || IsTerminator(x.op))
             return false;
+        // Class tests stay in the loop for versioning to decide once for the whole loop.
+        if (m_hoistOnly && x.op == Op::ClassIs)
+            return false;
         if (IsPure(x.op) && !MayThrow(x.op)) {
             switch (x.op) {
             case Op::ExceptionObject:
@@ -180,10 +183,13 @@ private:
         for (u32 i = 0; i < 8; ++i) {
             u32 before = m_stats.hoisted;
             Hoist(loop, in, pre, s, dom);
-            pre = HoistGuarded(loop, in, pre, s, dom);
+            if (!m_hoistOnly)
+                pre = HoistGuarded(loop, in, pre, s, dom);
             if (m_stats.hoisted == before)
                 break;
         }
+        if (m_hoistOnly)
+            return;
         if (!s.calls && !s.mayThrow && !s.exceptionEdges)
             Promote(loop, in, pre);
         else if (!s.exceptionEdges)
@@ -511,7 +517,14 @@ private:
                 ValueId raw = G.Operand(v, 0);
                 if (!HasField(raw, f))
                     bad.insert(f);
-                if (!in.count(G.V(raw).block))
+                // A narrowing inside the loop of a reference from outside that already has the field: the
+                // outside one loads the initial value.
+                ValueId outer = raw;
+                while (in.count(G.V(outer).block) && (G.V(outer).op == Op::Pi || G.V(outer).op == Op::NullCheck))
+                    outer = G.Operand(outer, 0);
+                if (!in.count(G.V(outer).block) && HasField(outer, f) && NonNull(outer))
+                    rawOf.emplace(f, outer);
+                else if (!in.count(G.V(raw).block))
                     rawOf.emplace(f, raw);
                 if (in.count(G.V(base).block) || f->IsVolatile())
                     bad.insert(f);
@@ -594,11 +607,12 @@ private:
     }
 
     Graph& G;
+    bool m_hoistOnly;
     LicmStats m_stats;
 };
 
 } // namespace
 
-LicmStats OptimizeLoops(Graph& g) { return LoopOptimizer(g).Run(); }
+LicmStats OptimizeLoops(Graph& g, bool hoistOnly) { return LoopOptimizer(g, hoistOnly).Run(); }
 
 } // namespace Rift::Opt
