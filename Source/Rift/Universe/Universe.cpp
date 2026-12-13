@@ -1,6 +1,7 @@
 #include "Rift/Universe/Universe.h"
 
 #include "Rift/Universe/IndyLowering.h"
+#include "Rift/Support/BootTrace.h"
 
 #include "Rift/ClassFile/ClassPath.h"
 
@@ -218,6 +219,7 @@ JMethod* Universe::InvokeDynamicTarget(JClass* caller, u16 cpIndex, std::string&
 }
 
 JClass* Universe::Load(Symbol name) {
+    BootTimer timer;
     const ClassFile* cf = m_classPath.Load(name);
     JClass* c = NewClass(name);
     if (!cf) {

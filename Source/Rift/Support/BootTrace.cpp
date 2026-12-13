@@ -31,10 +31,25 @@ static double Now() {
 }
 #endif
 
+static const bool g_on = std::getenv("RIFT_BOOT_TRACE") != nullptr;
+static thread_local unsigned g_depth = 0;
+static double g_timed = 0;
+static unsigned g_count = 0;
+
+BootTimer::BootTimer() : m_start(g_on && g_depth++ == 0 ? Now() : 0) {}
+
+BootTimer::~BootTimer() {
+    if (!g_on)
+        return;
+    ++g_count;
+    if (--g_depth == 0)
+        g_timed += Now() - m_start;
+}
+
 void BootMark(const char* what) {
-    static const bool on = std::getenv("RIFT_BOOT_TRACE") != nullptr;
-    if (on)
-        std::fprintf(stderr, "[boot] %8.2f ms  %s\n", Now(), what);
+    if (g_on)
+        std::fprintf(stderr, "[boot] %8.2f ms  %s  (class loading %.2f ms, %u classes)\n", Now(), what, g_timed,
+                     g_count);
 }
 
 } // namespace Rift
