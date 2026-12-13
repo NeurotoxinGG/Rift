@@ -86,6 +86,31 @@ Cc IntCc(Cond c) {
 
 bool FitsI32(i64 v) { return v >= INT32_MIN && v <= INT32_MAX; }
 
+Alu AluOf(Op op) {
+    switch (op) {
+    case Op::Add: return Alu::Add;
+    case Op::Sub: return Alu::Sub;
+    case Op::And: return Alu::And;
+    case Op::Or: return Alu::Or;
+    default: return Alu::Xor;
+    }
+}
+
+// The condition that holds with the operands of a compare swapped.
+Cc SwapCc(Cc c) {
+    switch (c) {
+    case Cc::L: return Cc::G;
+    case Cc::G: return Cc::L;
+    case Cc::LE: return Cc::GE;
+    case Cc::GE: return Cc::LE;
+    case Cc::B: return Cc::A;
+    case Cc::A: return Cc::B;
+    case Cc::BE: return Cc::AE;
+    case Cc::AE: return Cc::BE;
+    default: return c;
+    }
+}
+
 // I32 values live zero-extended in 64-bit registers, so a 32-bit constant is held as its unsigned bits; any of
 // them encodes as the imm32 of a 32-bit instruction.
 bool ImmFits(i64 v, bool w64) { return w64 ? FitsI32(v) : true; }
@@ -249,6 +274,7 @@ private:
     ValueId m_foldedLoad = None; // a load the following compare reads from memory itself
     std::vector<u8> m_fused;
     std::vector<u32> m_emitAt; // where a fused instruction is emitted
+    std::vector<std::pair<ValueId, ValueId>> m_rmw; // a store's fused operation and its other operand
 };
 
 void Gen::Order() {
@@ -720,11 +746,13 @@ void Gen::Allocate() {
     }
 }
 
-// Marks the loads read by the compare after them (1) and the compares whose flags feed the select or branch after
-// them (2): both are emitted later, by their user.
+// Marks the loads read by the compare or operation after them (1), the compares whose flags feed the select or
+// branch after them (2), and loads and operations whose result a store puts back in place (3): all are emitted
+// later, by their user.
 void Gen::Fuse() {
     m_fused.assign(F.InstCount(), 0);
     m_emitAt.assign(F.InstCount(), 0);
+    m_rmw.assign(F.InstCount(), {None, None});
     std::vector<ValueId> user(F.InstCount(), None);
     for (BlockId b : m_order) {
         const Block& blk = F.B(b);
@@ -740,10 +768,41 @@ void Gen::Fuse() {
             if (in.op == Op::Load && m_uses[v] == 1 && after < blk.insts.size()) {
                 ValueId c = blk.insts[after];
                 const Inst& ci = F.I(c);
-                bool size = in.mem == MIR::Mem::U32 || in.mem == MIR::Mem::I32 || in.mem == MIR::Mem::U64;
-                if (size && ci.op == Op::Cmp && F.Operand(c, 0) == v && F.Operand(c, 1) != v &&
-                    F.I(F.Operand(c, 1)).op == Op::Const && Remat(F.Operand(c, 1)) &&
-                    FitsI32(m_loc[F.Operand(c, 1)].imm)) {
+                // A compare or an integer operation of the same width takes the load as its memory operand; an
+                // operation with a constant keeps the load, which is no larger than loading the constant.
+                bool exact = (in.ty == Ty::I32 && (in.mem == MIR::Mem::I32 || in.mem == MIR::Mem::U32)) ||
+                             (in.ty == Ty::I64 && in.mem == MIR::Mem::U64);
+                bool operand = ci.operandCount >= 2 && (F.Operand(c, 0) == v || F.Operand(c, 1) == v);
+                ValueId other = !operand ? v : F.Operand(c, 0) == v ? F.Operand(c, 1) : F.Operand(c, 0);
+                bool alu = ci.op == Op::Add || ci.op == Op::Sub || ci.op == Op::And || ci.op == Op::Or ||
+                           ci.op == Op::Xor || ci.op == Op::Mul;
+                // load; op; store back to the same place: one operation on memory.
+                if (alu && exact && ci.op != Op::Mul && ci.ty == in.ty && other != v && m_uses[c] == 1 &&
+                    (F.Operand(c, 0) == v || ci.op != Op::Sub)) {
+                    usize k = after + 1;
+                    while (k < blk.insts.size() && Remat(blk.insts[k]) && F.I(blk.insts[k]).op == Op::Const)
+                        ++k;
+                    ValueId st = k < blk.insts.size() ? blk.insts[k] : None;
+                    bool same = st != None && F.I(st).op == Op::Store && F.I(st).mem == in.mem &&
+                                F.I(st).imm == in.imm && F.I(st).scale == in.scale &&
+                                F.I(st).operandCount == in.operandCount + 1 &&
+                                F.Operand(st, F.I(st).operandCount - 1) == c;
+                    for (u32 o = 0; same && o < in.operandCount; ++o)
+                        same = F.Operand(st, o) == F.Operand(v, o);
+                    if (same) {
+                        m_fused[v] = m_fused[c] = 3;
+                        user[v] = user[c] = st;
+                        m_rmw[st] = {c, other};
+                        continue;
+                    }
+                }
+                if (exact && ci.op == Op::Cmp && other != v && (F.Operand(c, 0) == v || F.Operand(c, 1) == v)) {
+                    m_fused[v] = 1;
+                    user[v] = c;
+                    continue;
+                }
+                if (alu && exact && ci.ty == in.ty && other != v && m_loc[other].kind != Loc::Imm &&
+                    (F.Operand(c, 1) == v || ci.op != Op::Sub)) {
                     m_fused[v] = 1;
                     user[v] = c;
                     continue;
@@ -764,6 +823,7 @@ void Gen::Fuse() {
                         return holds(F.Operand(t, 2)) || (!holds(F.Operand(v, 0)) && !holds(F.Operand(v, 1)));
                     };
                     if (ti.op == Op::Select && F.Operand(t, 0) == v && !IsFloat(ti.ty) && d.kind == Loc::Gp &&
+                        m_fused[F.Operand(v, 0)] != 1 && m_fused[F.Operand(v, 1)] != 1 &&
                         Gpr(d.reg) != Scratch0 && Gpr(d.reg) != Scratch1 && keeps() && !holds(F.Operand(t, 1))) {
                         m_fused[v] = 2;
                         user[v] = t;
@@ -810,6 +870,13 @@ void Gen::LocalRegisters() {
         for (u32 r = 0; r < 16; ++r)
             if (mask >> r & 1)
                 mark(r, p, p);
+    // A fused instruction reads its operands where its user is emitted.
+    for (BlockId b : m_order)
+        for (ValueId v : F.B(b).insts)
+            if (m_fused[v])
+                for (u32 i = 0; i < F.OperandCount(v); ++i)
+                    if (const Loc& l = m_loc[F.Operand(v, i)]; l.kind == Loc::Gp)
+                        mark(l.reg, m_pos[v], m_emitAt[v]);
     auto isFree = [&](u32 r, u32 lo, u32 hi) {
         const auto& t = taken[r];
         if (t.empty())
@@ -1215,9 +1282,33 @@ Cc Gen::Compare(ValueId c, bool& floatEq, bool& floatNe) {
     if (in.op == Op::Cmp) {
         bool w64 = IsWide(F.I(a).ty);
         const Loc& lb = L(b);
-        if (a == m_foldedLoad) {
-            A.AluMI(Alu::Cmp, w64 ? 8 : 4, Address(a), i32(lb.imm));
-            return IntCc(in.cond);
+        if (a == m_foldedLoad || b == m_foldedLoad) {
+            bool first = a == m_foldedLoad;
+            ValueId o = first ? b : a;
+            Mem m = Address(m_foldedLoad);
+            m_foldedLoad = None;
+            Cc cc = IntCc(in.cond);
+            const Loc& lo = L(o);
+            if (lo.kind == Loc::Imm && ImmFits(lo.imm, w64)) {
+                A.AluMI(Alu::Cmp, w64 ? 8 : 4, m, i32(lo.imm));
+                return first ? cc : SwapCc(cc);
+            }
+            Gpr r;
+            if (lo.kind == Loc::Gp) {
+                r = Gpr(lo.reg);
+            } else {
+                bool r10 = m.base == Scratch0 || m.index == Scratch0, r11 = m.base == Scratch1 || m.index == Scratch1;
+                if (r10 && r11) {
+                    A.Lea(Scratch0, m);
+                    m = At(Scratch0);
+                }
+                r = r11 ? Scratch0 : Scratch1;
+                if (r10 && r11)
+                    r = Scratch1;
+                ToGpr(r, lo);
+            }
+            A.AluRM(Alu::Cmp, w64, r, m);
+            return first ? SwapCc(cc) : cc;
         }
         // A spilled operand is compared in its slot.
         if (L(a).kind == Loc::Stack && lb.kind == Loc::Imm && ImmFits(lb.imm, w64)) {
@@ -1302,6 +1393,37 @@ void Gen::EmitInst(ValueId v) {
     case Op::Xor:
     case Op::Mul: {
         ValueId a = op0(), b = op1();
+        if (m_foldedLoad != None && (a == m_foldedLoad || b == m_foldedLoad)) {
+            ValueId o = a == m_foldedLoad ? b : a;
+            Mem m = Address(m_foldedLoad);
+            m_foldedLoad = None;
+            // The address may use the destination or the scratch registers; work in one it leaves alone.
+            auto inMem = [&](Gpr r) { return m.base == r || m.index == r; };
+            Gpr t = DestGpr(v);
+            if (inMem(t)) {
+                if (!inMem(Scratch0)) {
+                    t = Scratch0;
+                } else if (!inMem(Scratch1)) {
+                    t = Scratch1;
+                } else {
+                    A.Lea(Scratch0, m);
+                    m = At(Scratch0);
+                    t = Scratch1;
+                }
+            }
+            ToGpr(t, L(o));
+            if (in.op == Op::Mul)
+                A.ImulRM(w64, t, m);
+            else
+                A.AluRM(in.op == Op::Add   ? Alu::Add
+                        : in.op == Op::Sub ? Alu::Sub
+                        : in.op == Op::And ? Alu::And
+                        : in.op == Op::Or  ? Alu::Or
+                                           : Alu::Xor,
+                        w64, t, m);
+            FinishGpr(v, t);
+            break;
+        }
         Gpr d = DestGpr(v);
         // A commutative operation whose second operand already sits in the destination works on it in place.
         if (in.op != Op::Sub && L(b).kind == Loc::Gp && Gpr(L(b).reg) == d &&
@@ -1599,17 +1721,27 @@ void Gen::EmitInst(ValueId v) {
         const Loc& lv = L(v);
         auto holds = [&](ValueId x) { return L(x).kind == Loc::Gp && L(x).reg == lv.reg; };
         Gpr z = Scratch0;
-        bool early = false;
-        if (a != m_foldedLoad && lv.kind == Loc::Gp && !holds(a) && !holds(b)) {
+        bool early = false, late = false;
+        bool folded = a == m_foldedLoad || b == m_foldedLoad;
+        if (!folded && lv.kind == Loc::Gp && !holds(a) && !holds(b)) {
             z = Gpr(lv.reg);
             early = true;
-        } else if (in.op == Op::FCmp || (L(a).kind == Loc::Gp && a != m_foldedLoad)) {
+        } else if (in.op == Op::Cmp && lv.kind == Loc::Gp) {
+            // The destination holds an operand: set its low byte and widen it afterwards.
+            z = Gpr(lv.reg);
+            late = true;
+        } else if (in.op == Op::FCmp || (L(a).kind == Loc::Gp && !folded)) {
             early = true;
         }
         if (early)
             A.AluRR(Alu::Xor, false, z, z);
         bool feq, fne;
         Cc cc = Compare(v, feq, fne);
+        if (late) {
+            A.Setcc(cc, z);
+            A.MovZx(1, z, z);
+            break;
+        }
         if (!early)
             A.MovRIKeepFlags(z, 0);
         if (feq || fne) {
@@ -1645,7 +1777,7 @@ void Gen::EmitInst(ValueId v) {
                 ToGpr(d, L(b));
             // The compare needs r11 only for an operand neither in a register nor an immediate.
             ValueId cb = F.Operand(c, 1);
-            bool early = L(a).kind == Loc::Imm && F.Operand(c, 0) != m_foldedLoad &&
+            bool early = L(a).kind == Loc::Imm && F.Operand(c, 0) != m_foldedLoad && F.Operand(c, 1) != m_foldedLoad &&
                          (L(cb).kind == Loc::Gp || (L(cb).kind == Loc::Imm && ImmFits(L(cb).imm, IsWide(F.I(cb).ty))));
             if (early)
                 A.MovRI(Scratch1, L(a).imm);
@@ -1814,6 +1946,29 @@ void Gen::EmitInst(ValueId v) {
     }
     case Op::Store: {
         Mem m = Address(v);
+        if (auto [o, x] = m_rmw[v]; o != None) {
+            bool w = F.I(o).ty == Ty::I64;
+            Alu alu = AluOf(F.I(o).op);
+            const Loc& lx = L(x);
+            if (lx.kind == Loc::Imm && ImmFits(lx.imm, w)) {
+                A.AluMI(alu, w ? 8 : 4, m, i32(lx.imm));
+                break;
+            }
+            Gpr r;
+            if (lx.kind == Loc::Gp) {
+                r = Gpr(lx.reg);
+            } else {
+                bool r10 = m.base == Scratch0 || m.index == Scratch0, r11 = m.base == Scratch1 || m.index == Scratch1;
+                if (r10 && r11) {
+                    A.Lea(Scratch0, m);
+                    m = At(Scratch0);
+                }
+                r = r11 && !r10 ? Scratch0 : Scratch1;
+                ToGpr(r, lx);
+            }
+            A.AluMR(alu, w, m, r);
+            break;
+        }
         ValueId val = F.Operand(v, in.operandCount - 1);
         const Loc& lv = L(val);
         u8 size = MemSize(in.mem);
@@ -2169,6 +2324,8 @@ void Gen::EmitBlock(BlockId b, BlockId next) {
             EmitTerminator(b, v, next);
             break;
         }
+        if (m_fused[v] == 3)
+            continue;
         if (m_fused[v] == 1) {
             m_foldedLoad = v;
             continue;

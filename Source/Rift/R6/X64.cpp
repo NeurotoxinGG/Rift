@@ -429,6 +429,8 @@ void Assembler::AluRI(Alu op, bool w64, Gpr dst, i32 imm) {
 
 void Assembler::AluRM(Alu op, bool w64, Gpr dst, Mem m) { OpRM(w64, {u8(u8(op) << 3 | 3)}, R(dst), m); }
 
+void Assembler::AluMR(Alu op, bool w64, Mem m, Gpr src) { OpRM(w64, {u8(u8(op) << 3 | 1)}, R(src), m); }
+
 void Assembler::AluMI(Alu op, u8 size, Mem m, i32 imm) {
     if (size == 1) {
         OpRM(false, {0x80}, u8(op), m);
@@ -480,6 +482,7 @@ void Assembler::TestMI8(Mem m, u8 imm) {
 }
 
 void Assembler::ImulRR(bool w64, Gpr dst, Gpr src) { OpRR(w64, {0x0f, 0xaf}, R(dst), R(src)); }
+void Assembler::ImulRM(bool w64, Gpr dst, Mem m) { OpRM(w64, {0x0f, 0xaf}, R(dst), m); }
 
 void Assembler::ImulRRI(bool w64, Gpr dst, Gpr src, i32 imm) {
     if (FitsI8(imm)) {
