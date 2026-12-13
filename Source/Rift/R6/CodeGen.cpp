@@ -478,8 +478,8 @@ void Gen::Allocate() {
             else if (in.op == Op::SDiv || in.op == Op::SRem || in.op == Op::UDiv || in.op == Op::URem ||
                      in.op == Op::MulHigh || in.op == Op::UMulHigh)
                 mask = 1u << u32(Gpr::Rax) | 1u << u32(Gpr::Rdx);
-            else if ((in.op == Op::Shl || in.op == Op::Sar || in.op == Op::Shr || in.op == Op::Rotl ||
-                      in.op == Op::Rotr) &&
+            else if ((in.op == Op::Rotl || in.op == Op::Rotr ||
+                      (!Target().bmi2 && (in.op == Op::Shl || in.op == Op::Sar || in.op == Op::Shr))) &&
                      F.I(F.Operand(v, 1)).op != Op::Const)
                 mask = 1u << u32(Gpr::Rcx);
             if (mask)
@@ -876,9 +876,20 @@ void Gen::LocalRegisters() {
             bool entry = F.I(o).op == Op::Thread || F.I(o).op == Op::Args;
             bool defHere = m_defBlock[o] == b && m_pos[o] != m_blockStart[b] && !entry;
             // From the only predecessor, the register the value ends there in carries on into this block.
+            // It may pass through a few blocks that do not use it on the way.
             i32 inherit = -1;
             BlockId p = solePred[b];
-            if (!defHere && preds[b] == 1 && p != None && done[p] && m_defBlock[o] != b)
+            std::vector<BlockId> through;
+            u32 throughMask = ~0u;
+            auto single = [&](BlockId x) { return preds[x] == 1 && solePred[x] != None && done[solePred[x]]; };
+            if (!defHere && single(b) && m_defBlock[o] != b)
+                while (through.size() < 4 && !lastPoint.contains(u64(o) << 32 | p) && m_defBlock[o] != p &&
+                       single(p) && !crossesCall(p, m_blockStart[p], m_blockEnd[p] + 2)) {
+                    throughMask &= freeMask(m_blockStart[p], m_blockEnd[p] + 1);
+                    through.push_back(p);
+                    p = solePred[p];
+                }
+            if (!defHere && single(b) && m_defBlock[o] != b && throughMask)
                 if (auto lp = lastPoint.find(u64(o) << 32 | p); lp != lastPoint.end()) {
                     u32 from = lp->second, end = m_blockEnd[p] + 1;
                     bool def = m_defBlock[o] == p && m_pos[o] == from;
@@ -888,11 +899,16 @@ void Gen::LocalRegisters() {
                     bool carried = last && last->hi == end;
                     bool open = last && (last->hi == from || carried);
                     u32 mask = (open ? 1u << last->reg : ~0u) & freeMask(m_blockStart[b], at.front()) &
-                               (carried ? ~0u : freeMask(open ? from + 1 : from, end));
+                               (carried ? ~0u : freeMask(open ? from + 1 : from, end)) & throughMask;
                     if (mask && !crossesCall(p, from, end + 1)) {
                         u32 r = open ? last->reg : pick(mask);
                         mark(r, from, end);
                         m_usedGpr |= 1u << r;
+                        for (BlockId t : through) {
+                            mark(r, m_blockStart[t], m_blockEnd[t] + 1);
+                            m_local[u64(o) << 32 | t].push_back(LocalReg{m_blockStart[t], m_blockEnd[t] + 1, u8(r), false});
+                            lastPoint[u64(o) << 32 | t] = m_blockStart[t];
+                        }
                         if (open) {
                             last->hi = end;
                         } else {
@@ -1176,11 +1192,18 @@ Cc Gen::Compare(ValueId c, bool& floatEq, bool& floatNe) {
             A.AluMI(Alu::Cmp, w64 ? 8 : 4, Address(a), i32(lb.imm));
             return IntCc(in.cond);
         }
+        // A spilled operand is compared in its slot.
+        if (L(a).kind == Loc::Stack && lb.kind == Loc::Imm && ImmFits(lb.imm, w64)) {
+            A.AluMI(Alu::Cmp, w64 ? 8 : 4, StackMem(L(a).off), i32(lb.imm));
+            return IntCc(in.cond);
+        }
         Gpr ra = GprOf(a, Scratch0);
         if (lb.kind == Loc::Imm && lb.imm == 0)
             A.TestRR(w64, ra, ra);
         else if (lb.kind == Loc::Imm && ImmFits(lb.imm, w64))
             A.AluRI(Alu::Cmp, w64, ra, i32(lb.imm));
+        else if (lb.kind == Loc::Stack)
+            A.AluRM(Alu::Cmp, w64, ra, StackMem(lb.off));
         else
             A.AluRR(Alu::Cmp, w64, ra, GprOf(b, Scratch1));
         return IntCc(in.cond);
@@ -1336,6 +1359,10 @@ void Gen::EmitInst(ValueId v) {
                 ToGpr(d, L(a));
                 A.ShiftI(sh, w64, d, count);
             }
+            FinishGpr(v, d);
+        } else if (Target().bmi2 && in.op != Op::Rotl && in.op != Op::Rotr) {
+            Gpr d = DestGpr(v);
+            A.ShiftX(sh, w64, d, GprOf(a, Scratch0), GprOf(b, Scratch1));
             FinishGpr(v, d);
         } else if (lv.kind == Loc::Gp && Gpr(lv.reg) != Gpr::Rcx &&
                    !(L(b).kind == Loc::Gp && L(b).reg == lv.reg)) {
@@ -1992,7 +2019,10 @@ void Gen::EmitTerminator(BlockId b, ValueId v, BlockId next) {
             m_inInst = false;
         } else {
             m_inInst = true;
-            A.TestRI(false, GprOf(c, Scratch0), 1);
+            if (L(c).kind == Loc::Stack)
+                A.TestMI8(StackMem(L(c).off), 1);
+            else
+                A.TestRI(false, GprOf(c, Scratch0), 1);
             m_inInst = false;
             cc = Cc::NE;
         }
@@ -2154,11 +2184,24 @@ void Gen::Emit() {
     for (u32 i = 0; i < m_order.size(); ++i)
         m_layoutPos[m_order[i]] = i;
     m_loopHead.assign(F.BlockCount(), 0);
+    std::vector<u32> latch(F.BlockCount(), 0);
     for (BlockId p : m_order)
         if (!F.B(p).cold)
             for (const Succ& s : F.B(p).succs)
-                if (m_layoutPos[s.target] <= m_layoutPos[p] && !F.B(s.target).cold)
+                if (m_layoutPos[s.target] <= m_layoutPos[p] && !F.B(s.target).cold) {
                     m_loopHead[s.target] = 1;
+                    latch[s.target] = std::max(latch[s.target], m_layoutPos[p]);
+                }
+    // As in C2, only inner loops are aligned: the padding before an outer loop's head buys little.
+    for (BlockId h = 0; h < F.BlockCount(); ++h)
+        if (m_loopHead[h])
+            for (u32 k = m_layoutPos[h] + 1; k <= latch[h]; ++k)
+                if (m_loopHead[m_order[k]] && latch[m_order[k]] <= latch[h]) {
+                    m_loopHead[h] = 2;
+                    break;
+                }
+    for (u8& h : m_loopHead)
+        h = h == 1;
     for (usize i = 0; i < m_order.size() && m_error.empty(); ++i)
         EmitBlock(m_order[i], i + 1 < m_order.size() ? m_order[i + 1] : None);
     A.FinishShort();

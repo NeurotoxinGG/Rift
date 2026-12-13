@@ -73,6 +73,7 @@ public:
     void AluMI(Alu op, u8 size, Mem m, i32 imm);
     void TestRR(bool w64, Gpr a, Gpr b);
     void TestRI(bool w64, Gpr a, i32 imm);
+    void TestMI8(Mem m, u8 imm);
     void ImulRR(bool w64, Gpr dst, Gpr src);
     void ImulRRI(bool w64, Gpr dst, Gpr src, i32 imm);
     void Idiv(bool w64, Gpr src);
@@ -90,6 +91,8 @@ public:
     void Not(bool w64, Gpr r);
     void ShiftCl(Shift op, bool w64, Gpr r);
     void ShiftI(Shift op, bool w64, Gpr r, u8 imm);
+    // BMI2 shlx/sarx/shrx: dst = src shifted by count, flags untouched.
+    void ShiftX(Shift op, bool w64, Gpr dst, Gpr src, Gpr count);
     void Setcc(Cc c, Gpr r);
     void Cmov(Cc c, bool w64, Gpr dst, Gpr src);
     void Xchg(bool w64, Gpr a, Gpr b);

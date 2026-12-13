@@ -469,6 +469,11 @@ void Assembler::TestRI(bool w64, Gpr a, i32 imm) {
     Bytes32(u32(imm));
 }
 
+void Assembler::TestMI8(Mem m, u8 imm) {
+    OpRM(false, {0xf6}, 0, m);
+    Byte(imm);
+}
+
 void Assembler::ImulRR(bool w64, Gpr dst, Gpr src) { OpRR(w64, {0x0f, 0xaf}, R(dst), R(src)); }
 
 void Assembler::ImulRRI(bool w64, Gpr dst, Gpr src, i32 imm) {
@@ -521,6 +526,11 @@ void Assembler::ShiftI(Shift op, bool w64, Gpr r, u8 imm) {
         OpRR(w64, {0xc1}, u8(op), R(r));
         Byte(imm);
     }
+}
+
+void Assembler::ShiftX(Shift op, bool w64, Gpr dst, Gpr src, Gpr count) {
+    u8 pp = op == Shift::Shl ? 1 : op == Shift::Sar ? 2 : 3;
+    VexRR(pp, 2, w64, false, 0xf7, R(dst), R(count), R(src));
 }
 
 void Assembler::Setcc(Cc c, Gpr r) { OpRR(false, {0x0f, u8(0x90 | u8(c))}, 0, R(r), true); }
