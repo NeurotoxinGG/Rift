@@ -172,12 +172,28 @@ struct VmThread {
     // blocked or not started, with its registers captured. Only threads in Java code stop for a collection.
     std::atomic<u32> state{0};
     u32 index = 0; // names the thread in lock words, from 1
+    u32 osId = 0;  // the operating system's id of the thread, for the management beans
+    std::atomic<u64> allocated{0}; // bytes in the allocation buffers it has filled, for the management beans
     // Native state captured when the thread stops running Java or VM code, scanned conservatively by the collector.
     u64 savedRegs[32] = {};
     u64 savedRsp = 0;
     u64 stackHigh = 0;
     // Compiled code throws StackOverflowError when its frame would sit below this address.
     u64 stackLimit = 0;
+};
+
+// While a native method runs, a frame record of it heads its thread's frames, so stack traces and walks show it
+// as HotSpot does, at "Native Method". Natives that ask for their caller skip it (see CallerFrames).
+const FrameInfo* NativeFrameInfo(JMethod* m);
+struct NativeFrame {
+    Frame frame;
+    VmThread& t;
+    NativeFrame(VmThread& thread, JMethod* m) : frame{thread.top, NativeFrameInfo(m), nullptr, 0}, t(thread) {
+        t.top = &frame;
+    }
+    ~NativeFrame() { t.top = frame.parent; }
+    NativeFrame(const NativeFrame&) = delete;
+    NativeFrame& operator=(const NativeFrame&) = delete;
 };
 
 // Keeps objects referenced from C++ locals alive across allocations.
@@ -459,6 +475,10 @@ public:
     void ThreadExited(VmThread* t);
 
     usize ClassCount() const { return m_classes.size(); }
+    // Threads ever made, and the most alive at once since the last reset, for the management beans.
+    u64 StartedThreads() const { return m_startedThreads; }
+    u32 PeakThreads() const { return m_peakThreads; }
+    void ResetPeakThreads() { m_peakThreads = u32(m_threads.size()); }
     template <typename F> void ForEachClass(F&& f) {
         for (RClass* c : m_classes)
             if (c)
@@ -536,6 +556,8 @@ private:
     bool m_archiveFailed = false;
     std::vector<Object*> m_constantStrings;
     std::vector<std::unique_ptr<VmThread>> m_threads;
+    u64 m_startedThreads = 0;
+    u32 m_peakThreads = 0;
     VmLock m_lock;
     alignas(64) std::atomic<u32> m_safepoint{0};
     u32 m_stopDepth = 0;

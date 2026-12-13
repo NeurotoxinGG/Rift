@@ -10,7 +10,7 @@
 #include "Rift/Opt/Pipeline.h"
 #include "Rift/Runtime/Heap.h"
 #include "Rift/Runtime/Jit.h"
-#include "Rift/Runtime/Natives.h"
+#include "Rift/Lib/Natives/Natives.h"
 
 #include <algorithm>
 #include <bit>
@@ -479,10 +479,16 @@ MethodCode* Interpreter::Compile(VmThread& t, JMethod* m) {
 }
 
 u64 Interpreter::Invoke(VmThread& t, JMethod* m, const u64* args, u32 argc) {
-    if (NativeFn fn = m_vm.Native().Find(m))
+    if (NativeFn fn = m_vm.Native().Find(m)) {
+        if (!m->IsNative())
+            return fn(t, args);
+        NativeFrame frame(t, m);
         return fn(t, args);
-    if (m->IsNative())
+    }
+    if (m->IsNative()) {
+        NativeFrame frame(t, m);
         return m_vm.Native().CallUnbound(t, m, args, argc);
+    }
     if (m->IsAbstract()) {
         m_vm.Throw(t, "java/lang/AbstractMethodError",
                    std::format("{}.{}", m_vm.Sym().Str(m->owner->name), m_vm.Sym().Str(m->name)));
@@ -654,6 +660,7 @@ u64 Interpreter::Execute(VmThread& t, MethodCode& code, const u64* args, u32 arg
             break;
         case Op::ConstMethodType:
         case Op::ConstMethodHandle:
+        case Op::ConstDynamic:
             *d = m_vm.Native().ResolveConstant(t, code.method, in.op, in.aux);
             THROW_CHECK
             break;

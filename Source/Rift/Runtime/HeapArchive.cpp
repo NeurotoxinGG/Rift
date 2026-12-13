@@ -1,6 +1,6 @@
 #include "Rift/Runtime/HeapArchive.h"
 
-#include "Rift/Runtime/Natives.h"
+#include "Rift/Lib/Natives/Natives.h"
 #include "Rift/Runtime/Object.h"
 #include "Rift/Runtime/Vm.h"
 #include "Rift/Universe/Universe.h"

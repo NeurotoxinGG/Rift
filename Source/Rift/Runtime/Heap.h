@@ -53,6 +53,18 @@ public:
     usize Limit() const { return m_limit; }
     void Collect();
     u32 Collections() const { return m_collections; }
+    // When the last collection finished, in steady_clock ticks; 0 before the first.
+    i64 LastCollection() const { return m_lastCollection; }
+    // For the management beans: scavenges and full collections, the steady_clock ticks they took, and the most the
+    // heap held, sampled before each full collection and on request.
+    u32 YoungCollections() const { return m_youngCollections; }
+    u32 FullCollections() const { return m_fullCollections; }
+    i64 YoungTime() const { return m_youngNanos; }
+    i64 FullTime() const { return m_fullNanos; }
+    usize PeakUsed() { return m_peakUsed = std::max(m_peakUsed, Used()); }
+    void ResetPeak() { m_peakUsed = Used(); }
+    usize OldUsed() const { return m_oldUsed; }
+    usize NurserySize() const { return m_nursery; }
     bool IsObject(const void* p) const;
 
     // Keeps o at its address for good, for objects compiled code embeds.
@@ -246,6 +258,10 @@ private:
     u32 m_growth = 150;
     std::vector<u32> m_youngLarge; // heads of YoungLarge regions
     u32 m_collections = 0;
+    i64 m_lastCollection = 0;
+    u32 m_fullCollections = 0;
+    i64 m_youngNanos = 0, m_fullNanos = 0;
+    usize m_peakUsed = 0;
     u32 m_youngCollections = 0;
     bool m_collecting = false;
     bool m_stress = false;

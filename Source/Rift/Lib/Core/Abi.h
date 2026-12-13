@@ -1,7 +1,7 @@
 #pragma once
 
 #include "Rift/Lib/Core/Access.h"
-#include "Rift/Runtime/Natives.h"
+#include "Rift/Lib/Natives/Natives.h"
 
 #include <bit>
 #include <span>

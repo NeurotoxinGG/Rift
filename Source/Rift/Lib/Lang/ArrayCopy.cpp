@@ -1,5 +1,6 @@
 #include "Rift/Lib/Core/Abi.h"
 #include "Rift/Lib/Core/Tables.h"
+#include "Rift/Lib/Natives/Support.h"
 #include "Rift/Lib/Util/ArrayOps.h"
 
 #include <format>
@@ -36,46 +37,46 @@ void Rift::Lib::ArrayCopy(VmThread* t, Object* so, i32 sp, Object* dobj, i32 dp,
         }
     }
     if (!so || !dobj) {
-        ThrowNpe(*t);
+        Runtime::ArrayCopyFails(*t, "java/lang/NullPointerException");
         return;
     }
     RClass* sc = so->klass;
     RClass* dc = dobj->klass;
     if (!sc->isArray) {
-        Throw(*t, Ase, std::format("arraycopy: source type {} is not an array", ExternalName(sc)));
+        Runtime::ArrayCopyFails(*t, Ase, std::format("arraycopy: source type {} is not an array", ExternalName(sc)));
         return;
     }
     if (!dc->isArray) {
-        Throw(*t, Ase, std::format("arraycopy: destination type {} is not an array", ExternalName(dc)));
+        Runtime::ArrayCopyFails(*t, Ase, std::format("arraycopy: destination type {} is not an array", ExternalName(dc)));
         return;
     }
     bool sRef = IsRefArray(sc), dRef = IsRefArray(dc);
     if (sRef != dRef || (!sRef && sc->elemType != dc->elemType)) {
-        Throw(*t, Ase, std::format("arraycopy: type mismatch: can not copy {}[] into {}[]", TypeName(sc), TypeName(dc)));
+        Runtime::ArrayCopyFails(*t, Ase, std::format("arraycopy: type mismatch: can not copy {}[] into {}[]", TypeName(sc), TypeName(dc)));
         return;
     }
     auto* s = static_cast<Array*>(so);
     auto* d = static_cast<Array*>(dobj);
     constexpr std::string_view Oob = "java/lang/ArrayIndexOutOfBoundsException";
     if (sp < 0) {
-        Throw(*t, Oob, std::format("arraycopy: source index {} out of bounds for {}[{}]", sp, TypeName(sc), Len(s)));
+        Runtime::ArrayCopyFails(*t, Oob, std::format("arraycopy: source index {} out of bounds for {}[{}]", sp, TypeName(sc), Len(s)));
         return;
     }
     if (dp < 0) {
-        Throw(*t, Oob, std::format("arraycopy: destination index {} out of bounds for {}[{}]", dp, TypeName(dc), Len(d)));
+        Runtime::ArrayCopyFails(*t, Oob, std::format("arraycopy: destination index {} out of bounds for {}[{}]", dp, TypeName(dc), Len(d)));
         return;
     }
     if (len < 0) {
-        Throw(*t, Oob, std::format("arraycopy: length {} is negative", len));
+        Runtime::ArrayCopyFails(*t, Oob, std::format("arraycopy: length {} is negative", len));
         return;
     }
     if (u32(len) + u32(sp) > u32(Len(s))) {
-        Throw(*t, Oob, std::format("arraycopy: last source index {} out of bounds for {}[{}]", u32(len) + u32(sp),
+        Runtime::ArrayCopyFails(*t, Oob, std::format("arraycopy: last source index {} out of bounds for {}[{}]", u32(len) + u32(sp),
                                    TypeName(sc), Len(s)));
         return;
     }
     if (u32(len) + u32(dp) > u32(Len(d))) {
-        Throw(*t, Oob, std::format("arraycopy: last destination index {} out of bounds for {}[{}]", u32(len) + u32(dp),
+        Runtime::ArrayCopyFails(*t, Oob, std::format("arraycopy: last destination index {} out of bounds for {}[{}]", u32(len) + u32(dp),
                                    TypeName(dc), Len(d)));
         return;
     }
@@ -95,10 +96,10 @@ void Rift::Lib::ArrayCopy(VmThread* t, Object* so, i32 sp, Object* dobj, i32 dp,
         Object* o = LoadElem(s, sp + i);
         if (o && !IsAssignable(*t, o->klass, bound)) {
             if (!IsAssignable(*t, bound, sc->component))
-                Throw(*t, Ase, std::format("arraycopy: type mismatch: can not copy {}[] into {}[]",
+                Runtime::ArrayCopyFails(*t, Ase, std::format("arraycopy: type mismatch: can not copy {}[] into {}[]",
                                            ExternalName(sc->component), ExternalName(bound)));
             else
-                Throw(*t, Ase, std::format("arraycopy: element type mismatch: can not cast one of the elements of {}[] "
+                Runtime::ArrayCopyFails(*t, Ase, std::format("arraycopy: element type mismatch: can not cast one of the elements of {}[] "
                                            "to the type of the destination array, {}",
                                            ExternalName(sc->component), ExternalName(bound)));
             return;

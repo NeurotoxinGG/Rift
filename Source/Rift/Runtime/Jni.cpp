@@ -1,4 +1,4 @@
-#include "Rift/Runtime/NativeSupport.h"
+#include "Rift/Lib/Natives/Support.h"
 
 #include <jni.h>
 
@@ -1176,6 +1176,16 @@ u64 CallNative(void* fn, const u64* a, usize n, bool fp) {
 
 } // namespace
 
+u64 CallNativeFunction(void* fn, const u64* a, usize n, bool fp) { return CallNative(fn, a, n, fp); }
+
+VmThread& AttachedThread() {
+    if (!CurrentThread) {
+        void* env;
+        Attach(&env, true);
+    }
+    return *CurrentThread;
+}
+
 void JniForwardWeak(const std::function<Object*(Object*)>& forward) {
     for (Object** slot : g_weak)
         if (*slot)
@@ -1254,6 +1264,7 @@ bool Natives::TryCallBound(VmThread& t, JMethod* m, const u64* args, u32 argc, u
         a[n++] = reinterpret_cast<u64>(b->mirror);
     std::copy(args, args + argc, a + n);
     n += argc;
+    NativeFrame frame(t, m);
     // The thread's own lists, which a collection reads only while the thread is stopped or safe.
     usize localMark = t.jniLocals.size(), frameMark = t.jniFrames.size();
     for (u64 refs = b->refs; refs; refs &= refs - 1)

@@ -8,7 +8,7 @@
 #include "Rift/Runtime/Heap.h"
 #include "Rift/Runtime/HeapArchive.h"
 #include "Rift/Runtime/Interpreter.h"
-#include "Rift/Runtime/Natives.h"
+#include "Rift/Lib/Natives/Natives.h"
 #include "Rift/Support/BootTrace.h"
 #include "Rift/Support/Sampler.h"
 
@@ -58,6 +58,20 @@ u32 FrameSite(const Frame* f) {
         }
     }
     return site;
+}
+
+const FrameInfo* NativeFrameInfo(JMethod* m) {
+    std::atomic_ref<const void*> slot(m->nativeFrame);
+    if (const void* p = slot.load(std::memory_order_acquire))
+        return static_cast<const FrameInfo*>(p);
+    auto* info = new FrameInfo{};
+    info->method = m;
+    const void* expected = nullptr;
+    if (!slot.compare_exchange_strong(expected, info, std::memory_order_acq_rel)) {
+        delete info;
+        return static_cast<const FrameInfo*>(expected);
+    }
+    return info;
 }
 
 std::vector<std::pair<JMethod*, u32>> VirtualFrames(const Frame* top) {
@@ -1397,6 +1411,8 @@ VmThread* Vm::NewThread(usize slots) {
     m_threadIndex[index] = p;
     p->index = index;
     m_threads.push_back(std::move(t));
+    ++m_startedThreads;
+    m_peakThreads = std::max(m_peakThreads, u32(m_threads.size()));
     return p;
 }
 

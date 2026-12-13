@@ -68,6 +68,7 @@ void InitThreadStack(VmThread& t) {
     ULONG_PTR low, high;
     GetCurrentThreadStackLimits(&low, &high);
     t.stackHigh = high;
+    t.osId = GetCurrentThreadId();
     // Java code may use up to 64 MiB, and the rest of the reservation is left for throwing StackOverflowError.
     t.stackLimit = std::max<u64>(low + std::min<u64>((high - low) / 4, u64(1) << 20), high - (u64(64) << 20));
 }
@@ -354,13 +355,17 @@ void* Heap::Allocate(usize bytes) {
         return AllocatePermanent(bytes);
     }
     VmThread* t = CurrentThread;
-    if (!t || bytes > m_tlabSize / 4)
+    if (!t || bytes > m_tlabSize / 4) {
+        if (t)
+            t->allocated.fetch_add(bytes, std::memory_order_relaxed);
         return AllocateShared(bytes);
+    }
     Tlab& l = t->tlab;
     if (usize(l.end - l.top) < bytes) {
         u8* chunk = static_cast<u8*>(AllocateShared(m_tlabSize, true));
         if (!chunk)
             return nullptr;
+        t->allocated.fetch_add(m_tlabSize, std::memory_order_relaxed);
         ClearStart(chunk);
         l.top = chunk;
         l.end = chunk + m_tlabSize;
@@ -394,6 +399,7 @@ bool Heap::RefillTlab(VmThread& t) {
         _mm_store_si128(p + 2, _mm_setzero_si128());
         _mm_store_si128(p + 3, _mm_setzero_si128());
     }
+    t.allocated.fetch_add(size, std::memory_order_relaxed);
     t.tlab.top = chunk;
     t.tlab.end = chunk + size;
     t.tlab.base = m_bump.base;
@@ -1072,10 +1078,14 @@ void Heap::CollectYoung() {
         return;
     m_vm.StopTheWorld();
     m_collecting = true;
+    m_peakUsed = std::max(m_peakUsed, Used());
     ++m_collections;
+    m_lastCollection = std::chrono::steady_clock::now().time_since_epoch().count();
     auto start = std::chrono::steady_clock::now();
     Scavenge(false);
     AdaptNursery(Millis(start));
+    m_youngNanos += i64((std::chrono::steady_clock::now().time_since_epoch().count() - m_lastCollection));
+    m_lastCollection = std::chrono::steady_clock::now().time_since_epoch().count();
     m_collecting = false;
     if (m_oldUsed >= m_oldTrigger || (m_stress && m_youngCollections % 4 == 0))
         CollectFull();
@@ -1367,7 +1377,9 @@ void Heap::CollectFull() {
         return;
     m_vm.StopTheWorld();
     m_collecting = true;
+    m_peakUsed = std::max(m_peakUsed, Used());
     ++m_collections;
+    m_lastCollection = std::chrono::steady_clock::now().time_since_epoch().count();
     Scavenge(true);
     auto start = std::chrono::steady_clock::now();
     usize before = m_oldUsed;
@@ -1425,6 +1437,9 @@ void Heap::CollectFull() {
                      m_collections, double(before) / (1 << 20), double(m_oldUsed) / (1 << 20),
                      double(compacted) / (1 << 20), double(m_committed) / (1 << 20), m_workers->Count(),
                      Millis(start));
+    m_fullNanos += i64((std::chrono::steady_clock::now().time_since_epoch().count() - m_lastCollection));
+    ++m_fullCollections;
+    m_lastCollection = std::chrono::steady_clock::now().time_since_epoch().count();
     m_collecting = false;
     m_vm.ResumeTheWorld();
 }

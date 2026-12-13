@@ -26,7 +26,8 @@
 #include "Rift/Opt/Kernels.h"
 #include "Rift/Runtime/Interpreter.h"
 #include "Rift/Runtime/StringKernels.h"
-#include "Rift/Runtime/Natives.h"
+#include "Rift/Lib/Natives/Natives.h"
+#include "Rift/Lib/Natives/Support.h"
 #include "Rift/Support/Sampler.h"
 
 #include <algorithm>
@@ -166,8 +167,11 @@ u64 HInvoke(VmThread* t, JMethod* m, const u64* args, u64 n) {
 }
 
 // A native called from compiled code runs under the VM lock unless it is a leaf.
-u64 HNative(VmThread* t, const u64* args, NativeFn fn) {
+u64 HNative(VmThread* t, const u64* args, NativeFn fn, JMethod* m) {
     VmScope scope(*t);
+    if (!m->IsNative())
+        return fn(*t, args);
+    NativeFrame frame(*t, m);
     return fn(*t, args);
 }
 
@@ -280,6 +284,43 @@ u64 HInvokeHandle(VmThread* t, JMethod* m, u64 desc, const u64* args, u64 n) {
     return t->vm->Native().InvokeHandle(*t, m, Symbol{u32(desc)}, args, u32(n));
 }
 
+// A compiled call site's record of the downcall handle it calls, kept in the storage of an inline cache.
+struct DowncallCache {
+    Object* handle; // plus one
+    void* fn;
+    u64 flags;
+    i64 retSize, retAlign;
+};
+static_assert(sizeof(DowncallCache) <= sizeof(InlineCache));
+constexpr i64 DowncallCritical = 1, DowncallUnbound = 2;
+
+// A downcall site's general path, which also fills its cache once the handle proves to be a fast downcall.
+u64 HInvokeDowncall(VmThread* t, JMethod* m, u64 desc, const u64* args, u64 n, InlineCache* cache) {
+    VmScope scope(*t);
+    auto* handle = reinterpret_cast<Object*>(args[0]);
+    u64 r = t->vm->Native().InvokeHandle(*t, m, Symbol{u32(desc)}, args, u32(n));
+    if (t->exception || !handle)
+        return r;
+    // Recorded handles are pinned: the pointer is still the handle after the call.
+    auto* f = const_cast<FastDowncall*>(FindFastDowncall(handle));
+    if (f && FastDowncallMatches(*t, handle, *f, Symbol{u32(desc)})) {
+        auto* c = reinterpret_cast<DowncallCache*>(cache);
+        c->fn = f->fn;
+        c->flags = u64(f->critical ? DowncallCritical : 0) | u64(f->fn ? 0 : DowncallUnbound);
+        c->retSize = f->retSize;
+        c->retAlign = f->retAlign;
+        std::atomic_ref(c->handle).store(reinterpret_cast<Object*>(reinterpret_cast<uintptr_t>(handle) + 1),
+                                         std::memory_order_release);
+    }
+    return r;
+}
+
+u64 HWrapAddress(VmThread* t, u64 raw, InlineCache* cache) {
+    VmScope scope(*t);
+    auto* c = reinterpret_cast<DowncallCache*>(cache);
+    return Ret(WrapAddress(*t, raw, c->retSize, c->retAlign));
+}
+
 u64 HResolveConstant(VmThread* t, JMethod* m, u64 op, u64 aux) {
     VmScope scope(*t);
     return t->vm->Native().ResolveConstant(*t, m, H::Op(op), aux);
@@ -358,8 +399,8 @@ template <typename F> i64 Fn(F* f) { return i64(reinterpret_cast<uintptr_t>(f));
 
 #define RIFT_JIT_HELPERS(X)                                                                                            \
     X(HThrow) X(HLinkError) X(HInitClass) X(HNew) X(HNewArray) X(HNewMulti) X(HAssignable) X(HArrayStoreCheck)         \
-    X(HInvoke) X(HInvokeVirtual) X(HInvokeHandle) X(HResolveConstant) X(HMonitorEnter) X(HMonitorExit) X(HYield)       \
-    X(HTierUp) X(HProfileReceiver) X(HNative)                                           \
+    X(HInvoke) X(HInvokeVirtual) X(HInvokeHandle) X(HInvokeDowncall) X(HWrapAddress) X(HResolveConstant) X(HMonitorEnter) X(HMonitorExit) X(HYield)       \
+    X(HTierUp) X(HProfileReceiver) X(HNative)                                                                         \
     X(HFRem32) X(HFRem64) X(HRound64) X(HRound32) X(HFma64) X(HFma32) X(HMemMove)                                     \
     X(KHashCode) X(KMismatch) X(KLatin1IndexOfChar) X(KLatin1IndexOf) X(KLatin1IndexOfAll) X(KLatin1Equals)            \
     X(KLatin1CompareTo) X(KUtf16IndexOfChar) X(KCountPositives) X(KInflate) X(KCompress) X(KUtf16IndexOf)              \
@@ -426,6 +467,7 @@ constexpr i64 OffTop = offsetof(VmThread, top);
 constexpr i64 OffStackLimit = offsetof(VmThread, stackLimit);
 constexpr i64 OffTlab = offsetof(VmThread, tlab);
 constexpr i64 OffJniEnv = offsetof(VmThread, jniEnv);
+constexpr i64 OffJavaThread = offsetof(VmThread, javaThread);
 constexpr i64 OffInNative = offsetof(VmThread, inNative);
 static_assert(sizeof(VmThread::inNative) == 1);
 constexpr i64 OffSavedRegs = offsetof(VmThread, savedRegs);
@@ -632,12 +674,13 @@ private:
                G.OperandCount(v) <= 56 && !m_vm.Native().Find(m);
     }
     MV CallJni(JMethod* m, H::ValueId v);
+    MV DowncallSite(H::ValueId v, JMethod* m);
     MV CallNative(JMethod* m, MV area) {
         NativeFn fn = m_vm.Native().Find(m);
         if (m_vm.Native().IsLeaf(fn))
             return CallNamed(Fn(fn), "native:" + MethodKey(m), Ty::I64, {m_thread, area});
         MV f = KS(reinterpret_cast<const void*>(fn), "native:" + MethodKey(m));
-        return Call(Fn(&HNative), Ty::I64, {m_thread, area, f});
+        return Call(Fn(&HNative), Ty::I64, {m_thread, area, f, KMethod(m)});
     }
     void Unrelocatable(std::string_view what) {
         if (m_aot && m_aotError.empty())
@@ -872,6 +915,7 @@ bool Lowering::IsLeaf(const std::vector<H::BlockId>& rpo) const {
             case H::Op::MonitorExit:
             case H::Op::ConstMethodType:
             case H::Op::ConstMethodHandle:
+            case H::Op::ConstDynamic:
             case H::Op::LinkError:
             case H::Op::ClassInit:
             case H::Op::CheckCast:
@@ -1013,6 +1057,153 @@ std::vector<M::ValueId> Lowering::EntryArgs(MV target, H::ValueId v) {
 // native does finds the references among them. The thread is safe for collections during the call and checks for
 // one on its way back. Until a first call through the VM binds the native (or for a thread without a JNI
 // environment), the VM calls it.
+// A call of a method handle that may be a downcall. The site's cache names the one downcall handle it has seen; when
+// the handle is that one, the function is called right here, as compiled code calls a C function.
+M::ValueId Lowering::DowncallSite(H::ValueId v, JMethod* m) {
+    const H::Value& x = G.V(v);
+    std::string_view name = m_vm.Sym().Str(m->name);
+    if (m_vm.Sym().Str(m->owner->name) != "java/lang/invoke/MethodHandle" ||
+        (name != "invokeExact" && name != "invoke"))
+        return M::None;
+    Symbol desc = CallSiteDescriptor(G.Method(), x.bci);
+    std::string_view d = m_vm.Sym().Str(desc);
+    constexpr std::string_view Segment = "Ljava/lang/foreign/MemorySegment;";
+    std::vector<char> kinds;
+    char ret = 0;
+    for (usize i = 1; i < d.size();) {
+        char k = d[i];
+        if (k == ')') {
+            std::string_view r = d.substr(i + 1);
+            ret = r == Segment ? 'A' : r.size() == 1 && std::string_view("VZBSCIJFD").find(r[0]) != std::string_view::npos ? r[0] : 0;
+            break;
+        }
+        if (d.substr(i).starts_with(Segment)) {
+            kinds.push_back('A');
+            i += Segment.size();
+        } else if (std::string_view("ZBSCIJFD").find(k) != std::string_view::npos) {
+            kinds.push_back(k);
+            ++i;
+        } else {
+            return M::None;
+        }
+    }
+    if (!ret || kinds.size() + 1 != G.OperandCount(v) || kinds.size() > 32)
+        return M::None;
+    bool segments = std::find(kinds.begin(), kinds.end(), 'A') != kinds.end() || ret == 'A';
+    JClass* nativeJc = segments ? m_vm.U().Lookup("jdk/internal/foreign/NativeMemorySegmentImpl") : nullptr;
+    JClass* sharedJc = segments ? m_vm.U().Lookup("jdk/internal/foreign/SharedSession") : nullptr;
+    if (segments && (!nativeJc || !sharedJc))
+        return M::None;
+    InlineCache* cache = &m_caches.emplace_back();
+    MV c = KS(cache, std::format("self:cache:{}", m_cacheCount++));
+    MB fast = NewBlock(), slow = NewBlock(true), join = NewBlock();
+    MV res = F.AddParam(join, Ty::I64);
+    // The cache holds the handle plus one, so an empty cache never matches a null handle.
+    MV h = Get(G.Operand(v, 0));
+    Branch(Cmp(M::Cond::Ne, E(M::Op::Add, Ty::I64, {h, K(1)}), Ld(M::Mem::U64, Ty::I64, c, offsetof(DowncallCache, handle))),
+           slow, fast);
+    m_cur = fast;
+    std::vector<MV> vals;
+    if (segments) {
+        RClass* nativeSeg = m_vm.Class(nativeJc);
+        RClass* sharedSession = m_vm.Class(sharedJc);
+        auto off = [&](std::string_view cls, std::string_view field) {
+            return i64(m_vm.FieldOffset(m_vm.FindField(m_vm.U().Lookup(cls), field)));
+        };
+        i64 offScope = off("jdk/internal/foreign/AbstractMemorySegmentImpl", "scope");
+        i64 offMin = off("jdk/internal/foreign/NativeMemorySegmentImpl", "min");
+        i64 offState = off("jdk/internal/foreign/MemorySessionImpl", "state");
+        i64 offOwner = off("jdk/internal/foreign/MemorySessionImpl", "owner");
+        // A native segment of an open session this thread may use without acquiring it, else the general path.
+        auto address = [&](MV s) {
+            MB b1 = NewBlock(), b2 = NewBlock(), b3 = NewBlock(), b4 = NewBlock(), b5 = NewBlock(), b6 = NewBlock();
+            Branch(Cmp(M::Cond::Eq, s, K(0)), slow, b1);
+            m_cur = b1;
+            Branch(Cmp(M::Cond::Ne, Ld(M::Mem::U64, Ty::I64, s, OffKlass), KClass(nativeSeg)), slow, b2);
+            m_cur = b2;
+            MV scope = Ld(M::Mem::U64, Ty::I64, s, offScope);
+            Branch(Cmp(M::Cond::Eq, Ld(M::Mem::U64, Ty::I64, scope, OffKlass), KClass(sharedSession)), slow, b3);
+            m_cur = b3;
+            Branch(Cmp(M::Cond::Eq, Ld(M::Mem::I32, Ty::I32, scope, offState), K(-1, Ty::I32)), slow, b4);
+            m_cur = b4;
+            MV owner = Ld(M::Mem::U64, Ty::I64, scope, offOwner);
+            Branch(Cmp(M::Cond::Eq, owner, K(0)), b6, b5);
+            m_cur = b5;
+            Branch(Cmp(M::Cond::Ne, owner, Ld(M::Mem::U64, Ty::I64, m_thread, OffJavaThread)), slow, b6);
+            m_cur = b6;
+            return Ld(M::Mem::U64, Ty::I64, s, offMin);
+        };
+        for (usize i = 0; i < kinds.size(); ++i) {
+            H::ValueId o = G.Operand(v, u32(i + 1));
+            vals.push_back(kinds[i] == 'A' ? address(Get(o)) : To64(G.V(o).type, Get(o)));
+        }
+    } else {
+        for (usize i = 0; i < kinds.size(); ++i) {
+            H::ValueId o = G.Operand(v, u32(i + 1));
+            vals.push_back(To64(G.V(o).type, Get(o)));
+        }
+    }
+    bool fp = ret == 'F' || ret == 'D';
+    MV flags = Ld(M::Mem::U64, Ty::I64, c, offsetof(DowncallCache, flags));
+    MB called = NewBlock();
+    MV raw = F.AddParam(called, Ty::I64);
+    // A critical function runs as a plain call; any other leaves Java the way a JNI native does.
+    auto call = [&](MV fn, std::vector<MV> args) {
+        MB plain = NewBlock(), safe = NewBlock();
+        Branch(Cmp(M::Cond::Ne, E(M::Op::And, Ty::I64, {flags, K(DowncallCritical)}), K(0)), plain, safe);
+        m_cur = plain;
+        std::vector<MV> direct{fn};
+        direct.insert(direct.end(), args.begin(), args.end());
+        F.Jump(m_cur, called, {Tagged(F.EmitN(m_cur, M::Op::CallInd, Ty::I64, direct,
+                                             M::CallXmmArgs | (fp ? M::CallFpResult : 0)))});
+        m_cur = safe;
+        std::vector<MV> entering{fn, E(M::Op::Add, Ty::I64, {m_thread, K(OffSavedRegs)})};
+        entering.insert(entering.end(), args.begin(), args.end());
+        i64 f = M::CallXmmArgs | M::CallEntersSafe | (fp ? M::CallFpResult : 0) |
+                i64(u64(u32(i32(OffState - OffSavedRegs))) << 32);
+        St(M::Mem::U8, m_thread, OffInNative, K(1, Ty::I32));
+        MV r = Tagged(F.EmitN(m_cur, M::Op::CallInd, Ty::I64, entering, f));
+        St(M::Mem::U8, m_thread, OffInNative, K(0, Ty::I32));
+        St(M::Mem::U32, m_thread, OffState, K(i64(ThreadState::InJava), Ty::I32));
+        E(M::Op::Fence, Ty::Void, {});
+        MB wait = NewBlock(true), back = NewBlock();
+        MV poll = m_pollAddr != M::None ? m_pollAddr : KS(m_vm.SafepointWord(), "vm:safepoint");
+        Branch(Cmp(M::Cond::Ne, Ld(M::Mem::U32, Ty::I32, poll, 0), K(0, Ty::I32)), wait, back);
+        m_cur = wait;
+        Call(Fn(&HYield), Ty::I64, {m_thread});
+        F.Jump(m_cur, back);
+        m_cur = back;
+        F.Jump(m_cur, called, {r});
+    };
+    if (!kinds.empty() && kinds[0] == 'A') {
+        // A handle not bound to its symbol takes the function as its first argument.
+        MB bound = NewBlock(), unbound = NewBlock(), named = NewBlock();
+        Branch(Cmp(M::Cond::Ne, E(M::Op::And, Ty::I64, {flags, K(DowncallUnbound)}), K(0)), unbound, bound);
+        m_cur = unbound;
+        Branch(Cmp(M::Cond::Eq, vals[0], K(0)), slow, named);
+        m_cur = named;
+        call(vals[0], std::vector<MV>(vals.begin() + 1, vals.end()));
+        m_cur = bound;
+    }
+    call(Ld(M::Mem::U64, Ty::I64, c, offsetof(DowncallCache, fn)), vals);
+    m_cur = called;
+    MV out = raw;
+    if (ret == 'Z')
+        out = E(M::Op::Shr, Ty::I64, {E(M::Op::Add, Ty::I64, {E(M::Op::And, Ty::I64, {raw, K(0xff)}), K(0xff)}), K(8)});
+    else if (ret == 'A')
+        out = Call(Fn(&HWrapAddress), Ty::I64, {m_thread, raw, c});
+    else if (ret == 'V')
+        out = K(0);
+    F.Jump(m_cur, join, {out});
+    m_cur = slow;
+    MV area = StoreArgs(v, 0);
+    F.Jump(m_cur, join,
+           {Call(Fn(&HInvokeDowncall), Ty::I64,
+                 {m_thread, KMethod(m), KId(desc.id, "symid:" + Str(desc)), area, K(G.OperandCount(v)), c})});
+    m_cur = join;
+    return res;
+}
+
 M::ValueId Lowering::CallJni(JMethod* m, H::ValueId v) {
     MV area = StoreArgs(v, 0);
     MV n = K(G.OperandCount(v));
@@ -1198,6 +1389,12 @@ bool Lowering::LowerValue(H::ValueId v) {
                  {m_thread, KMethod(G.Method()), K(i64(x.op)),
                   x.op == H::Op::ConstMethodType ? KId(i64(x.aux), "symid:" + Str(Symbol{u32(x.aux)})) : K(i64(x.aux))});
         CheckException();
+        break;
+    case H::Op::ConstDynamic:
+        SetSite(x.bci);
+        r = Call(Fn(&HResolveConstant), Ty::I64, {m_thread, KMethod(G.Method()), K(i64(x.op)), K(i64(x.aux))});
+        CheckException();
+        r = From64(x.type, r);
         break;
     case H::Op::ExceptionObject:
         r = Ld(M::Mem::U64, Ty::I64, m_thread, OffCaught);
@@ -1803,6 +2000,7 @@ bool Lowering::LowerValue(H::ValueId v) {
             MV area = StoreArgs(v, 0);
             F.Jump(m_cur, join, {Call(Fn(&HInvokeVirtual), Ty::I64, {m_thread, KMethod(m), area, n, c})});
             m_cur = join;
+        } else if (x.op == H::Op::InvokeHandle && (res = DowncallSite(v, m)) != M::None) {
         } else if (x.op == H::Op::InvokeHandle) {
             Symbol desc = CallSiteDescriptor(G.Method(), x.bci);
             MV area = StoreArgs(v, 0);
