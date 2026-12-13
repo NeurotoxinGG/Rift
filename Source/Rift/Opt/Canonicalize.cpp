@@ -528,7 +528,7 @@ ValueId Canonicalizer::SimplifyGuard(ValueId v) {
         break;
     }
     case Op::ClassInit:
-        if (!m_u.NeedsInitialization(x.Ptr<JClass>())) {
+        if (!m_u.NeedsInitialization(x.Ptr<JClass>()) || (m_u.initialized && m_u.initialized(x.Ptr<JClass>()))) {
             ++m_stats.guardsRemoved;
             BlockId b = x.block;
             m_g.Remove(v);

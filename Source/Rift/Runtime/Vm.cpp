@@ -143,6 +143,12 @@ Vm::Vm(Universe& u, ClassPath& cp, std::vector<std::string> classPath)
         }
     };
     m_u.stableStatic = [settled](const JField* f) { return settled(f) != nullptr; };
+    m_u.initialized = [this](JClass* c) {
+        if (compilingImage || c->id >= m_classes.size())
+            return false;
+        RClass* r = m_classes[c->id];
+        return r && r->init == InitState::Initialized;
+    };
 }
 
 Vm::~Vm() = default;

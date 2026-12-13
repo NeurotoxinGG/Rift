@@ -96,6 +96,8 @@ public:
     // The value of a primitive static final field that can no longer change (its class is initialized), as a
     // canonical HIR constant; set by a running VM for the code it compiles.
     std::function<std::optional<u64>(const JField*)> constantStatic;
+    // Whether c has already been initialized in the process the code being compiled runs in.
+    std::function<bool(JClass*)> initialized;
     // Whether a static final field holds the same reference from now on; set by a running VM.
     std::function<bool(const JField*)> stableStatic;
 
