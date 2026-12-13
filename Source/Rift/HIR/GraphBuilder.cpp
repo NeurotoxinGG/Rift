@@ -86,6 +86,8 @@ private:
     ValueId ToStack(ValueId v);
     ValueId FromStack(ValueId v, Type t);
     void SetDeclaredStamp(ValueId v, std::string_view desc);
+    // Narrows v to exactly c (when c is set and fits what v is declared as).
+    void SetExactStamp(ValueId v, JClass* c);
     void ClassInit(const State& s, JClass* c);
 
     void Push(State& s, ValueId v) { s.stack.push_back(v); }
@@ -544,6 +546,16 @@ void Builder::SetDeclaredStamp(ValueId v, std::string_view desc) {
         m_g->StampOf(v).klass = c;
 }
 
+void Builder::SetExactStamp(ValueId v, JClass* c) {
+    if (!c)
+        return;
+    Stamp& s = m_g->StampOf(v);
+    if (s.klass && !m_u.IsAssignable(c, s.klass))
+        return;
+    s.klass = c;
+    s.flags |= Stamp::Exact;
+}
+
 void Builder::Store(State& s, u32 idx, ValueId v) {
     if (idx > 0 && s.locals[idx - 1] != NoIndex && IsWide(m_g->V(s.locals[idx - 1]).type))
         s.locals[idx - 1] = NoIndex;
@@ -698,8 +710,11 @@ bool Builder::Invoke(State& s, Bc op, u16 index) {
         args[0] = NullCheck(s, args[0]);
     Type rt = FromBasicType(it.Return().type);
     ValueId v = EmitCheckedN(s, hop, rt, args, u64(m));
-    if (rt == Type::Ref)
+    if (rt == Type::Ref) {
         SetDeclaredStamp(v, it.Return().text);
+        if (m_u.exactReturn && (hop == Op::InvokeStatic || hop == Op::InvokeSpecial))
+            SetExactStamp(v, m_u.exactReturn(m));
+    }
     if (rt != Type::Void)
         Push(s, ToStack(v));
     return true;
@@ -848,15 +863,22 @@ std::unique_ptr<Graph> Builder::Run() {
     if (!m_method->IsStatic()) {
         ValueId self = m_g->AddParam(entry, Type::Ref);
         m_g->StampOf(self) = {m_method->owner, Stamp::NonNull};
+        if (m_u.exactParam)
+            SetExactStamp(self, m_u.exactParam(m_method, 0));
         s.locals[slot++] = self;
     }
     MethodDescIterator it(m_symbols.Str(m_method->desc));
     TypeDesc td;
+    u32 paramIndex = m_method->IsStatic() ? 0 : 1;
     while (it.Next(td)) {
         Type t = FromBasicType(td.type);
         ValueId v = m_g->AddParam(entry, t);
-        if (t == Type::Ref)
+        if (t == Type::Ref) {
             SetDeclaredStamp(v, td.text);
+            if (m_u.exactParam)
+                SetExactStamp(v, m_u.exactParam(m_method, paramIndex));
+        }
+        ++paramIndex;
         Store(s, slot, ToStack(v));
         slot += SlotCount(td.type);
     }
@@ -1365,8 +1387,11 @@ bool Builder::Interpret(State& s, u32 pc, u32 end, bool& terminated) {
             Type t = FromBasicType(f->type);
             if (op == Bc::GetStatic) {
                 ValueId v = Emit(Op::GetStatic, t, {}, u64(f));
-                if (t == Type::Ref)
+                if (t == Type::Ref) {
                     SetDeclaredStamp(v, m_symbols.Str(f->desc));
+                    if (m_u.exactField)
+                        SetExactStamp(v, m_u.exactField(f));
+                }
                 Push(s, ToStack(v));
             } else {
                 if (!need(1))
@@ -1382,8 +1407,11 @@ bool Builder::Interpret(State& s, u32 pc, u32 end, bool& terminated) {
             ValueId obj = NullCheck(s, Pop(s));
             Type t = FromBasicType(f->type);
             ValueId v = Emit(Op::GetField, t, {obj}, u64(f));
-            if (t == Type::Ref)
+            if (t == Type::Ref) {
                 SetDeclaredStamp(v, m_symbols.Str(f->desc));
+                if (m_u.exactField)
+                    SetExactStamp(v, m_u.exactField(f));
+            }
             Push(s, ToStack(v));
             break;
         }
