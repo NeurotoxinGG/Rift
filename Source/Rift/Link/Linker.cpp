@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <format>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <unordered_map>
 
@@ -145,6 +147,15 @@ bool Linker::Layout(const Image& image, std::string& err) {
     LinkedHeader h{LinkedMagic, LinkedVersion, u32(methods.size()), slotCount, u32(slotRefs.size()), u32(sites.size()),
                    u32(checks.size()), u32(checkRefs.size()), u32(strings.size()), u32(callReturns.size()),
                    u32(inlined.size()), u32(inlinedSites.size())};
+    if (std::getenv("RIFT_IMAGE_STATS")) {
+        auto kb = [](usize n) { return unsigned(n >> 10); };
+        std::fprintf(stderr,
+                     "linked metadata KiB: methods %u, slot names %u, slot refs %u, sites %u, calls %u, inlined %u, "
+                     "inlined sites %u, strings %u\n",
+                     kb(methods.size() * sizeof(LinkedMethod)), kb(slotNames.size() * 4), kb(slotRefs.size() * 4),
+                     kb(sites.size() * 4), kb(callReturns.size() * 8), kb(inlined.size() * sizeof(Runtime::LinkedInlined)),
+                     kb(inlinedSites.size() * 8), kb(strings.size()));
+    }
     metadata.resize(sizeof h);
     std::memcpy(metadata.data(), &h, sizeof h);
     Append(metadata, methods);
