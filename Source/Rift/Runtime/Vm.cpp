@@ -154,6 +154,7 @@ Vm::Vm(Universe& u, ClassPath& cp, std::vector<std::string> classPath)
     m_heap = std::make_unique<Heap>(*this);
     AddMemorySource("java heap committed", [this] { return m_heap->CommittedBytes(); });
     AddMemorySource("class files", [this] { return m_cp.ArenaBytes(); });
+    AddMemorySource("  of which class file bytes", [this] { return m_cp.RawBytes(); });
     AddMemorySource("universe", [this] { return m_u.ArenaBytes(); });
     AddMemorySource("interpreter code", [this] { return m_interp ? m_interp->CodeBytes() : 0; });
     StartMemoryReport();
@@ -966,10 +967,10 @@ void Vm::YieldLock(VmThread&) {
     m_lock.lock();
 }
 
-VmThread* Vm::NewThread() {
+VmThread* Vm::NewThread(usize slots) {
     auto t = std::make_unique<VmThread>();
     t->vm = this;
-    t->stack.resize(usize(1) << 20);
+    t->stack.resize(slots);
     VmThread* p = t.get();
     m_threads.push_back(std::move(t));
     return p;
@@ -1293,8 +1294,7 @@ int Vm::RunTask(const std::function<int(VmThread&)>& task) {
     int exitCode = 0;
     RunOnLargeStack([&] {
         m_lock.lock();
-        VmThread& t = *NewThread();
-        t.stack.resize(usize(4) << 20);
+        VmThread& t = *NewThread(usize(4) << 20);
         InitThreadStack(t);
         CurrentThread = &t;
         if (!Boot(t)) {
@@ -1329,8 +1329,7 @@ int Vm::Run(JClass* mainClass, const std::vector<std::string>& args) {
     auto body = [&] {
         StartSampler();
         m_lock.lock();
-        VmThread& t = *NewThread();
-        t.stack.resize(usize(4) << 20);
+        VmThread& t = *NewThread(usize(4) << 20);
         InitThreadStack(t);
         CurrentThread = &t;
         // The hook registers compiled code before the class library boots, so booting runs it too.

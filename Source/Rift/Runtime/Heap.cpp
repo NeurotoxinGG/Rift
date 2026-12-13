@@ -1314,7 +1314,12 @@ void Heap::CollectFull() {
     for (Region& r : m_regions)
         r.pinned = false;
     m_oldTrigger = std::max(m_stress ? m_nursery * 4 : MinOldTrigger, m_oldUsed / 100 * m_growth);
-    TrimFreeRegions(m_nursery + (usize(8) << RegionShift));
+    // Keep free what the nursery still needs beyond the young regions it holds, and a little slack.
+    usize young = 0;
+    for (u32 i = 0; i < m_highWater; ++i)
+        if (Kind k = m_regions[i].kind; k == Kind::Young || k == Kind::Survivor || k == Kind::YoungLarge)
+            young += RegionSize;
+    TrimFreeRegions((m_nursery > young ? m_nursery - young : 0) + (usize(8) << RegionShift));
     // Only old regions are watched; nursery pages stay marked written so rewriting them takes no write-watch fault.
     for (u32 i = 0; i < m_highWater; ++i)
         if (Kind k = m_regions[i].kind; k == Kind::Old || k == Kind::Large || k == Kind::LargeTail)

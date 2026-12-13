@@ -324,7 +324,7 @@ public:
     GlobalLock& Lock() { return m_lock; }
     void YieldLock(VmThread& t);
 
-    VmThread* NewThread();
+    VmThread* NewThread(usize slots = usize(1) << 20);
     void StartThread(VmThread& parent, Object* javaThread);
     void ForEachThread(const std::function<void(VmThread&)>& f);
     void ThreadExited(VmThread* t);
