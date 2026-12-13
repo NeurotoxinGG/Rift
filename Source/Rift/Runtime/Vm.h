@@ -132,8 +132,18 @@ private:
     usize m_size = 0;
 };
 
+// A thread's allocation buffer: top, end, the heap base and the start bitmap, which compiled code reads at offsets
+// 0, 8, 16 and 24. Memory between top and end is zeroed and owned by the thread.
+struct Tlab {
+    u8* top = nullptr;
+    u8* end = nullptr;
+    u8* base = nullptr;
+    u64* starts = nullptr;
+};
+
 struct VmThread {
     Vm* vm = nullptr;
+    Tlab tlab;
     Object* javaThread = nullptr;
     Object* exception = nullptr;
     Object* caught = nullptr; // taken by a handler, read by its ExceptionObject

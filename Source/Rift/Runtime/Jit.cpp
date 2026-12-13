@@ -340,6 +340,7 @@ constexpr i64 OffException = offsetof(VmThread, exception);
 constexpr i64 OffCaught = offsetof(VmThread, caught);
 constexpr i64 OffTop = offsetof(VmThread, top);
 constexpr i64 OffStackLimit = offsetof(VmThread, stackLimit);
+constexpr i64 OffTlab = offsetof(VmThread, tlab);
 constexpr i64 OffFrameParent = offsetof(Frame, parent);
 constexpr i64 OffFrameCode = offsetof(Frame, code);
 constexpr i64 OffFrameSlots = offsetof(Frame, slots);
@@ -639,7 +640,7 @@ private:
     H::BlockId m_hb = 0;
     MV m_thread = M::None, m_frame = M::None, m_argArea = M::None;
     MV m_pollAddr = M::None; // the lock's waiter count, which loops poll; defined once so it can stay in a register
-    MV m_bump = M::None;     // the heap's bump state, for functions that allocate
+    MV m_bump = M::None;     // the thread's allocation buffer, for functions that allocate
     std::unordered_map<u64, MB> m_throwers; // the throwing block by kind and exit
     u32 m_site = M::None;                   // the site of the calls being lowered
     H::ValueId m_value = NoIndex;           // the value being lowered
@@ -885,7 +886,7 @@ M::ValueId Lowering::StoreArgs(H::ValueId v, u32 first) {
 
 // Bump-allocates bytes (an I64, a multiple of 8) inline, falling back to slow() for refills and collections.
 M::ValueId Lowering::Allocate(MV bytes, RClass* klass, MV length, const std::function<MV()>& slow) {
-    MV bump = m_bump != M::None ? m_bump : KS(m_vm.GetHeap().BumpState(), "vm:heap.bump");
+    MV bump = m_bump != M::None ? m_bump : E(M::Op::Add, Ty::I64, {m_thread, K(OffTlab)});
     MB join = NewBlock(), fits = NewBlock(), fast = NewBlock(), slowB = NewBlock(true);
     MV r = F.AddParam(join, Ty::I64);
     MV top = Ld(M::Mem::U64, Ty::I64, bump, 0);
@@ -2074,7 +2075,7 @@ bool Lowering::Run(std::string& error) {
         for (H::ValueId v = G.B(b).first; v != NoIndex && !allocates; v = G.V(v).next)
             allocates = G.V(v).op == H::Op::New || G.V(v).op == H::Op::NewArray || G.V(v).op == H::Op::Box;
     if (allocates)
-        m_bump = KS(m_vm.GetHeap().BumpState(), "vm:heap.bump");
+        m_bump = E(M::Op::Add, Ty::I64, {m_thread, K(OffTlab)});
     const auto& entryParams = G.B(G.Entry()).params;
     std::vector<MV> incoming;
     for (u32 i = 0; i < std::min<u32>(u32(entryParams.size()), RegisterArgs); ++i)
@@ -2650,13 +2651,7 @@ bool Jit::Resolve(VmThread& t, std::string_view sym, MethodCode* frame, u64& out
     if (kind == "symid")
         return out = m_vm.Sym().Intern(name).id, true;
     if (kind == "vm") {
-        Heap::InlineState h = m_vm.GetHeap().Inline();
-        const void* p = name == "heap.top" ? static_cast<const void*>(h.top)
-                        : name == "heap.end" ? static_cast<const void*>(h.end)
-                        : name == "heap.base" ? static_cast<const void*>(h.base)
-                        : name == "heap.starts" ? static_cast<const void*>(h.starts)
-                        : name == "heap.bump" ? m_vm.GetHeap().BumpState()
-                        : name == "lock.waiters" ? static_cast<const void*>(m_vm.Lock().WaitersCounter())
+        const void* p = name == "lock.waiters" ? static_cast<const void*>(m_vm.Lock().WaitersCounter())
                         : name == "jit.table" ? static_cast<const void*>(m_table)
                         : name == "jit.calls" ? static_cast<const void*>(m_calls)
                                                  : nullptr;
