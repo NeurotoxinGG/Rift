@@ -274,7 +274,9 @@ MethodCode* Interpreter::Code(VmThread& t, JMethod* m) {
 
 MethodCode* Interpreter::Compile(VmThread& t, JMethod* m) {
     std::string err;
-    auto g = BuildGraph(m_vm.U(), m, {}, err);
+    HIR::BuildOptions bo;
+    bo.osrPoints = m_threshold != ~0u;
+    auto g = BuildGraph(m_vm.U(), m, bo, err);
     if (!g) {
         m_vm.Throw(t, "java/lang/LinkageError", err);
         return nullptr;
@@ -384,6 +386,21 @@ MethodCode* Interpreter::Compile(VmThread& t, JMethod* m) {
                 if (x.op == Op::InvokeHandle)
                     in.c = CallSiteDescriptor(m, x.bci).id;
                 break;
+            case Op::OsrPoint: {
+                auto* info = x.Ptr<HIR::OsrLocals>();
+                OsrPoint p;
+                p.bci = info->bci;
+                p.locals.assign(info->locals, info->locals + info->count);
+                in.a = u32(code->operands.size());
+                in.b = x.operandCount;
+                in.c = u32(code->osr.size());
+                for (u32 i = 0; i < x.operandCount; ++i) {
+                    code->operands.push_back(G.Operand(v, i));
+                    p.types.push_back(G.V(G.Operand(v, i)).type);
+                }
+                code->osr.push_back(std::move(p));
+                break;
+            }
             case Op::Jump:
             case Op::TryJump:
                 in.op = Op::Jump;
@@ -962,6 +979,29 @@ u64 Interpreter::Execute(VmThread& t, MethodCode& code, const u64* args, u32 arg
             if (!m_vm.MonitorExit(t, Ref(s[in.a])))
                 THROW_NEW("java/lang/IllegalMonitorStateException", {})
             break;
+        case Op::OsrPoint: {
+            OsrPoint& p = code.osr[in.c];
+            if (++p.count < m_jit->Options().osr || p.failed)
+                break;
+            if (!p.entry) {
+                Object* pending = t.exception;
+                t.exception = nullptr;
+                p.entry = m_jit->CompileOsr(t, code.method, p.bci, p.locals, p.types);
+                t.exception = pending;
+                if (!p.entry) {
+                    p.failed = true;
+                    break;
+                }
+            }
+            u64 a[RegisterArgs] = {};
+            std::vector<u64> rest(in.b > RegisterArgs ? in.b - RegisterArgs : 0);
+            for (u32 i = 0; i < in.b; ++i)
+                (i < RegisterArgs ? a[i] : rest[i - RegisterArgs]) = s[code.operands[in.a + i]];
+            result = p.entry(&t, a[0], a[1], a[2], rest.data());
+            if (t.exception)
+                goto unwind;
+            goto done;
+        }
         case Op::Jump:
             takeEdge(in.a);
             break;

@@ -2051,6 +2051,8 @@ Jit::Jit(Vm& vm) : m_vm(vm) {
         m_options.tiered = std::string_view(e) != "0";
     if (const char* e = std::getenv("RIFT_TIER_UP"))
         m_options.tierUp = u32(std::strtoul(e, nullptr, 10));
+    if (const char* e = std::getenv("RIFT_OSR_THRESHOLD"))
+        m_options.osr = u32(std::strtoul(e, nullptr, 10));
     if (const char* e = std::getenv("RIFT_JIT_THRESHOLD"))
         m_options.threshold = u32(std::strtoul(e, nullptr, 10));
     if (const char* e = std::getenv("RIFT_JIT_LIMIT"))
@@ -2101,8 +2103,9 @@ Jit::~Jit() {
         std::fprintf(stderr, "[jit] %u methods, %zu bytes of code\n", m_compiled, m_codeBytes);
 }
 
-std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot, bool quick) {
-    auto g = H::BuildGraph(m_vm.U(), m, {}, err);
+std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot, bool quick,
+                                         const H::BuildOptions* build) {
+    auto g = H::BuildGraph(m_vm.U(), m, build ? *build : H::BuildOptions{}, err);
     if (!g)
         return nullptr;
     Opt::PipelineStats st;
@@ -2238,23 +2241,36 @@ void Jit::TierUp(VmThread& t, JMethod* m) {
     t.exception = pending;
 }
 
-JitEntry Jit::CompileTier(VmThread& t, JMethod* m, bool quick) {
+JitEntry Jit::CompileOsr(VmThread& t, JMethod* m, u32 bci, std::span<const u16> locals,
+                         std::span<const H::Type> types) {
+    H::BuildOptions o;
+    o.osrBci = bci;
+    o.osrLocals.assign(locals.begin(), locals.end());
+    o.osrTypes.assign(types.begin(), types.end());
+    return CompileTier(t, m, false, &o);
+}
+
+JitEntry Jit::CompileTier(VmThread& t, JMethod* m, bool quick, const H::BuildOptions* osr) {
     if (m_compiled >= m_options.limit)
         return nullptr;
     std::string name = MethodName(m_vm, m);
+    if (osr)
+        name += std::format("@{}", osr->osrBci);
     if (!m_options.only.empty() && name.find(m_options.only) == std::string::npos)
         return nullptr;
     std::string err;
-    auto g = Optimized(m, err, false, quick);
+    auto g = Optimized(m, err, false, quick, osr);
     if (!g)
         return nullptr;
-    if (m_tier.size() <= m->id)
-        m_tier.resize(usize(m->id) + 4096, 0);
-    if (!quick)
-        m_tier[m->id] = 2;
-    else if (m_tier[m->id] == 0)
-        m_tier[m->id] = 1;
-    m_counters[m->id] = 0;
+    if (!osr) {
+        if (m_tier.size() <= m->id)
+            m_tier.resize(usize(m->id) + 4096, 0);
+        if (!quick)
+            m_tier[m->id] = 2;
+        else if (m_tier[m->id] == 0)
+            m_tier[m->id] = 1;
+        m_counters[m->id] = 0;
+    }
 
     auto& caches = Caches();
     if (const char* d = std::getenv("RIFT_HIR_DUMP"); d && name.find(d) != std::string::npos)

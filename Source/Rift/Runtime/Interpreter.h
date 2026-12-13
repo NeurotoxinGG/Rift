@@ -46,8 +46,21 @@ struct SiteProfile {
     std::vector<RClass*> classes;
 };
 
+using JitEntry = u64 (*)(VmThread* thread, u64 a0, u64 a1, u64 a2, const u64* rest);
+
+// A loop header where a long-running interpreted activation moves into compiled code.
+struct OsrPoint {
+    u32 bci;
+    u32 count = 0;
+    bool failed = false;
+    JitEntry entry = nullptr;
+    std::vector<u16> locals;
+    std::vector<HIR::Type> types;
+};
+
 struct MethodCode {
     JMethod* method;
+    std::vector<OsrPoint> osr;
     std::vector<Insn> insns;
     std::vector<u32> operands;
     std::vector<EdgeInfo> edges;
@@ -62,7 +75,6 @@ struct MethodCode {
 class Jit;
 // Compiled code takes its first RegisterArgs argument slots in registers and the rest through a pointer.
 constexpr u32 RegisterArgs = 3;
-using JitEntry = u64 (*)(VmThread* thread, u64 a0, u64 a1, u64 a2, const u64* rest);
 
 class Interpreter {
 public:

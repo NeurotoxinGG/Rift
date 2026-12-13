@@ -50,6 +50,8 @@ X(InstanceOf, Pure)
 X(ClassIs, Pure)
 // Its operand, with the stamp a dominating test proved. Read so that no pass moves it above that test.
 X(Pi, Read)
+// Interpreter code at a loop header: the operands are the live locals that aux, an OsrLocals, names.
+X(OsrPoint, Effect)
 X(ArrayLength, Read)
 X(GetField, Read)
 X(GetStatic, Read)

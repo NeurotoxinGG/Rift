@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Rift/HIR/GraphBuilder.h"
 #include "Rift/R6/CodeHeap.h"
 #include "Rift/Runtime/Image.h"
 #include "Rift/Runtime/Interpreter.h"
@@ -9,6 +10,7 @@
 #include <deque>
 #include <map>
 #include <memory>
+#include <span>
 #include <string>
 #include <unordered_map>
 
@@ -34,6 +36,8 @@ struct JitOptions {
     // loop iterations) compile again with full inlining. Off, everything compiles once with full inlining.
     bool tiered = true;
     u32 tierUp = 5000;
+    // Loop iterations an interpreted activation runs before it moves into compiled code.
+    u32 osr = 100000;
 };
 
 // Compiles hot methods from their optimized HIR through MIR and R6 into executable memory.
@@ -47,6 +51,9 @@ public:
     JitEntry Compile(VmThread& t, JMethod* m);
     // Compiles a first-tier method again with full inlining and installs it.
     void TierUp(VmThread& t, JMethod* m);
+    // Second-tier code of m entered at the loop header at bci with the given locals; not installed anywhere.
+    JitEntry CompileOsr(VmThread& t, JMethod* m, u32 bci, std::span<const u16> locals,
+                        std::span<const HIR::Type> types);
 
     // Compiled entries by method id. The table never moves, so compiled code reads it directly.
     static constexpr u32 TableSize = 1u << 20;
@@ -72,8 +79,9 @@ private:
     };
     std::map<std::pair<JClass*, JMethod*>, ReceiverSet> m_receivers;
     std::vector<std::pair<JClass*, JMethod*>> Receivers(JClass* bound, JMethod* resolved, u32 limit);
-    std::unique_ptr<HIR::Graph> Optimized(JMethod* m, std::string& err, bool aot = false, bool quick = false);
-    JitEntry CompileTier(VmThread& t, JMethod* m, bool quick);
+    std::unique_ptr<HIR::Graph> Optimized(JMethod* m, std::string& err, bool aot = false, bool quick = false,
+                                          const HIR::BuildOptions* build = nullptr);
+    JitEntry CompileTier(VmThread& t, JMethod* m, bool quick, const HIR::BuildOptions* osr = nullptr);
     u32* m_counters = nullptr; // first-tier entry and loop counts, by method id
     std::vector<u8> m_tier;    // 1 or 2 once compiled, by method id
     JMethod* FindMethod(std::string_view key);

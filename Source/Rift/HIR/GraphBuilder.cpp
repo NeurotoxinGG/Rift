@@ -44,6 +44,7 @@ public:
         : m_u(u), m_symbols(u.Symbols()), m_method(m), m_options(o), m_error(error) {}
 
     std::unique_ptr<Graph> Run();
+    std::unique_ptr<Graph> BuildOsr();
 
 private:
     // Inside bytecode, a reference that does not resolve throws when reached, as the JVM resolves lazily.
@@ -120,6 +121,7 @@ private:
     std::string m_linkError;
     BlockId m_cur = NoIndex;
     std::vector<BcBlock> m_blocks;
+    std::vector<u8> m_loopHead; // by block index: the target of a backward branch
     std::vector<u32> m_blockOf;
     std::vector<u32> m_chainOf;
     std::vector<std::vector<u32>> m_chains;
@@ -727,6 +729,22 @@ bool Builder::ProcessBlock(u32 index) {
             s.locals[l] = params[p++];
     for (; p < params.size(); ++p)
         s.stack.push_back(params[p]);
+    if (m_options.osrPoints && m_loopHead[index] && s.stack.empty() && !m_method->IsSynchronized()) {
+        std::vector<ValueId> live;
+        std::vector<u16> locals;
+        for (u32 l = 0; l < m_maxLocals; ++l)
+            if (blk.liveIn.Get(l) && s.locals[l] != NoIndex) {
+                live.push_back(s.locals[l]);
+                locals.push_back(u16(l));
+            }
+        auto* info = static_cast<OsrLocals*>(
+            m_g->GetArena().Allocate(sizeof(OsrLocals) + locals.size() * sizeof(u16), alignof(OsrLocals)));
+        info->bci = blk.start;
+        info->count = u32(locals.size());
+        std::copy(locals.begin(), locals.end(), info->locals);
+        m_pc = blk.start;
+        EmitN(Op::OsrPoint, Type::Void, live, reinterpret_cast<u64>(info));
+    }
     bool terminated = false;
     m_lazyLinking = true;
     bool ok = Interpret(s, blk.start, blk.end, terminated);
@@ -748,6 +766,41 @@ bool Builder::ProcessBlock(u32 index) {
         m_g->Terminate(m_cur, Op::Jump, {}, {{m_blocks[next].block, args}});
     }
     return m_error.empty();
+}
+
+// Enters at a loop header with the locals the interpreter had there; the code before it is never built.
+std::unique_ptr<Graph> Builder::BuildOsr() {
+    u32 bci = m_options.osrBci;
+    if (bci >= m_len || m_blockOf[bci] == NoIndex || m_blocks[m_blockOf[bci]].start != bci ||
+        m_method->IsSynchronized() || m_options.osrLocals.size() != m_options.osrTypes.size()) {
+        Fail("no loop header to enter at");
+        return nullptr;
+    }
+    BlockId entry = m_g->NewBlock();
+    m_cur = entry;
+    m_pc = bci;
+    State s;
+    s.locals.assign(m_maxLocals, NoIndex);
+    for (usize i = 0; i < m_options.osrLocals.size(); ++i) {
+        u16 l = m_options.osrLocals[i];
+        if (l >= m_maxLocals) {
+            Fail("local out of range");
+            return nullptr;
+        }
+        s.locals[l] = m_g->AddParam(entry, m_options.osrTypes[i]);
+    }
+    u32 target = m_blockOf[bci];
+    auto args = EnterBlock(entry, s, target);
+    m_g->Terminate(entry, Op::Jump, {}, {{m_blocks[target].block, args}});
+    while (!m_worklist.empty() && m_error.empty()) {
+        u32 b = m_worklist.back();
+        m_worklist.pop_back();
+        if (!ProcessBlock(b))
+            break;
+    }
+    if (!m_error.empty())
+        return nullptr;
+    return std::move(m_g);
 }
 
 std::unique_ptr<Graph> Builder::Run() {
@@ -778,6 +831,13 @@ std::unique_ptr<Graph> Builder::Run() {
         return nullptr;
     ComputeHandlerChains();
     ComputeLiveness();
+    m_loopHead.assign(m_blocks.size(), 0);
+    for (const BcBlock& b : m_blocks)
+        for (u32 succ : b.succs)
+            if (m_blocks[succ].start <= b.start)
+                m_loopHead[succ] = 1;
+    if (m_options.osrBci != NoIndex)
+        return BuildOsr();
 
     BlockId entry = m_g->NewBlock();
     m_cur = entry;
