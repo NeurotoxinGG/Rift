@@ -39,7 +39,7 @@ struct KeyHash {
     }
 };
 
-enum class FactKind : u8 { NonNull, Null, Type, Initialized, Value };
+enum class FactKind : u8 { NonNull, Null, Type, Initialized, Value, Condition };
 
 struct UndoEntry {
     FactKind kind;
@@ -86,6 +86,7 @@ private:
     std::unordered_map<u64, u64> m_null;
     std::unordered_map<u64, u64> m_types;
     std::unordered_map<u64, u64> m_initialized;
+    std::unordered_map<u64, u64> m_conditions; // branch conditions known on every path here: 1 true, 0 false
     std::vector<Key> m_keyLog;
     std::vector<UndoEntry> m_undo;
     std::vector<std::pair<usize, usize>> m_marks;
@@ -140,6 +141,7 @@ void Gvn::Replace(ValueId v, ValueId with) {
 }
 
 void Gvn::AssumeCondition(ValueId cond, bool truth) {
+    SetFact(m_conditions, FactKind::Condition, cond, truth);
     const Value& c = m_g.V(cond);
     if (c.op == Op::InstanceOf) {
         if (truth) {
@@ -312,6 +314,12 @@ void Gvn::Enter(BlockId b) {
             Record(v);
         v = next;
     }
+    // A branch on a condition a dominating branch already decided takes the same way; the canonicalizer folds it.
+    if (term != NoIndex && m_g.V(term).op == Op::Branch)
+        if (auto it = m_conditions.find(m_g.Operand(term, 0)); it != m_conditions.end()) {
+            ++m_stats.conditionsFolded;
+            m_g.SetOperand(term, 0, m_g.InsertBefore(term, Op::Const, Type::Bool, {}, it->second));
+        }
 }
 
 void Gvn::Leave(BlockId) {
@@ -323,10 +331,11 @@ void Gvn::Leave(BlockId) {
     }
     while (m_undo.size() > undo) {
         UndoEntry& e = m_undo.back();
-        auto& map = e.kind == FactKind::NonNull ? m_nonNull
-                    : e.kind == FactKind::Null  ? m_null
-                    : e.kind == FactKind::Type  ? m_types
-                                                : m_initialized;
+        auto& map = e.kind == FactKind::NonNull     ? m_nonNull
+                    : e.kind == FactKind::Null      ? m_null
+                    : e.kind == FactKind::Type      ? m_types
+                    : e.kind == FactKind::Condition ? m_conditions
+                                                    : m_initialized;
         if (e.existed)
             map[e.key] = e.previous;
         else
