@@ -5,6 +5,7 @@
 #include "Rift/Runtime/Vm.h"
 
 #include <algorithm>
+#include <csetjmp>
 #include <emmintrin.h>
 #include <mutex>
 #include <atomic>
@@ -49,13 +50,15 @@ double Millis(std::chrono::steady_clock::time_point since) {
 
 } // namespace
 
+// Callers' pointers are on the stack or in callee-saved registers, which setjmp saves: far cheaper than a full
+// context, and this runs at every VM lock transition.
 void CaptureThreadState(VmThread& t) {
-    CONTEXT ctx;
-    RtlCaptureContext(&ctx);
-    const u64 regs[] = {ctx.Rax, ctx.Rbx, ctx.Rcx, ctx.Rdx, ctx.Rsi, ctx.Rdi, ctx.Rbp, ctx.R8,
-                        ctx.R9,  ctx.R10, ctx.R11, ctx.R12, ctx.R13, ctx.R14, ctx.R15};
-    std::memcpy(t.savedRegs, regs, sizeof(regs));
-    t.savedRsp = ctx.Rsp;
+    jmp_buf buf;
+#pragma warning(suppress : 4611)
+    setjmp(buf);
+    static_assert(sizeof(buf) <= sizeof(t.savedRegs));
+    std::memcpy(t.savedRegs, &buf, sizeof(buf));
+    t.savedRsp = reinterpret_cast<const _JUMP_BUFFER*>(&buf)->Rsp;
 }
 
 void CaptureCurrentThread() {
@@ -618,7 +621,7 @@ void Heap::ScanThreads(const std::function<void(const void*)>& f) {
     m_vm.ForEachThread([&](VmThread& t) {
         if (!t.stackHigh || !t.savedRsp)
             return;
-        scan(reinterpret_cast<const u8*>(t.savedRegs), reinterpret_cast<const u8*>(t.savedRegs + 15));
+        scan(reinterpret_cast<const u8*>(t.savedRegs), reinterpret_cast<const u8*>(std::end(t.savedRegs)));
         scan(reinterpret_cast<const u8*>(t.savedRsp), reinterpret_cast<const u8*>(t.stackHigh));
     });
 }

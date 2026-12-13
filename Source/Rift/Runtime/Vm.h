@@ -172,7 +172,7 @@ struct VmThread {
     std::atomic<u32> state{0};
     u32 index = 0; // names the thread in lock words, from 1
     // Native state captured when the thread stops running Java or VM code, scanned conservatively by the collector.
-    u64 savedRegs[15] = {};
+    u64 savedRegs[32] = {};
     u64 savedRsp = 0;
     u64 stackHigh = 0;
     // Compiled code throws StackOverflowError when its frame would sit below this address.
@@ -205,8 +205,8 @@ enum class ThreadState : u32 { Safe, InVm, InJava };
 inline thread_local VmThread* CurrentThread = nullptr;
 
 // The VM lock: held by a thread running VM code (the interpreter, natives, runtime helpers), never while compiled
-// Java code runs. A fair ticket lock: uncontended lock and unlock are one atomic each; waiters spin briefly, then
-// sleep on the serving counter. Taking and releasing it moves the current thread between VM code and the safe state.
+// Java code runs. Uncontended lock and unlock are one atomic each; waiters spin briefly, then sleep on the lock word.
+// Taking and releasing it moves the current thread between VM code and the safe state.
 class VmLock {
 public:
     void lock() {
