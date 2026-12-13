@@ -196,8 +196,8 @@ private:
 void CaptureCurrentThread();
 void CaptureThreadState(VmThread& t);
 
-void WaitForTicket(std::atomic<u64>& serving, u64 seen);
-void WakeTicketWaiters(std::atomic<u64>& serving);
+void WaitForLock(std::atomic<u32>& word, u32 seen);
+void WakeLockWaiter(std::atomic<u32>& word);
 
 enum class ThreadState : u32 { Safe, InVm, InJava };
 
@@ -226,42 +226,50 @@ public:
         t.state.store(u32(ThreadState::InJava));
         Release();
     }
-    const std::atomic<u32>* WaitersCounter() const { return &m_waiters; }
-    bool Contended() const { return m_next.load(std::memory_order_relaxed) - m_serving.load(std::memory_order_relaxed) > 1; }
+    bool Contended() const { return m_waiters.load(std::memory_order_relaxed) != 0; }
+    // Lets a waiter in: reacquires once another thread took the lock, or after a short wait.
+    void LetIn(VmThread& t) {
+        Leave(t);
+        Release();
+        for (u32 i = 0; i < 4096 && m_waiters.load() != 0 && m_held.load(std::memory_order_relaxed) == 0; ++i)
+            Pause();
+        Acquire();
+        t.state.store(u32(ThreadState::InVm), std::memory_order_relaxed);
+    }
 
 private:
     static void Leave(VmThread& t) {
         CaptureThreadState(t);
         t.state.store(u32(ThreadState::Safe));
     }
+    // Unfair: a releasing thread may take the lock straight back, which keeps short VM calls from convoying.
+    bool TryAcquire() {
+        u32 expected = 0;
+        return m_held.load(std::memory_order_relaxed) == 0 && m_held.compare_exchange_strong(expected, 1);
+    }
     void Acquire() {
-        u64 ticket = m_next.fetch_add(1);
-        if (m_serving.load() == ticket)
+        if (TryAcquire())
             return;
-        m_waiters.fetch_add(1);
-        for (u32 i = 0; i < 128; ++i) {
-            if (m_serving.load() == ticket) {
-                m_waiters.fetch_sub(1);
-                return;
-            }
+        for (u32 i = 0; i < 256; ++i) {
             Pause();
+            if (TryAcquire())
+                return;
         }
-        for (u64 seen; (seen = m_serving.load()) != ticket;)
-            WaitForTicket(m_serving, seen);
+        m_waiters.fetch_add(1);
+        while (m_held.exchange(2) != 0)
+            WaitForLock(m_held, 2);
         m_waiters.fetch_sub(1);
     }
     void Release() {
-        m_serving.fetch_add(1);
-        if (m_waiters.load() != 0)
-            WakeTicketWaiters(m_serving);
+        if (m_held.exchange(0) == 2)
+            WakeLockWaiter(m_held);
     }
     static void Pause() {
 #if defined(_M_X64) || defined(__x86_64__)
         _mm_pause();
 #endif
     }
-    alignas(64) std::atomic<u64> m_next{0};
-    alignas(64) std::atomic<u64> m_serving{0};
+    alignas(64) std::atomic<u32> m_held{0};
     std::atomic<u32> m_waiters{0};
 };
 

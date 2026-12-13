@@ -1265,10 +1265,8 @@ void Vm::DeflateMonitors(const std::function<Object*(Object*)>& forward) {
     }
 }
 
-void Vm::YieldLock(VmThread&) {
-    m_lock.unlock();
-    std::this_thread::yield();
-    m_lock.lock();
+void Vm::YieldLock(VmThread& t) {
+    m_lock.LetIn(t);
 }
 
 VmThread* Vm::NewThread(usize slots) {
@@ -1577,8 +1575,8 @@ LONG WINAPI CrashFilter(EXCEPTION_POINTERS* info) {
 
 } // namespace
 
-void WaitForTicket(std::atomic<u64>& serving, u64 seen) { WaitOnAddress(&serving, &seen, sizeof(seen), INFINITE); }
-void WakeTicketWaiters(std::atomic<u64>& serving) { WakeByAddressAll(&serving); }
+void WaitForLock(std::atomic<u32>& word, u32 seen) { WaitOnAddress(&word, &seen, sizeof(seen), INFINITE); }
+void WakeLockWaiter(std::atomic<u32>& word) { WakeByAddressSingle(&word); }
 
 namespace {
 
