@@ -85,26 +85,26 @@ Heap::Heap(Vm& vm) : m_vm(vm) {
     m_nextCollection = m_nursery;
 
     m_reserved = ((m_limit * 2 + (usize(256) << 20)) + RegionSize - 1) & ~(RegionSize - 1);
-    m_base = VM::Reserve(m_reserved, true, m_watched);
+    m_bump.base = VM::Reserve(m_reserved, true, m_watched);
     bool unused;
-    m_starts = reinterpret_cast<u64*>(VM::Reserve(m_reserved / 64, false, unused));
-    if (!m_base || !m_starts) {
+    m_bump.starts = reinterpret_cast<u64*>(VM::Reserve(m_reserved / 64, false, unused));
+    if (!m_bump.base || !m_bump.starts) {
         std::fprintf(stderr, "rift: cannot reserve %zu MB for the heap\n", m_reserved >> 20);
         std::exit(1);
     }
     if (m_trace)
         std::fprintf(stderr, "[rift] heap reserved %zu MB at %p, start bits at %p\n", m_reserved >> 20,
-                     static_cast<void*>(m_base), static_cast<void*>(m_starts));
+                     static_cast<void*>(m_bump.base), static_cast<void*>(m_bump.starts));
     m_regions.resize(m_reserved >> RegionShift);
     for (usize i = 0; i < m_regions.size(); ++i) {
-        m_regions[i].base = m_base + (i << RegionShift);
-        m_regions[i].starts = m_starts + i * WordsPerRegion;
+        m_regions[i].base = m_bump.base + (i << RegionShift);
+        m_regions[i].starts = m_bump.starts + i * WordsPerRegion;
     }
 }
 
 Heap::~Heap() {
-    VM::Release(m_base);
-    VM::Release(reinterpret_cast<u8*>(m_starts));
+    VM::Release(m_bump.base);
+    VM::Release(reinterpret_cast<u8*>(m_bump.starts));
 }
 
 usize Heap::SizeOf(Object* o) const { return m_vm.ObjectSize(o); }
@@ -196,15 +196,15 @@ u8* Heap::StartBefore(const Region& r, const u8* p) const {
     usize bit = Bit(p);
     usize low = Bit(r.base);
     usize w = bit >> 6;
-    u64 word = m_starts[w] & ((bit & 63) == 63 ? ~u64(0) : (u64(2) << (bit & 63)) - 1);
+    u64 word = m_bump.starts[w] & ((bit & 63) == 63 ? ~u64(0) : (u64(2) << (bit & 63)) - 1);
     while (true) {
         if (word) {
             usize b = w * 64 + 63 - usize(std::countl_zero(word));
-            return b < low ? nullptr : m_base + (b << 3);
+            return b < low ? nullptr : m_bump.base + (b << 3);
         }
         if (w * 64 <= low)
             return nullptr;
-        word = m_starts[--w];
+        word = m_bump.starts[--w];
     }
 }
 
@@ -251,7 +251,7 @@ bool Heap::RefillYoung(usize bytes) {
             Range g = r.free[r.nextFree++];
             if (usize(g.end - g.begin) >= bytes) {
                 m_current = &r;
-                m_top = m_zeroed = m_accounted = g.begin;
+                m_bump.top = m_zeroed = m_accounted = g.begin;
                 m_youngLimit = g.end;
                 CapEnd();
                 return true;
@@ -263,9 +263,9 @@ bool Heap::RefillYoung(usize bytes) {
         return false;
     m_young.push_back(u32(r - m_regions.data()));
     m_current = r;
-    m_top = m_accounted = r->base;
+    m_bump.top = m_accounted = r->base;
     m_youngLimit = r->base + RegionSize;
-    m_zeroed = r->zeroed ? m_youngLimit : m_top;
+    m_zeroed = r->zeroed ? m_youngLimit : m_bump.top;
     r->zeroed = false;
     CapEnd();
     return true;
@@ -331,7 +331,7 @@ u8* Heap::PromotionLab(ScavengeWorker& w, usize bytes) {
 }
 
 void Heap::ExtendYoung(usize bytes) {
-    u8* end = std::min(m_youngLimit, std::max(m_top + bytes, m_zeroed + ZeroChunk));
+    u8* end = std::min(m_youngLimit, std::max(m_bump.top + bytes, m_zeroed + ZeroChunk));
     std::memset(m_zeroed, 0, usize(end - m_zeroed));
     m_zeroed = end;
     CapEnd();
@@ -364,19 +364,19 @@ void* Heap::Allocate(usize bytes) {
                 return nullptr;
         }
     }
-    if (usize(m_zeroed - m_top) < bytes) {
-        usize left = m_current ? usize(m_youngLimit - m_top) : 0;
+    if (usize(m_zeroed - m_bump.top) < bytes) {
+        usize left = m_current ? usize(m_youngLimit - m_bump.top) : 0;
         if (left >= bytes)
             ExtendYoung(bytes);
         else if (bytes > MediumObject && left >= MediumObject)
             return AllocateOld(bytes, true);
         else if (!RefillYoung(bytes))
             return nullptr;
-        if (usize(m_zeroed - m_top) < bytes)
+        if (usize(m_zeroed - m_bump.top) < bytes)
             ExtendYoung(bytes);
     }
-    u8* p = m_top;
-    m_top += bytes;
+    u8* p = m_bump.top;
+    m_bump.top += bytes;
     SetStart(p);
     SyncUsed();
     CapEnd();
@@ -520,8 +520,8 @@ void Heap::Unpin(Object* o) {
 void Heap::ScanThreads(const std::function<void(const void*)>& f) {
     if (VmThread* self = CurrentThread)
         CaptureThreadState(*self);
-    const u8* low = m_base;
-    const u8* high = m_base + (usize(m_highWater) << RegionShift);
+    const u8* low = m_bump.base;
+    const u8* high = m_bump.base + (usize(m_highWater) << RegionShift);
     auto scan = [&](const u8* begin, const u8* end) {
         for (const u8* p = begin; p + 8 <= end; p += 8) {
             auto* candidate = *reinterpret_cast<const u8* const*>(p);
@@ -657,9 +657,9 @@ void Heap::Evacuate(Object*& slot, ScavengeWorker& w) {
         flags.store(f | ForwardedBit, std::memory_order_release);
         klass.store(reinterpret_cast<uintptr_t>(n), std::memory_order_release);
         if (w.alone)
-            m_starts[Bit(p) >> 6] |= u64(1) << (Bit(p) & 63);
+            m_bump.starts[Bit(p) >> 6] |= u64(1) << (Bit(p) & 63);
         else
-            std::atomic_ref<u64>(m_starts[Bit(p) >> 6]).fetch_or(u64(1) << (Bit(p) & 63), std::memory_order_release);
+            std::atomic_ref<u64>(m_bump.starts[Bit(p) >> 6]).fetch_or(u64(1) << (Bit(p) & 63), std::memory_order_release);
         (survivor ? w.survived : w.promoted) += size;
         slot = n;
         if (survivor)
@@ -715,8 +715,8 @@ void Heap::ScanWrittenPage(u8* page, ScavengeWorker& w) {
                 ForEachStrongSlot(o, lo, hi, visit, discover);
         }
     for (usize w = Bit(lo) >> 6, end = Bit(hi) >> 6; w < end; ++w)
-        for (u64 bits = m_starts[w]; bits; bits &= bits - 1) {
-            auto* o = reinterpret_cast<Object*>(m_base + ((w * 64 + usize(std::countr_zero(bits))) << 3));
+        for (u64 bits = m_bump.starts[w]; bits; bits &= bits - 1) {
+            auto* o = reinterpret_cast<Object*>(m_bump.base + ((w * 64 + usize(std::countr_zero(bits))) << 3));
             if (o->klass)
                 ForEachStrongSlot(o, lo, hi, visit, discover);
         }
@@ -819,7 +819,7 @@ void Heap::Scavenge(bool promoteAll) {
     m_holed.clear();
     m_holedCursor = 0;
     m_current = nullptr;
-    m_top = m_end = m_zeroed = m_accounted = m_youngLimit = nullptr;
+    m_bump.top = m_bump.end = m_zeroed = m_accounted = m_youngLimit = nullptr;
     m_survTop = m_survEnd = nullptr;
     m_survivorRegions.clear();
 

@@ -45,14 +45,16 @@ public:
         u8* const* base;
         u64* const* starts;
     };
-    InlineState Inline() { return {&m_top, &m_end, &m_base, &m_starts}; }
+    InlineState Inline() { return {&m_bump.top, &m_bump.end, &m_bump.base, &m_bump.starts}; }
+    // Where compiled code finds the bump state: top, end, base and starts at offsets 0, 8, 16 and 24.
+    const void* BumpState() const { return &m_bump; }
 
     explicit Heap(Vm& vm);
     ~Heap();
 
     void* Allocate(usize bytes);
     void* AllocateTenured(usize bytes);
-    usize Used() const { return m_used + usize(m_top - m_accounted) + m_oldUsed; }
+    usize Used() const { return m_used + usize(m_bump.top - m_accounted) + m_oldUsed; }
     usize Committed() const { return m_committed; }
     usize Limit() const { return m_limit; }
     void Collect();
@@ -97,17 +99,17 @@ private:
     };
 
     u32 IndexOf(const void* p) const {
-        usize off = usize(static_cast<const u8*>(p) - m_base);
-        return static_cast<const u8*>(p) >= m_base && off < m_reserved ? u32(off >> RegionShift) : ~0u;
+        usize off = usize(static_cast<const u8*>(p) - m_bump.base);
+        return static_cast<const u8*>(p) >= m_bump.base && off < m_reserved ? u32(off >> RegionShift) : ~0u;
     }
     bool IsYoung(const Object* o) const {
         u32 i = IndexOf(o);
         return i != ~0u && (m_regions[i].kind == Kind::Young || m_regions[i].kind == Kind::YoungLarge);
     }
-    usize Bit(const u8* p) const { return usize(p - m_base) >> 3; }
-    void SetStart(const u8* p) { m_starts[Bit(p) >> 6] |= u64(1) << (Bit(p) & 63); }
-    void ClearStart(const u8* p) { m_starts[Bit(p) >> 6] &= ~(u64(1) << (Bit(p) & 63)); }
-    bool IsStart(const u8* p) const { return m_starts[Bit(p) >> 6] >> (Bit(p) & 63) & 1; }
+    usize Bit(const u8* p) const { return usize(p - m_bump.base) >> 3; }
+    void SetStart(const u8* p) { m_bump.starts[Bit(p) >> 6] |= u64(1) << (Bit(p) & 63); }
+    void ClearStart(const u8* p) { m_bump.starts[Bit(p) >> 6] &= ~(u64(1) << (Bit(p) & 63)); }
+    bool IsStart(const u8* p) const { return m_bump.starts[Bit(p) >> 6] >> (Bit(p) & 63) & 1; }
     u8* StartBefore(const Region& r, const u8* p) const;
     Object* ObjectContaining(const void* p, bool youngOnly) const;
     usize SizeOf(Object* o) const;
@@ -169,10 +171,8 @@ private:
     void Verify(const char* when);
 
     Vm& m_vm;
-    u8* m_base = nullptr;
     usize m_reserved = 0;
     bool m_watched = false;
-    u64* m_starts = nullptr;
     std::vector<Region> m_regions;
     u32 m_highWater = 0;
     std::vector<u32> m_freeCommitted;
@@ -182,19 +182,25 @@ private:
     std::vector<u32> m_old;
 
     Region* m_current = nullptr;
-    u8* m_top = nullptr;
-    u8* m_end = nullptr;     // the zeroed frontier or the collection budget, whichever comes first
+    // The bump allocation state compiled code reads, in one place: top, end (the zeroed frontier or the collection
+    // budget, whichever comes first), the heap base and the object start bitmap.
+    struct Bump {
+        u8* top = nullptr;
+        u8* end = nullptr;
+        u8* base = nullptr;
+        u64* starts = nullptr;
+    } m_bump;
     u8* m_zeroed = nullptr;  // memory from top to here is zeroed
     u8* m_accounted = nullptr; // used counts the bump allocations below this
     u8* m_youngLimit = nullptr;
     usize m_used = 0;
     void SyncUsed() {
-        m_used += usize(m_top - m_accounted);
-        m_accounted = m_top;
+        m_used += usize(m_bump.top - m_accounted);
+        m_accounted = m_bump.top;
     }
     void CapEnd() {
         usize budget = m_nextCollection > m_used ? m_nextCollection - m_used : 0;
-        m_end = std::max(m_top, usize(m_zeroed - m_top) < budget ? m_zeroed : m_top + budget);
+        m_bump.end = std::max(m_bump.top, usize(m_zeroed - m_bump.top) < budget ? m_zeroed : m_bump.top + budget);
     }
     usize m_nextCollection = 0;
     usize m_nursery = 0;

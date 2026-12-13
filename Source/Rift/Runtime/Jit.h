@@ -59,6 +59,11 @@ public:
     static constexpr u32 TableSize = 1u << 20;
     JitEntry* Table() const { return m_table; }
     JitEntry Entry(JMethod* m) const { return m->id < TableSize ? m_table[m->id] : nullptr; }
+    // Records m's compiled entry, in the table and in the slot compiled callers call through.
+    void SetEntry(JMethod* m, JitEntry e);
+    // The slot compiled code calls m through: its entry once compiled, before that a stub that runs it through the
+    // interpreter, which compiles or installs it in turn. Call sites need neither a test nor a slow path.
+    JitEntry* CallSlot(JMethod* m);
 
     // Ahead-of-time compilation: code with relocations instead of addresses, and installing it in a later run.
     bool CompileForImage(VmThread& t, JMethod* m, ImageMethod& out, std::string& err);
@@ -89,6 +94,10 @@ private:
     bool Resolve(VmThread& t, std::string_view sym, MethodCode* frame, u64& out, std::string& err);
     R6::CodeHeap m_heap;
     JitEntry* m_table = nullptr;
+    JitEntry* m_calls = nullptr;
+    u8* m_stubAt = nullptr;
+    u8* m_stubEnd = nullptr;
+    void* m_stubCommon = nullptr;
     u32 m_compiled = 0;
     usize m_codeBytes = 0;
     Image m_image;

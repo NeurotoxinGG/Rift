@@ -251,7 +251,7 @@ JitEntry Interpreter::Tier(VmThread& t, JMethod* m) {
         return nullptr;
     h = ~0u;
     JitEntry e = m_jit->Compile(t, m);
-    m_jit->Table()[m->id] = e;
+    m_jit->SetEntry(m, e);
     return e;
 }
 

@@ -19,6 +19,7 @@
 #include "Rift/Opt/Vectorize.h"
 #include "Rift/Opt/Widen.h"
 #include "Rift/R6/CodeGen.h"
+#include "Rift/R6/X64.h"
 #include "Rift/R6/Cpu.h"
 #include "Rift/Runtime/Heap.h"
 #include "Rift/Runtime/Image.h"
@@ -139,6 +140,18 @@ u64 HArrayStoreCheck(VmThread* t, Array* arr, Object* v) {
 }
 
 u64 HInvoke(VmThread* t, JMethod* m, const u64* args, u64 n) { return t->vm->Interp().Invoke(*t, m, args, u32(n)); }
+
+// What a call slot's stub runs: the compiled calling convention, plus the method and its argument count the stub
+// carries.
+u64 HStubInvoke(VmThread* t, u64 a0, u64 a1, u64 a2, const u64* rest, JMethod* m, u64 argc) {
+    u64 args[256];
+    args[0] = a0;
+    args[1] = a1;
+    args[2] = a2;
+    for (u64 i = 3; i < argc; ++i)
+        args[i] = rest[i - 3];
+    return t->vm->Interp().Invoke(*t, m, args, u32(argc));
+}
 
 // A bimorphic call-site cache. Compiled code compares the receiver class with both classes and calls the matching
 // entry when its target is compiled; everything else goes through HInvokeVirtual, which fills the slots in turn.
@@ -611,6 +624,7 @@ private:
     H::BlockId m_hb = 0;
     MV m_thread = M::None, m_frame = M::None, m_argArea = M::None;
     MV m_pollAddr = M::None; // the lock's waiter count, which loops poll; defined once so it can stay in a register
+    MV m_bump = M::None;     // the heap's bump state, for functions that allocate
     bool m_leaf = false;
     std::string m_error;
 };
@@ -818,18 +832,18 @@ M::ValueId Lowering::StoreArgs(H::ValueId v, u32 first) {
 
 // Bump-allocates bytes (an I64, a multiple of 8) inline, falling back to slow() for refills and collections.
 M::ValueId Lowering::Allocate(MV bytes, RClass* klass, MV length, const std::function<MV()>& slow) {
-    Heap::InlineState h = m_vm.GetHeap().Inline();
+    MV bump = m_bump != M::None ? m_bump : KS(m_vm.GetHeap().BumpState(), "vm:heap.bump");
     MB join = NewBlock(), fits = NewBlock(), fast = NewBlock(), slowB = NewBlock(true);
     MV r = F.AddParam(join, Ty::I64);
-    MV top = Ld(M::Mem::U64, Ty::I64, KS(h.top, "vm:heap.top"), 0);
+    MV top = Ld(M::Mem::U64, Ty::I64, bump, 0);
     MV newTop = E(M::Op::Add, Ty::I64, {top, bytes});
-    Branch(Cmp(M::Cond::Above, newTop, Ld(M::Mem::U64, Ty::I64, KS(h.end, "vm:heap.end"), 0)), slowB, fits);
+    Branch(Cmp(M::Cond::Above, newTop, Ld(M::Mem::U64, Ty::I64, bump, 8)), slowB, fits);
     m_cur = fits;
     F.Jump(m_cur, fast);
     m_cur = fast;
-    St(M::Mem::U64, KS(h.top, "vm:heap.top"), 0, newTop);
-    MV base = Ld(M::Mem::U64, Ty::I64, KS(h.base, "vm:heap.base"), 0);
-    MV starts = Ld(M::Mem::U64, Ty::I64, KS(h.starts, "vm:heap.starts"), 0);
+    St(M::Mem::U64, bump, 0, newTop);
+    MV base = Ld(M::Mem::U64, Ty::I64, bump, 16);
+    MV starts = Ld(M::Mem::U64, Ty::I64, bump, 24);
     MV bit = E(M::Op::Shr, Ty::I64, {E(M::Op::Sub, Ty::I64, {top, base}), K(3)});
     MV word = E(M::Op::Shr, Ty::I64, {bit, K(6)});
     MV mask = E(M::Op::Shl, Ty::I64, {K(1), bit});
@@ -1613,16 +1627,9 @@ bool Lowering::LowerValue(H::ValueId v) {
             args.erase(args.begin());
             res = F.EmitN(m_cur, M::Op::Call, Ty::I64, args, M::SelfCall);
         } else {
-            MV e = Ld(M::Mem::U64, Ty::I64, KS(m_table + m->id, "slot:" + MethodKey(m)), 0);
-            MB join = NewBlock(), fast = NewBlock(), slow = NewBlock(true);
-            res = F.AddParam(join, Ty::I64);
-            Branch(Cmp(M::Cond::Eq, e, K(0)), slow, fast);
-            m_cur = fast;
-            F.Jump(m_cur, join, {F.EmitN(m_cur, M::Op::CallInd, Ty::I64, EntryArgs(e, v))});
-            m_cur = slow;
-            MV area = StoreArgs(v, 0);
-            F.Jump(m_cur, join, {Call(Fn(&HInvoke), Ty::I64, {m_thread, KMethod(m), area, n})});
-            m_cur = join;
+            JitEntry* slot = m_vm.Interp().GetJit().CallSlot(m);
+            MV e = Ld(M::Mem::U64, Ty::I64, KS(slot, "slot:" + MethodKey(m)), 0);
+            res = F.EmitN(m_cur, M::Op::CallInd, Ty::I64, EntryArgs(e, v));
         }
         CheckException();
         if (x.type != H::Type::Void)
@@ -2004,6 +2011,12 @@ bool Lowering::Run(std::string& error) {
             loops |= rpoIndex[e.target] != NoIndex && rpoIndex[e.target] <= rpoIndex[b];
     if (loops)
         m_pollAddr = KS(m_vm.Lock().WaitersCounter(), "vm:lock.waiters");
+    bool allocates = false;
+    for (H::BlockId b : rpo)
+        for (H::ValueId v = G.B(b).first; v != NoIndex && !allocates; v = G.V(v).next)
+            allocates = G.V(v).op == H::Op::New || G.V(v).op == H::Op::NewArray || G.V(v).op == H::Op::Box;
+    if (allocates)
+        m_bump = KS(m_vm.GetHeap().BumpState(), "vm:heap.bump");
     const auto& entryParams = G.B(G.Entry()).params;
     std::vector<MV> incoming;
     for (u32 i = 0; i < std::min<u32>(u32(entryParams.size()), RegisterArgs); ++i)
@@ -2108,6 +2121,8 @@ Jit::Jit(Vm& vm) : m_vm(vm) {
     // Reserved and committed lazily by the system: untouched pages cost nothing.
     m_table = static_cast<JitEntry*>(
         VirtualAlloc(nullptr, TableSize * sizeof(JitEntry), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    m_calls = static_cast<JitEntry*>(
+        VirtualAlloc(nullptr, TableSize * sizeof(JitEntry), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     if (const char* e = std::getenv("RIFT_JIT"))
         m_options.enabled = std::string_view(e) != "0";
     if (const char* e = std::getenv("RIFT_RECORD"))
@@ -2163,8 +2178,60 @@ std::vector<std::pair<JClass*, JMethod*>> Jit::Receivers(JClass* bound, JMethod*
     return list;
 }
 
+void Jit::SetEntry(JMethod* m, JitEntry e) {
+    if (m->id >= TableSize)
+        return;
+    m_table[m->id] = e;
+    if (e)
+        m_calls[m->id] = e;
+}
+
+JitEntry* Jit::CallSlot(JMethod* m) {
+    JitEntry& slot = m_calls[m->id];
+    if (slot)
+        return &slot;
+    if (JitEntry e = m_table[m->id])
+        return &(slot = e);
+    if (!m_stubCommon) {
+        // On entry: thread, a0, a1, a2 in rcx, rdx, r8, r9, the rest pointer as the fifth argument, the method in
+        // r10 and the argument count in r11. HStubInvoke takes those as its fifth to seventh arguments.
+        R6::Assembler a;
+        a.Load64(R6::Gpr::Rax, R6::At(R6::Gpr::Rsp, 0x28));
+        a.AluRI(R6::Alu::Sub, true, R6::Gpr::Rsp, 0x48);
+        a.Store(8, R6::At(R6::Gpr::Rsp, 0x20), R6::Gpr::Rax);
+        a.Store(8, R6::At(R6::Gpr::Rsp, 0x28), R6::Gpr::R10);
+        a.Store(8, R6::At(R6::Gpr::Rsp, 0x30), R6::Gpr::R11);
+        a.Call(reinterpret_cast<const void*>(&HStubInvoke));
+        a.AluRI(R6::Alu::Add, true, R6::Gpr::Rsp, 0x48);
+        a.Ret();
+        a.Finish();
+        m_stubCommon = m_heap.Install(a.Code());
+    }
+    constexpr usize StubSize = 32;
+    if (usize(m_stubEnd - m_stubAt) < StubSize) {
+        std::vector<u8> space(64 * 1024, 0xcc);
+        m_stubAt = static_cast<u8*>(m_heap.Install(space));
+        m_stubEnd = m_stubAt + space.size();
+    }
+    u32 argc = m->IsStatic() ? 0 : 1;
+    MethodDescIterator it(m_vm.Sym().Str(m->desc));
+    for (TypeDesc t; it.Next(t);)
+        ++argc;
+    R6::Assembler a;
+    a.MovRI64(R6::Gpr::R10, i64(m));
+    a.MovRI(R6::Gpr::R11, argc);
+    a.MovRI64(R6::Gpr::Rax, i64(m_stubCommon));
+    a.JmpR(R6::Gpr::Rax);
+    a.Finish();
+    std::memcpy(m_stubAt, a.Code().data(), a.Code().size());
+    slot = reinterpret_cast<JitEntry>(m_stubAt);
+    m_stubAt += StubSize;
+    return &slot;
+}
+
 Jit::~Jit() {
     VirtualFree(m_table, 0, MEM_RELEASE);
+    VirtualFree(m_calls, 0, MEM_RELEASE);
     if (m_options.trace)
         std::fprintf(stderr, "[jit] %u methods, %zu bytes of code\n", m_compiled, m_codeBytes);
 }
@@ -2311,7 +2378,7 @@ void Jit::TierUp(VmThread& t, JMethod* m) {
     Object* pending = t.exception;
     t.exception = nullptr;
     if (JitEntry e = CompileTier(t, m, false))
-        m_table[m->id] = e;
+        SetEntry(m, e);
     t.exception = pending;
 }
 
@@ -2486,7 +2553,7 @@ bool Jit::Resolve(VmThread& t, std::string_view sym, MethodCode* frame, u64& out
         if (kind == "method")
             out = u64(Ptr(m));
         else if (kind == "slot")
-            out = m->id < TableSize ? u64(Ptr(m_table + m->id)) : 0;
+            out = m->id < TableSize ? u64(Ptr(CallSlot(m))) : 0;
         else if (NativeFn fn = m_vm.Native().Find(m))
             out = u64(Fn(fn));
         else
@@ -2510,6 +2577,7 @@ bool Jit::Resolve(VmThread& t, std::string_view sym, MethodCode* frame, u64& out
                         : name == "heap.end" ? static_cast<const void*>(h.end)
                         : name == "heap.base" ? static_cast<const void*>(h.base)
                         : name == "heap.starts" ? static_cast<const void*>(h.starts)
+                        : name == "heap.bump" ? m_vm.GetHeap().BumpState()
                         : name == "lock.waiters" ? static_cast<const void*>(m_vm.Lock().WaitersCounter())
                         : name == "jit.table" ? static_cast<const void*>(m_table)
                                                  : nullptr;
@@ -2623,7 +2691,7 @@ bool Jit::Install(VmThread& t, const ImageMethod& im, std::string& err) {
         err = "code heap full";
         return false;
     }
-    m_table[m->id] = reinterpret_cast<JitEntry>(entry);
+    SetEntry(m, reinterpret_cast<JitEntry>(entry));
     if (Sampling())
         SamplerNameCode(entry, code.size(), im.key);
     ++m_compiled;
