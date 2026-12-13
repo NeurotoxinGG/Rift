@@ -1,10 +1,7 @@
 #pragma once
 
 #include "Rift/Support/Types.h"
-
-namespace Rift {
-struct JClass;
-}
+#include "Rift/Universe/Universe.h"
 
 namespace Rift::HIR {
 
@@ -15,7 +12,7 @@ struct Stamp {
     u8 flags = 0;
 
     bool IsNonNull() const { return flags & NonNull; }
-    bool IsExact() const { return flags & Exact; }
+    bool IsExact() const { return (flags & Exact) || (klass && klass->IsLeaf()); }
     bool IsAlwaysNull() const { return flags & AlwaysNull; }
 };
 

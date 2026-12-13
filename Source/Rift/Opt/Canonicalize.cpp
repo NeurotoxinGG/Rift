@@ -687,6 +687,15 @@ ValueId Canonicalizer::Simplify(ValueId v) {
             return ++m_stats.folded, MakeBool(v, s.klass == x.Ptr<JClass>());
         if (s.klass && s.IsExact() && s.klass != x.Ptr<JClass>())
             return ++m_stats.folded, MakeBool(v, false);
+        if (s.klass && s.IsExact()) {
+            // The class is known, so only null fails the test.
+            ValueId null = m_g.InsertBefore(v, Op::ConstNull, Type::Ref);
+            Track(null, 1);
+            ValueId ops[] = {m_g.Operand(v, 0), null};
+            ValueId c = m_g.InsertBefore(v, Op::Compare, Type::Bool, ops, u64(Cond::Ne));
+            Track(c, 1);
+            return ++m_stats.folded, c;
+        }
         return NoIndex;
     }
     case Op::GetStatic: {
@@ -796,7 +805,7 @@ void Canonicalizer::MeetArgStamps(BlockId b, u32 i) {
         if (!s.klass || (klass && s.klass != klass))
             return;
         klass = s.klass;
-        flags &= s.flags & (Stamp::NonNull | Stamp::Exact);
+        flags &= (s.flags & Stamp::NonNull) | (s.IsExact() ? Stamp::Exact : 0);
     }
     Stamp& ps = m_g.StampOf(param);
     if (!klass || (ps.klass && ps.klass != klass) || (ps.klass == klass && (ps.flags | flags) == ps.flags))

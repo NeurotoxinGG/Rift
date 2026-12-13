@@ -72,6 +72,12 @@ struct JClass {
     bool IsAbstract() const { return access & AccAbstract; }
     bool IsArray() const { return dimensions != 0; }
     bool IsFinal() const { return access & AccFinal; }
+    // No other class can be a subtype: a final class, or an array of primitives or of such classes.
+    bool IsLeaf() const {
+        if (IsArray())
+            return component && (component->isPrimitive || component->IsLeaf());
+        return IsFinal() && !IsInterface();
+    }
     JField* DeclaredField(Symbol n, Symbol d);
     JMethod* DeclaredMethod(Symbol n, Symbol d);
 };
