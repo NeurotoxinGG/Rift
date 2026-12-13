@@ -76,6 +76,8 @@ enum class Op : u8 {
     Call,  // native call of the function at imm (the symbol sym when set) with operands as arguments; I64 or Void result
     CallInd, // native call of the function operand 0 points to, with the remaining operands as arguments
     Vec,     // AVX2 operation imm, an encoded VecOp, on V256 values; reductions give I32/I64
+    Cas,     // atomic compare-and-exchange at address a: b expected, c new; the old value, I32 or I64
+    Fence,   // full memory barrier
     // Terminators.
     Jump, Branch, Switch, Ret, Trap,
 };

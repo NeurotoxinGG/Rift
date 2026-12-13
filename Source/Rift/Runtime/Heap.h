@@ -41,6 +41,9 @@ public:
 
     // Allocates from the current thread's buffer, refilling it from the nursery as needed.
     void* Allocate(usize bytes);
+    // Allocates from t's buffer for compiled code that runs without the VM lock; null when the object is too big
+    // for a buffer or the heap is full. A refill takes the lock only to carve the buffer, and zeroes it after.
+    void* AllocateLocal(VmThread& t, usize bytes);
     // Buffers and directly allocated nursery objects start and end on this boundary, so no word of the start bitmap
     // is written by two threads.
     static constexpr usize TlabAlign = 512;
@@ -115,7 +118,8 @@ private:
     usize RetireNurseryRegion(Region& r, bool afterMark);
     usize RetireKept(Region& r, std::span<Object*> kept);
     void ExtendYoung(usize bytes);
-    void* AllocateShared(usize bytes, bool buffer = false);
+    void* AllocateShared(usize bytes, bool buffer = false, u8** dirty = nullptr);
+    bool RefillTlab(VmThread& t);
     void RetireTlabs();
     usize m_tlabSize = usize(32) << 10;
     void* AllocateOld(usize bytes, bool zero);

@@ -125,12 +125,10 @@ u64 HInitClass(VmThread* t, RClass* c) {
 }
 
 u64 HNew(VmThread* t, RClass* c) {
-    VmScope scope(*t);
     return reinterpret_cast<u64>(t->vm->New(*t, c));
 }
 
 u64 HNewArray(VmThread* t, RClass* c, u64 length) {
-    VmScope scope(*t);
     return reinterpret_cast<u64>(t->vm->NewArray(*t, c, i32(length)));
 }
 
@@ -183,19 +181,51 @@ u64 HStubInvoke(VmThread* t, u64 a0, u64 a1, u64 a2, const u64* rest, JMethod* m
     return t->vm->Interp().Invoke(*t, m, args, u32(argc));
 }
 
-// A bimorphic call-site cache. Compiled code compares the receiver class with both classes and calls the matching
-// entry when its target is compiled; everything else goes through HInvokeVirtual, which fills each slot once: other
-// threads read the slots without a lock, so a class never changes its entry's target.
+// A call-site cache. Compiled code compares the receiver class with the first two classes and calls the matching
+// entry when its target is compiled; everything else goes through HInvokeVirtual, which looks through all slots
+// without the lock and fills each slot once under it: a class never changes its slot's target. Sites that see more
+// classes get six more slots, allocated when needed and never freed.
+struct CacheSlots {
+    RClass* klass[6] = {};
+    JitEntry entry[6] = {};
+    JMethod* target[6] = {};
+};
+
 struct InlineCache {
     RClass* klass[2] = {};
     JitEntry entry[2] = {};
     JMethod* target[2] = {};
     u32 next = 0;
+    CacheSlots* more = nullptr;
+
+    static constexpr u32 Slots = 8;
+    RClass*& Klass(u32 i) { return i < 2 ? klass[i] : more->klass[i - 2]; }
+    JitEntry& Entry(u32 i) { return i < 2 ? entry[i] : more->entry[i - 2]; }
+    JMethod*& Target(u32 i) { return i < 2 ? target[i] : more->target[i - 2]; }
+    // Slots filled so far, as threads without the lock may read them.
+    u32 Filled() {
+        return std::atomic_ref(klass[1]).load(std::memory_order_acquire) && std::atomic_ref(more).load(std::memory_order_acquire)
+                   ? Slots
+                   : 2;
+    }
 };
 
 u64 HInvokeVirtual(VmThread* t, JMethod* m, const u64* args, u64 n, InlineCache* cache) {
-    VmScope scope(*t);
     auto* recv = reinterpret_cast<Object*>(args[0]);
+    if (recv) {
+        for (u32 i = 0, filled = cache->Filled(); i < filled; ++i) {
+            RClass* k = std::atomic_ref(cache->Klass(i)).load(std::memory_order_acquire);
+            if (k != recv->klass) {
+                if (!k)
+                    break;
+                continue;
+            }
+            if (JitEntry e = std::atomic_ref(cache->Entry(i)).load(std::memory_order_acquire))
+                return e(t, args[0], n > 1 ? args[1] : 0, n > 2 ? args[2] : 0, args + 3);
+            break;
+        }
+    }
+    VmScope scope(*t);
     Vm& vm = *t->vm;
     if (!recv) {
         vm.Throw(*t, "java/lang/NullPointerException");
@@ -204,10 +234,14 @@ u64 HInvokeVirtual(VmThread* t, JMethod* m, const u64* args, u64 n, InlineCache*
     Jit& jit = vm.Interp().GetJit();
     if (vm.ISlot(m) != Vm::NoSlot)
         vm.EnsureItable(recv->klass, vm.Class(m->owner));
-    u32 slot = cache->klass[0] == recv->klass ? 0 : cache->klass[1] == recv->klass ? 1 : 2;
+    u32 slot = 0;
+    while (slot < cache->next && cache->Klass(slot) != recv->klass)
+        ++slot;
+    if (slot == cache->next)
+        slot = InlineCache::Slots;
     JMethod* target;
-    if (slot < 2) {
-        target = cache->target[slot];
+    if (slot < InlineCache::Slots) {
+        target = cache->Target(slot);
     } else {
         target = vm.Dispatch(recv->klass, m);
         if (!target) {
@@ -215,17 +249,19 @@ u64 HInvokeVirtual(VmThread* t, JMethod* m, const u64* args, u64 n, InlineCache*
                      std::format("{}.{}", recv->klass->Name(), vm.Sym().Str(m->name)));
             return 0;
         }
-        if (cache->next < 2) {
+        if (cache->next < InlineCache::Slots) {
+            if (cache->next == 2)
+                std::atomic_ref(cache->more).store(new CacheSlots(), std::memory_order_release);
             slot = cache->next++;
-            cache->target[slot] = target;
-            std::atomic_ref(cache->entry[slot]).store(jit.Entry(target), std::memory_order_release);
-            std::atomic_ref(cache->klass[slot]).store(recv->klass, std::memory_order_release);
+            cache->Target(slot) = target;
+            std::atomic_ref(cache->Entry(slot)).store(jit.Entry(target), std::memory_order_release);
+            std::atomic_ref(cache->Klass(slot)).store(recv->klass, std::memory_order_release);
         }
     }
     u64 r = vm.Interp().Invoke(*t, target, args, u32(n));
     // The call may have compiled the target meanwhile.
-    if (slot < 2 && cache->target[slot] == target)
-        std::atomic_ref(cache->entry[slot]).store(jit.Entry(target), std::memory_order_release);
+    if (slot < InlineCache::Slots && cache->Target(slot) == target)
+        std::atomic_ref(cache->Entry(slot)).store(jit.Entry(target), std::memory_order_release);
     return r;
 }
 
@@ -280,20 +316,6 @@ u64 HYield(VmThread* t) {
     return 0;
 }
 
-u64 HCas32(u64 addr, u64 expected, u64 value) {
-    u32 e = u32(expected);
-    return std::atomic_ref(*reinterpret_cast<u32*>(addr)).compare_exchange_strong(e, u32(value));
-}
-
-u64 HCas64(u64 addr, u64 expected, u64 value) {
-    return std::atomic_ref(*reinterpret_cast<u64*>(addr)).compare_exchange_strong(expected, value);
-}
-
-u64 HFence() {
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    return 0;
-}
-
 u64 HFRem32(u64 a, u64 b) {
     return std::bit_cast<u32>(std::fmod(std::bit_cast<f32>(u32(a)), std::bit_cast<f32>(u32(b))));
 }
@@ -327,7 +349,7 @@ template <typename F> i64 Fn(F* f) { return i64(reinterpret_cast<uintptr_t>(f));
 #define RIFT_JIT_HELPERS(X)                                                                                            \
     X(HThrow) X(HLinkError) X(HInitClass) X(HNew) X(HNewArray) X(HNewMulti) X(HAssignable) X(HArrayStoreCheck)         \
     X(HInvoke) X(HInvokeVirtual) X(HInvokeHandle) X(HResolveConstant) X(HMonitorEnter) X(HMonitorExit) X(HYield)       \
-    X(HTierUp) X(HProfileReceiver) X(HNative) X(HCas32) X(HCas64) X(HFence)                                           \
+    X(HTierUp) X(HProfileReceiver) X(HNative)                                           \
     X(HFRem32) X(HFRem64) X(HRound64) X(HRound32) X(HFma64) X(HFma32) X(HMemMove)                                     \
     X(KHashCode) X(KMismatch) X(KLatin1IndexOfChar) X(KLatin1IndexOf) X(KLatin1IndexOfAll) X(KLatin1Equals)            \
     X(KLatin1CompareTo) X(KUtf16IndexOfChar) X(KCountPositives) X(KInflate) X(KCompress) X(KUtf16IndexOf)              \
@@ -398,6 +420,8 @@ constexpr i64 OffFrameCode = offsetof(Frame, code);
 constexpr i64 OffFrameSlots = offsetof(Frame, slots);
 constexpr i64 OffFramePc = offsetof(Frame, pc);
 constexpr i64 OffKlass = offsetof(Object, klass);
+constexpr i64 OffFlags = offsetof(Object, flags);
+constexpr i64 OffThreadIndex = offsetof(VmThread, index);
 constexpr i64 OffLength = offsetof(Array, length);
 constexpr i64 OffInit = offsetof(RClass, init);
 constexpr i64 OffComponent = offsetof(RClass, component);
@@ -662,9 +686,31 @@ private:
     JitEntry* m_table;
     u32* m_counter; // first-tier code counts entries and loop iterations here
     u32 m_tierUp;
+    // Counting stops at the tier-up threshold: past it, threads running the same loop only read the counter, and
+    // its cache line stays shared.
+    // The lock word of a thin lock this thread holds once.
+    MV LockId() {
+        MV index = Ld(M::Mem::U32, Ty::I32, m_thread, OffThreadIndex);
+        return E(M::Op::Or, Ty::I32, {E(M::Op::Shl, Ty::I32, {index, K(OwnerShift, Ty::I32)}), K(i64(LockBit), Ty::I32)});
+    }
     void Count() {
         MV addr = K(Ptr(m_counter));
-        St(M::Mem::U32, addr, 0, E(M::Op::Add, Ty::I32, {Ld(M::Mem::U32, Ty::I32, addr, 0), K(1, Ty::I32)}));
+        MV n = Ld(M::Mem::U32, Ty::I32, addr, 0);
+        MB inc = NewBlock(), done = NewBlock();
+        Branch(Cmp(M::Cond::Below, n, K(i64(m_tierUp), Ty::I32)), inc, done);
+        m_cur = inc;
+        St(M::Mem::U32, addr, 0, E(M::Op::Add, Ty::I32, {n, K(1, Ty::I32)}));
+        F.Jump(m_cur, done);
+        m_cur = done;
+    }
+    // Profiles stop with the counter, for the same reason.
+    MB Profiling(MB done) {
+        if (!m_counter)
+            return done;
+        MB on = NewBlock();
+        Branch(Cmp(M::Cond::Below, Ld(M::Mem::U32, Ty::I32, K(Ptr(m_counter)), 0), K(i64(m_tierUp), Ty::I32)), on, done);
+        m_cur = on;
+        return on;
     }
     bool m_aot = false;
     std::string m_aotError;
@@ -1357,7 +1403,7 @@ bool Lowering::LowerValue(H::ValueId v) {
         Check("offset:" + FieldKey(x.Ptr<JField>()), off);
         St(StoreMem(opType(1)), op(0), off, op(1));
         if (x.Ptr<JField>()->IsVolatile())
-            Call(Fn(&HFence), Ty::I64, {});
+            E(M::Op::Fence, Ty::Void, {});
         return true;
     }
     case H::Op::GetStatic: {
@@ -1371,7 +1417,7 @@ bool Lowering::LowerValue(H::ValueId v) {
         u8* addr = m_vm.StaticAddress(x.Ptr<JField>());
         St(StoreMem(opType(0)), KS(addr, StaticSym(x.Ptr<JField>())), 0, op(0));
         if (x.Ptr<JField>()->IsVolatile())
-            Call(Fn(&HFence), Ty::I64, {});
+            E(M::Op::Fence, Ty::Void, {});
         return true;
     }
     case H::Op::ArrayLoad: {
@@ -1404,13 +1450,14 @@ bool Lowering::LowerValue(H::ValueId v) {
     case H::Op::RawStore:
         St(StoreMem(H::Type(x.aux & 0xff)), op(0), 0, op(2), op(1), 1);
         if (x.aux & Opt::RawFence)
-            Call(Fn(&HFence), Ty::I64, {});
+            E(M::Op::Fence, Ty::Void, {});
         return true;
     case H::Op::ProfileReceiver: {
         // The first two classes of the site are counted inline, the others by a call; a null receiver is not.
         auto* c = x.Ptr<SiteCache>();
         MV cache = K(Ptr(c));
         MB nonNull = NewBlock(), second = NewBlock(), slow = NewBlock(true), done = NewBlock();
+        Profiling(done);
         Branch(Cmp(M::Cond::Eq, op(0), K(0)), done, nonNull);
         m_cur = nonNull;
         MV k = Ld(M::Mem::U64, Ty::I64, op(0), OffKlass);
@@ -1444,8 +1491,8 @@ bool Lowering::LowerValue(H::ValueId v) {
         H::Type mt = H::Type(x.aux);
         bool wide = mt == H::Type::I64 || mt == H::Type::Ref;
         MV addr = E(M::Op::Add, Ty::I64, {op(0), op(1)});
-        r = E(M::Op::Trunc, Ty::I32,
-              {Call(wide ? Fn(&HCas64) : Fn(&HCas32), Ty::I64, {addr, To64(mt, op(2)), To64(mt, op(3))})});
+        MV old = E(M::Op::Cas, wide ? Ty::I64 : Ty::I32, {addr, op(2), op(3)});
+        r = Cmp(M::Cond::Eq, old, op(2));
         break;
     }
     case H::Op::VecLoad:
@@ -1756,14 +1803,37 @@ bool Lowering::LowerValue(H::ValueId v) {
         MV o = op(0);
         Guard(Cmp(M::Cond::Eq, o, K(0)), ThrowBlock(ThrowKind::Null, M::None, M::None, x.bci));
         SetSite(x.bci);
+        // Thin lock fast path: an unlocked word without a hash takes this thread's index in one CAS.
+        MV f = Ld(M::Mem::U32, Ty::I32, o, OffFlags);
+        MB fast = NewBlock(), slow = NewBlock(true), done = NewBlock();
+        Branch(Cmp(M::Cond::Eq, E(M::Op::And, Ty::I32, {f, K(i64(LockWordMask), Ty::I32)}), K(0, Ty::I32)), fast, slow);
+        m_cur = fast;
+        MV old = E(M::Op::Cas, Ty::I32, {E(M::Op::Add, Ty::I64, {o, K(OffFlags)}), f, E(M::Op::Or, Ty::I32, {f, LockId()})});
+        Branch(Cmp(M::Cond::Eq, old, f), done, slow);
+        m_cur = slow;
         Call(Fn(&HMonitorEnter), Ty::I64, {m_thread, o});
+        F.Jump(m_cur, done);
+        m_cur = done;
         return true;
     }
-    case H::Op::MonitorExit:
+    case H::Op::MonitorExit: {
+        MV o = op(0);
         SetSite(x.bci);
-        Call(Fn(&HMonitorExit), Ty::I64, {m_thread, op(0)});
+        // A thin lock this thread holds once goes back to unlocked in one CAS.
+        MV f = Ld(M::Mem::U32, Ty::I32, o, OffFlags);
+        MB fast = NewBlock(), slow = NewBlock(true), done = NewBlock();
+        Branch(Cmp(M::Cond::Eq, E(M::Op::And, Ty::I32, {f, K(i64(LockWordMask), Ty::I32)}), LockId()), fast, slow);
+        m_cur = fast;
+        MV old = E(M::Op::Cas, Ty::I32,
+                   {E(M::Op::Add, Ty::I64, {o, K(OffFlags)}), f, E(M::Op::And, Ty::I32, {f, K(i64(~LockWordMask), Ty::I32)})});
+        Branch(Cmp(M::Cond::Eq, old, f), done, slow);
+        m_cur = slow;
+        Call(Fn(&HMonitorExit), Ty::I64, {m_thread, o});
         CheckException();
+        F.Jump(m_cur, done);
+        m_cur = done;
         return true;
+    }
     default:
         m_error = std::format("unsupported HIR op {}", H::OpName(x.op));
         return false;

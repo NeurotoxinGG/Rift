@@ -66,13 +66,20 @@ std::string_view PrimitiveName(BasicType t) {
     }
 }
 
-bool IsAssignable(VmThread& t, RClass* from, RClass* to) { return from == to || t.vm->IsAssignable(from, to); }
+bool IsAssignable(VmThread& t, RClass* from, RClass* to) {
+    if (from == to)
+        return true;
+    Runtime::VmScope scope(t);
+    return t.vm->IsAssignable(from, to);
+}
 
 Array* NewPrimitiveArray(VmThread& t, BasicType type, i32 length) {
     Vm& vm = *t.vm;
-    RClass* c = type == BasicType::Byte   ? vm.wk.byteArray
-                : type == BasicType::Char ? vm.wk.charArray
-                                          : vm.ArrayClass(vm.PrimitiveClass(type));
+    RClass* c = type == BasicType::Byte ? vm.wk.byteArray : type == BasicType::Char ? vm.wk.charArray : nullptr;
+    if (!c) {
+        Runtime::VmScope scope(t);
+        c = vm.ArrayClass(vm.PrimitiveClass(type));
+    }
     return vm.NewArray(t, c, length);
 }
 
