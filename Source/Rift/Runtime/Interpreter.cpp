@@ -290,9 +290,9 @@ MethodCode* Interpreter::Compile(VmThread& t, JMethod* m) {
     auto* code = new MethodCode();
     code->method = m;
     code->slotCount = G.ValueCount();
-    code->refSlots.assign(code->slotCount, 0);
+    code->refSlotStore.assign(code->slotCount, 0);
     for (ValueId v = 0; v < G.ValueCount(); ++v)
-        code->refSlots[v] = G.V(v).type == Type::Ref;
+        code->refSlotStore[v] = G.V(v).type == Type::Ref;
     code->params.assign(G.B(G.Entry()).params.begin(), G.B(G.Entry()).params.end());
     std::vector<u32> blockStart(G.BlockCount(), NoIndex);
     std::vector<BlockId> edgeBlocks;
@@ -445,6 +445,7 @@ MethodCode* Interpreter::Compile(VmThread& t, JMethod* m) {
     }
     for (usize i = 0; i < code->edges.size(); ++i)
         code->edges[i].target = blockStart[edgeBlocks[i]];
+    code->Publish();
     return code;
 }
 
@@ -477,7 +478,7 @@ usize Interpreter::CodeBytes() const {
         if (c)
             n += sizeof(MethodCode) + c->insns.capacity() * sizeof(Insn) + c->operands.capacity() * 4 +
                  c->edges.capacity() * sizeof(EdgeInfo) + c->moves.capacity() * 4 + c->params.capacity() * 4 +
-                 c->refSlots.capacity() + c->caches.capacity() * 16 + c->switchKeys.capacity() * 4;
+                 c->refSlotStore.capacity() + c->caches.capacity() * 16 + c->switchKeys.capacity() * 4;
     return n;
 }
 

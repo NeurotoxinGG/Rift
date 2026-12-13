@@ -29,6 +29,7 @@ class Interpreter;
 class Natives;
 class Heap;
 struct MethodCode;
+struct FrameInfo;
 struct VmThread;
 
 enum class InitState : u8 { Linked, Initializing, Initialized, Erroneous };
@@ -95,7 +96,7 @@ struct RClass {
 
 struct Frame {
     Frame* parent;
-    MethodCode* code;
+    const FrameInfo* code;
     u64* slots;
     u32 pc;
 };

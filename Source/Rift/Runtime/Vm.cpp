@@ -1,4 +1,5 @@
 #include "Rift/Runtime/Vm.h"
+#include "Rift/Runtime/Jit.h"
 
 #include "Rift/Runtime/MemoryReport.h"
 #include "Rift/Runtime/VirtualMemory.h"
@@ -295,6 +296,9 @@ void Vm::BuildDispatch(RClass* rc) {
     }
     rc->vtableData = vtable.data();
     rc->vtableSize = u32(vtable.size());
+    // Compiled virtual calls go through the call slot of whatever the vtable holds, so each has one.
+    for (JMethod* m : vtable)
+        m_interp->GetJit().CallSlot(m);
 }
 
 void Vm::EnsureItable(RClass* k, RClass* iface) {
@@ -307,6 +311,8 @@ void Vm::EnsureItable(RClass* k, RClass* iface) {
     for (JMethod* im : iface->dyn->imethods) {
         JMethod* m = Dispatch(k, im);
         methods.push_back(m && !m->IsAbstract() ? m : nullptr);
+        if (methods.back())
+            m_interp->GetJit().CallSlot(methods.back());
     }
     d.itableMethods.push_back(std::move(methods));
     if (!d.itableStore.empty())
@@ -1195,7 +1201,7 @@ LONG WINAPI CrashFilter(EXCEPTION_POINTERS* info) {
             JMethod* m = f->code->method;
             std::fprintf(stderr, "  at %s.%s%s bci %u\n", std::string(vm.Sym().Str(m->owner->name)).c_str(),
                          std::string(vm.Sym().Str(m->name)).c_str(), std::string(vm.Sym().Str(m->desc)).c_str(),
-                         f->code->insns[f->pc].bci);
+                         f->code->siteBcis[f->pc]);
         }
     }
     std::fflush(stderr);

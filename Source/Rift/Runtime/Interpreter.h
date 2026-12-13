@@ -58,18 +58,36 @@ struct OsrPoint {
     std::vector<HIR::Type> types;
 };
 
-struct MethodCode {
-    JMethod* method;
+// What stack walks read from a frame: its method, which of its slots hold references, and the bytecode index of
+// each pc. Compiled methods keep no slots; a linked executable holds these as plain data.
+struct FrameInfo {
+    JMethod* method = nullptr;
+    u32 slotCount = 0;
+    u32 siteCount = 0;
+    const u8* refSlots = nullptr;
+    const u32* siteBcis = nullptr;
+};
+
+struct MethodCode : FrameInfo {
     std::vector<OsrPoint> osr;
     std::vector<Insn> insns;
     std::vector<u32> operands;
     std::vector<EdgeInfo> edges;
     std::vector<u32> moves;
     std::vector<u32> params;
-    std::vector<u8> refSlots;
+    std::vector<u8> refSlotStore;
     std::vector<SiteCache> caches;
     std::vector<i32> switchKeys;
-    u32 slotCount = 0;
+    std::vector<u32> bcis;
+    // Points the frame info at the vectors, once they are complete.
+    void Publish() {
+        bcis.resize(insns.size());
+        for (usize i = 0; i < insns.size(); ++i)
+            bcis[i] = insns[i].bci;
+        siteCount = u32(bcis.size());
+        siteBcis = bcis.data();
+        refSlots = refSlotStore.data();
+    }
 };
 
 class Jit;

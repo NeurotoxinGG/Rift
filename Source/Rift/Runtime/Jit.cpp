@@ -625,6 +625,7 @@ private:
     MV m_thread = M::None, m_frame = M::None, m_argArea = M::None;
     MV m_pollAddr = M::None; // the lock's waiter count, which loops poll; defined once so it can stay in a register
     MV m_bump = M::None;     // the heap's bump state, for functions that allocate
+    std::unordered_map<u64, MB> m_throwers; // the throwing block by kind and exit
     bool m_leaf = false;
     std::string m_error;
 };
@@ -780,12 +781,36 @@ void Lowering::CheckException() {
     m_cur = cont;
 }
 
+// A site's throw block only passes its site and operands on to the one block per kind and exit that throws, which
+// also gives a leaf its frame.
 M::BlockId Lowering::ThrowBlock(ThrowKind kind, MV a, MV b, u32 bci) {
     MB saved = m_cur;
+    MB exit = ExitTarget();
+    u64 key = u64(kind) << 32 | exit;
+    auto it = m_throwers.find(key);
+    if (it == m_throwers.end()) {
+        MB shared = m_cur = NewBlock(true);
+        MV pc = F.AddParam(shared, Ty::I32);
+        MV pa = F.AddParam(shared, Ty::I64);
+        MV pb = F.AddParam(shared, Ty::I64);
+        if (m_leaf)
+            PushFrame();
+        St(M::Mem::U32, m_frame, OffFramePc, pc);
+        Call(Fn(&HThrow), Ty::I64, {m_thread, K(i64(kind)), pa, pb});
+        F.Jump(m_cur, exit);
+        it = m_throwers.emplace(key, shared).first;
+    }
+    Insn in{};
+    in.bci = bci;
+    m_frameCode.insns.push_back(in);
     MB tb = m_cur = NewBlock(true);
-    SetSite(bci);
-    Call(Fn(&HThrow), Ty::I64, {m_thread, K(i64(kind)), a == M::None ? K(0) : a, b == M::None ? K(0) : b});
-    F.Jump(m_cur, ExitTarget());
+    auto wide = [&](MV x) {
+        if (x == M::None)
+            return K(0);
+        return F.I(x).ty == Ty::I32 ? E(M::Op::ZExt32, Ty::I64, {x}) : x;
+    };
+    MV wa = wide(a), wb = wide(b);
+    F.Jump(m_cur, it->second, {K(i64(m_frameCode.insns.size() - 1), Ty::I32), wa, wb});
     m_cur = saved;
     return tb;
 }
@@ -1461,20 +1486,29 @@ bool Lowering::LowerValue(H::ValueId v) {
         }
         if (vslot != Vm::NoSlot || islot != Vm::NoSlot) {
             // Megamorphic dispatch through the receiver's vtable or itable, then the compiled-entry table.
-            InlineCache* cache = &m_caches.emplace_back();
             MV recv = Get(G.Operand(v, 0));
-            MB join = NewBlock(), check = NewBlock(), found = NewBlock(), have = NewBlock(), fast = NewBlock();
-            MB slow = NewBlock(true);
+            MB join = NewBlock(), check = NewBlock();
             res = F.AddParam(join, Ty::I64);
-            MV target = F.AddParam(found, Ty::I64);
-            Branch(Cmp(M::Cond::Eq, recv, K(0)), slow, check);
+            // Every method a vtable or itable holds has a call slot, so a found target is always callable: only a
+            // null receiver or an itable without the interface leaves the fast path.
+            Branch(Cmp(M::Cond::Eq, recv, K(0)), ThrowBlock(ThrowKind::Null, M::None, M::None, x.bci), check);
             m_cur = check;
             MV k = Ld(M::Mem::U64, Ty::I64, recv, OffKlass);
+            MV calls = KS(m_vm.Interp().GetJit().Calls(), "vm:jit.calls");
+            auto callTarget = [&](MV target) {
+                MV id = E(M::Op::ZExt32, Ty::I64, {Ld(M::Mem::U32, Ty::I32, target, OffMethodId)});
+                MV e = Ld(M::Mem::U64, Ty::I64, calls, 0, id, 8);
+                F.Jump(m_cur, join, {F.EmitN(m_cur, M::Op::CallInd, Ty::I64, EntryArgs(e, v))});
+            };
             if (vslot != Vm::NoSlot) {
                 Check("vslot:" + MethodKey(m), vslot);
                 MV vt = Ld(M::Mem::U64, Ty::I64, k, OffVtable);
-                F.Jump(m_cur, found, {Ld(M::Mem::U64, Ty::I64, vt, i64(vslot) * 8)});
+                callTarget(Ld(M::Mem::U64, Ty::I64, vt, i64(vslot) * 8));
+                m_cur = join;
             } else {
+                InlineCache* cache = &m_caches.emplace_back();
+                MB found = NewBlock(), have = NewBlock(), slow = NewBlock(true);
+                MV target = F.AddParam(found, Ty::I64);
                 Check("islot:" + MethodKey(m), islot);
                 MB head = NewBlock(), hit = NewBlock(), miss = NewBlock(), next = NewBlock();
                 MV first = Ld(M::Mem::U64, Ty::I64, k, OffItable);
@@ -1490,21 +1524,17 @@ bool Lowering::LowerValue(H::ValueId v) {
                 m_cur = hit;
                 MV methods = Ld(M::Mem::U64, Ty::I64, p, offsetof(RClass::ItableEntry, methods));
                 F.Jump(m_cur, found, {Ld(M::Mem::U64, Ty::I64, methods, i64(islot) * 8)});
+                // An abstract target is null: the slow path throws.
+                m_cur = found;
+                Branch(Cmp(M::Cond::Eq, target, K(0)), slow, have);
+                m_cur = have;
+                callTarget(target);
+                m_cur = slow;
+                MV c = KS(cache, std::format("self:cache:{}", m_cacheCount++));
+                MV area = StoreArgs(v, 0);
+                F.Jump(m_cur, join, {Call(Fn(&HInvokeVirtual), Ty::I64, {m_thread, KMethod(m), area, n, c})});
+                m_cur = join;
             }
-            m_cur = found;
-            Branch(Cmp(M::Cond::Eq, target, K(0)), slow, have);
-            m_cur = have;
-            MV id = E(M::Op::ZExt32, Ty::I64, {Ld(M::Mem::U32, Ty::I32, target, OffMethodId)});
-            MV slotAddr = E(M::Op::Add, Ty::I64, {KS(m_table, "vm:jit.table"), E(M::Op::Shl, Ty::I64, {id, K(3)})});
-            MV e = Ld(M::Mem::U64, Ty::I64, slotAddr, 0);
-            Branch(Cmp(M::Cond::Eq, e, K(0)), slow, fast);
-            m_cur = fast;
-            F.Jump(m_cur, join, {F.EmitN(m_cur, M::Op::CallInd, Ty::I64, EntryArgs(e, v))});
-            m_cur = slow;
-            MV c = KS(cache, std::format("self:cache:{}", m_cacheCount++));
-            MV area = StoreArgs(v, 0);
-            F.Jump(m_cur, join, {Call(Fn(&HInvokeVirtual), Ty::I64, {m_thread, KMethod(m), area, n, c})});
-            m_cur = join;
         } else if (x.op == H::Op::InvokeVirtual || x.op == H::Op::InvokeInterface) {
             InlineCache* cache = &m_caches.emplace_back();
             MV recv = Get(G.Operand(v, 0));
@@ -2422,7 +2452,9 @@ JitEntry Jit::CompileTier(VmThread& t, JMethod* m, bool quick, const H::BuildOpt
     f.name = name;
     Lowering lower(m_vm, t, *g, f, *frameCode, caches, m_table, false, quick ? &m_counters[m->id] : nullptr,
                    m_options.tierUp);
-    if (!lower.Run(err)) {
+    bool lowered = lower.Run(err);
+    frameCode->Publish();
+    if (!lowered) {
         if (m_options.trace)
             std::fprintf(stderr, "[jit] skip %s: %s\n", name.c_str(), err.c_str());
         delete frameCode;
@@ -2580,6 +2612,7 @@ bool Jit::Resolve(VmThread& t, std::string_view sym, MethodCode* frame, u64& out
                         : name == "heap.bump" ? m_vm.GetHeap().BumpState()
                         : name == "lock.waiters" ? static_cast<const void*>(m_vm.Lock().WaitersCounter())
                         : name == "jit.table" ? static_cast<const void*>(m_table)
+                        : name == "jit.calls" ? static_cast<const void*>(m_calls)
                                                  : nullptr;
         return p ? (out = u64(Ptr(p)), true) : fail();
     }
@@ -2674,6 +2707,7 @@ bool Jit::Install(VmThread& t, const ImageMethod& im, std::string& err) {
         in.bci = bci;
         frame->insns.push_back(in);
     }
+    frame->Publish();
     std::vector<u64> values(im.symbols.size());
     for (usize i = 0; i < im.symbols.size(); ++i)
         if (!Resolve(t, im.symbols[i], frame, values[i], err)) {

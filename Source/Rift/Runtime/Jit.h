@@ -64,6 +64,7 @@ public:
     // The slot compiled code calls m through: its entry once compiled, before that a stub that runs it through the
     // interpreter, which compiles or installs it in turn. Call sites need neither a test nor a slow path.
     JitEntry* CallSlot(JMethod* m);
+    JitEntry* Calls() const { return m_calls; }
 
     // Ahead-of-time compilation: code with relocations instead of addresses, and installing it in a later run.
     bool CompileForImage(VmThread& t, JMethod* m, ImageMethod& out, std::string& err);
