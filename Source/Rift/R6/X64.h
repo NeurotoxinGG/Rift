@@ -73,10 +73,12 @@ public:
     void AluRI(Alu op, bool w64, Gpr dst, i32 imm);
     void AluRM(Alu op, bool w64, Gpr dst, Mem m);
     void AluMI(Alu op, u8 size, Mem m, i32 imm);
+    void AluMR(Alu op, bool w64, Mem m, Gpr src);
     void TestRR(bool w64, Gpr a, Gpr b);
     void TestRI(bool w64, Gpr a, i32 imm);
     void TestMI8(Mem m, u8 imm);
     void ImulRR(bool w64, Gpr dst, Gpr src);
+    void ImulRM(bool w64, Gpr dst, Mem m);
     void ImulRRI(bool w64, Gpr dst, Gpr src, i32 imm);
     void Idiv(bool w64, Gpr src);
     void Div(bool w64, Gpr src);   // unsigned rdx:rax / src
