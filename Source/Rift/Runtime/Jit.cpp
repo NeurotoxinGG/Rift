@@ -183,26 +183,44 @@ u64 HStubInvoke(VmThread* t, u64 a0, u64 a1, u64 a2, const u64* rest, JMethod* m
 
 // A call-site cache. Compiled code compares the receiver class with the first two classes and calls the matching
 // entry when its target is compiled; everything else goes through HInvokeVirtual, which looks through all slots
-// without the lock and fills each slot once under it: a class never changes its slot's target.
-constexpr u32 CacheSlots = 8;
+// without the lock and fills each slot once under it: a class never changes its slot's target. Sites that see more
+// classes get six more slots, allocated when needed and never freed.
+struct CacheSlots {
+    RClass* klass[6] = {};
+    JitEntry entry[6] = {};
+    JMethod* target[6] = {};
+};
+
 struct InlineCache {
-    RClass* klass[CacheSlots] = {};
-    JitEntry entry[CacheSlots] = {};
-    JMethod* target[CacheSlots] = {};
+    RClass* klass[2] = {};
+    JitEntry entry[2] = {};
+    JMethod* target[2] = {};
     u32 next = 0;
+    CacheSlots* more = nullptr;
+
+    static constexpr u32 Slots = 8;
+    RClass*& Klass(u32 i) { return i < 2 ? klass[i] : more->klass[i - 2]; }
+    JitEntry& Entry(u32 i) { return i < 2 ? entry[i] : more->entry[i - 2]; }
+    JMethod*& Target(u32 i) { return i < 2 ? target[i] : more->target[i - 2]; }
+    // Slots filled so far, as threads without the lock may read them.
+    u32 Filled() {
+        return std::atomic_ref(klass[1]).load(std::memory_order_acquire) && std::atomic_ref(more).load(std::memory_order_acquire)
+                   ? Slots
+                   : 2;
+    }
 };
 
 u64 HInvokeVirtual(VmThread* t, JMethod* m, const u64* args, u64 n, InlineCache* cache) {
     auto* recv = reinterpret_cast<Object*>(args[0]);
     if (recv) {
-        for (u32 i = 0; i < CacheSlots; ++i) {
-            RClass* k = std::atomic_ref(cache->klass[i]).load(std::memory_order_acquire);
+        for (u32 i = 0, filled = cache->Filled(); i < filled; ++i) {
+            RClass* k = std::atomic_ref(cache->Klass(i)).load(std::memory_order_acquire);
             if (k != recv->klass) {
                 if (!k)
                     break;
                 continue;
             }
-            if (JitEntry e = std::atomic_ref(cache->entry[i]).load(std::memory_order_acquire))
+            if (JitEntry e = std::atomic_ref(cache->Entry(i)).load(std::memory_order_acquire))
                 return e(t, args[0], n > 1 ? args[1] : 0, n > 2 ? args[2] : 0, args + 3);
             break;
         }
@@ -217,13 +235,13 @@ u64 HInvokeVirtual(VmThread* t, JMethod* m, const u64* args, u64 n, InlineCache*
     if (vm.ISlot(m) != Vm::NoSlot)
         vm.EnsureItable(recv->klass, vm.Class(m->owner));
     u32 slot = 0;
-    while (slot < CacheSlots && cache->klass[slot] && cache->klass[slot] != recv->klass)
+    while (slot < cache->next && cache->Klass(slot) != recv->klass)
         ++slot;
-    if (slot < CacheSlots && !cache->klass[slot])
-        slot = CacheSlots;
+    if (slot == cache->next)
+        slot = InlineCache::Slots;
     JMethod* target;
-    if (slot < CacheSlots) {
-        target = cache->target[slot];
+    if (slot < InlineCache::Slots) {
+        target = cache->Target(slot);
     } else {
         target = vm.Dispatch(recv->klass, m);
         if (!target) {
@@ -231,17 +249,19 @@ u64 HInvokeVirtual(VmThread* t, JMethod* m, const u64* args, u64 n, InlineCache*
                      std::format("{}.{}", recv->klass->Name(), vm.Sym().Str(m->name)));
             return 0;
         }
-        if (cache->next < CacheSlots) {
+        if (cache->next < InlineCache::Slots) {
+            if (cache->next == 2)
+                std::atomic_ref(cache->more).store(new CacheSlots(), std::memory_order_release);
             slot = cache->next++;
-            cache->target[slot] = target;
-            std::atomic_ref(cache->entry[slot]).store(jit.Entry(target), std::memory_order_release);
-            std::atomic_ref(cache->klass[slot]).store(recv->klass, std::memory_order_release);
+            cache->Target(slot) = target;
+            std::atomic_ref(cache->Entry(slot)).store(jit.Entry(target), std::memory_order_release);
+            std::atomic_ref(cache->Klass(slot)).store(recv->klass, std::memory_order_release);
         }
     }
     u64 r = vm.Interp().Invoke(*t, target, args, u32(n));
     // The call may have compiled the target meanwhile.
-    if (slot < CacheSlots && cache->target[slot] == target)
-        std::atomic_ref(cache->entry[slot]).store(jit.Entry(target), std::memory_order_release);
+    if (slot < InlineCache::Slots && cache->Target(slot) == target)
+        std::atomic_ref(cache->Entry(slot)).store(jit.Entry(target), std::memory_order_release);
     return r;
 }
 
