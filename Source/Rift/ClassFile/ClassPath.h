@@ -3,6 +3,7 @@
 #include "Rift/Archive/JImage.h"
 #include "Rift/Archive/ZipArchive.h"
 #include "Rift/ClassFile/ClassFileParser.h"
+#include "Rift/ClassFile/FrozenClasses.h"
 #include "Rift/Support/Arena.h"
 
 #include <functional>
@@ -44,6 +45,11 @@ public:
     usize ArenaBytes() const { return m_arena.BytesAllocated(); }
     usize RawBytes() const { return m_rawBytes; }
     bool IsLibraryClass(Symbol name) const { return m_libraryClasses.contains(name.id); }
+    // Classes come from the table before any other source; it must outlive the class path.
+    void SetFrozen(const FrozenClasses* frozen) { m_frozen = frozen; }
+    // Classes read from files, and from the table.
+    u32 ParsedCount() const { return m_parsed; }
+    u32 FrozenCount() const { return m_fromTable; }
 
 private:
     const u8* Store(std::vector<u8>& bytes);
@@ -63,6 +69,9 @@ private:
     std::unordered_map<u32, const ClassFile*> m_loaded;
     std::string m_lastError;
     std::unordered_set<u32> m_libraryClasses;
+    const FrozenClasses* m_frozen = nullptr;
+    u32 m_parsed = 0;
+    u32 m_fromTable = 0;
 };
 
 } // namespace Rift

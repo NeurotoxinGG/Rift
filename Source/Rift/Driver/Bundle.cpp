@@ -293,7 +293,7 @@ bool WriteExecutable(const std::string& path, std::span<const u8> payload, std::
 }
 
 bool WriteLinkedExecutable(const std::string& path, Link::Linker& linker, std::span<const u8> payload,
-                           std::string& error) {
+                           std::span<const u8> classes, std::string& error) {
 #ifdef _WIN32
     std::ifstream in(RuntimeBase(), std::ios::binary);
     std::vector<u8> exe((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -309,6 +309,10 @@ bool WriteLinkedExecutable(const std::string& path, Link::Linker& linker, std::s
     sections[1].zeroTail = linker.slotCount * 8;
     sections[2].name = ".rift";
     sections[2].bytes.assign(payload.begin(), payload.end());
+    if (!classes.empty()) {
+        sections.emplace_back().name = ".rcls";
+        sections.back().bytes.assign(classes.begin(), classes.end());
+    }
     if (!pe.Plan(sections, error))
         return false;
     linker.text = std::move(sections[0].bytes);
@@ -316,7 +320,7 @@ bool WriteLinkedExecutable(const std::string& path, Link::Linker& linker, std::s
     sections[0].bytes = std::move(linker.text);
     return pe.Write(path, sections, error);
 #else
-    (void)path, (void)linker, (void)payload;
+    (void)path, (void)linker, (void)payload, (void)classes;
     error = "executables are only written on Windows";
     return false;
 #endif
@@ -353,6 +357,15 @@ int RunBundle(std::span<const u8> payload, int argc, char** argv) {
     }
     SymbolTable symbols;
     ClassPath cp(symbols);
+    // Classes load from the executable's class table; the bundled class files remain for resources and for
+    // anything the table lacks.
+    FrozenClasses frozen;
+    if (std::span<const u8> table = EmbeddedSection(".rcls"); !table.empty() && !std::getenv("RIFT_NO_CLASS_TABLE")) {
+        if (frozen.Open(table, symbols))
+            cp.SetFrozen(&frozen);
+        else
+            std::fprintf(stderr, "warning: unusable class table; loading class files\n");
+    }
     // The class library classes come with the executable; an installed JDK only supplies what the build never
     // saw, such as classes named by reflection alone.
     bool bundledLibrary = std::any_of(b.jarViews.begin(), b.jarViews.end(),

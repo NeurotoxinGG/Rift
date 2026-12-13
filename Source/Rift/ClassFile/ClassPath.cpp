@@ -146,6 +146,16 @@ const ClassFile* ClassPath::Define(std::vector<u8> bytes, std::string& error) {
 const ClassFile* ClassPath::Load(Symbol name) {
     if (auto it = m_loaded.find(name.id); it != m_loaded.end())
         return it->second;
+    if (m_frozen) {
+        bool library = false;
+        if (const ClassFile* cf = m_frozen->Load(name, m_arena, library)) {
+            if (library)
+                m_libraryClasses.insert(name.id);
+            ++m_fromTable;
+            m_loaded.emplace(name.id, cf);
+            return cf;
+        }
+    }
     std::string file(m_symbols.Str(name));
     file += ".class";
     std::vector<u8> bytes;
@@ -156,6 +166,7 @@ const ClassFile* ClassPath::Load(Symbol name) {
     const ClassFile* cf = nullptr;
     m_lastError.clear();
     if (found) {
+        ++m_parsed;
         const u8* stored = Store(bytes);
         ClassFileError err;
         cf = m_parser.Parse({stored, bytes.size()}, err);

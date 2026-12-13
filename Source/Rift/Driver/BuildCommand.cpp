@@ -6,7 +6,9 @@
 #include "Rift/Cli/Diagnostics.h"
 #include "Rift/Cli/Progress.h"
 #include "Rift/ClassFile/ClassPath.h"
+#include "Rift/Archive/ZipArchive.h"
 #include "Rift/ClassFile/ClassStripper.h"
+#include "Rift/ClassFile/FrozenClasses.h"
 #include "Rift/ClassFile/Descriptor.h"
 #include "Rift/ClassFile/Opcodes.h"
 #include "Rift/Driver/Bundle.h"
@@ -872,7 +874,12 @@ int Build(const Args& args) {
             }
             if (std::getenv("RIFT_IMAGE_STATS"))
                 std::fprintf(stderr, "library: %zu classes\n", library.size());
-            b.jars.push_back({LibraryJarName, JarOf(library)});
+            // Library classes travel only in the class table; the jar keeps their packages' resources.
+            std::vector<std::pair<std::string, std::vector<u8>>> libraryClasses, libraryResources;
+            for (auto& entry : library)
+                (entry.first.ends_with(".class") ? libraryClasses : libraryResources).push_back(std::move(entry));
+            library.clear();
+            b.jars.push_back({LibraryJarName, JarOf(libraryResources)});
             // The boot module graph holds only the bundled modules, so the library never looks for the rest.
             std::string limit;
             for (const std::string& m : usedModules)
@@ -906,8 +913,9 @@ int Build(const Args& args) {
                         version = head[1];
                 }
                 std::unordered_set<std::string> bundled, modules;
-                for (const auto& [file, bytes] : library)
-                    bundled.insert(file);
+                for (const auto* files : {&libraryClasses, &libraryResources})
+                    for (const auto& [file, bytes] : *files)
+                        bundled.insert(file);
                 std::vector<std::pair<std::string, std::string>> moduleFiles;
                 cp.ForEachLibraryModuleFile([&](std::string_view path, std::string_view module) {
                     if (bundled.contains(std::string(path)))
@@ -929,6 +937,28 @@ int Build(const Args& args) {
                 files.emplace_back("lib/modules", std::move(image));
                 b.jars.push_back({HomeJarName, JarOf(files)});
             }
+            // Every bundled class, parsed now and written as a table the executable loads classes from in place.
+            ClassFreezer freezer;
+            for (const auto& [name, data] : b.jars) {
+                if (name == HomeJarName)
+                    continue;
+                ZipArchive zip;
+                if (!zip.OpenMemory(data))
+                    continue;
+                for (const ZipEntry& e : zip.Entries()) {
+                    if (!e.name.ends_with(".class") || e.name.starts_with("META-INF/") ||
+                        e.name.ends_with("module-info.class"))
+                        continue;
+                    std::vector<u8> bytes;
+                    if (zip.Extract(e, bytes))
+                        freezer.Add(std::move(bytes), name == LibraryJarName);
+                }
+            }
+            for (auto& [file, bytes] : libraryClasses)
+                freezer.Add(std::move(bytes), true);
+            std::vector<u8> classTable = freezer.Finish();
+            if (std::getenv("RIFT_IMAGE_STATS"))
+                std::fprintf(stderr, "class table: %u classes, %zu KiB\n", freezer.Count(), classTable.size() >> 10);
             Link::Linker linker;
             std::string why;
             if (!linker.Layout(image, why)) {
@@ -947,7 +977,7 @@ int Build(const Args& args) {
             std::vector<u8> text;
             if (dumpHeap)
                 text = linker.text;
-            if (!WriteLinkedExecutable(output, linker, bytes, why)) {
+            if (!WriteLinkedExecutable(output, linker, bytes, classTable, why)) {
                 Diagnostics::Get().Error(why);
                 return 1;
             }
@@ -965,7 +995,7 @@ int Build(const Args& args) {
                     std::filesystem::remove(heapPath);
                     bytes = b.Serialize();
                     linker.text = std::move(text);
-                    if (!WriteLinkedExecutable(output, linker, bytes, why)) {
+                    if (!WriteLinkedExecutable(output, linker, bytes, classTable, why)) {
                         Diagnostics::Get().Error(why);
                         return 1;
                     }

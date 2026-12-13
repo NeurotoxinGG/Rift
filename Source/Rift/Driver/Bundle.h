@@ -42,8 +42,9 @@ constexpr const char* HomeJarName = "rift-home.jar";
 // Writes a copy of the running executable with payload as an added .rift section.
 bool WriteExecutable(const std::string& path, std::span<const u8> payload, std::string& error);
 // Writes the runtime with the linker's code and address table as sections of their own, and payload.
+// classes is a frozen class table (see FrozenClasses), its own section so it is read in place.
 bool WriteLinkedExecutable(const std::string& path, Link::Linker& linker, std::span<const u8> payload,
-                           std::string& error);
+                           std::span<const u8> classes, std::string& error);
 // The .rift section of the running executable, or empty.
 std::span<const u8> EmbeddedPayload();
 // A section of the running executable, by name.
