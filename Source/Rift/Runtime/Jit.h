@@ -21,7 +21,7 @@ namespace Rift::Runtime {
 
 struct JitOptions {
     bool enabled = true;
-    u32 threshold = 1000;
+    u32 threshold = 8000;
     u32 limit = ~0u;          // compile at most this many methods
     std::string only;          // compile only methods whose name contains this
     std::string dump;          // print the MIR of methods whose name contains this
@@ -33,7 +33,7 @@ struct JitOptions {
     // Two tiers: hot methods compile first with shallow inlining, and those that keep running (tierUp entries and
     // loop iterations) compile again with full inlining. Off, everything compiles once with full inlining.
     bool tiered = true;
-    u32 tierUp = 10000;
+    u32 tierUp = 5000;
 };
 
 // Compiles hot methods from their optimized HIR through MIR and R6 into executable memory.
