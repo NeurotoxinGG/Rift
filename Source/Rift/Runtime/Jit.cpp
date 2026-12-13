@@ -802,14 +802,11 @@ M::ValueId Lowering::Allocate(MV bytes, RClass* klass, MV length, const std::fun
     MV newTop = E(M::Op::Add, Ty::I64, {top, bytes});
     Branch(Cmp(M::Cond::Above, newTop, Ld(M::Mem::U64, Ty::I64, KS(h.end, "vm:heap.end"), 0)), slowB, fits);
     m_cur = fits;
-    MV used = E(M::Op::Add, Ty::I64, {Ld(M::Mem::U64, Ty::I64, KS(h.used, "vm:heap.used"), 0), bytes});
-    Branch(Cmp(M::Cond::AboveEq, used, Ld(M::Mem::U64, Ty::I64, KS(h.nextCollection, "vm:heap.next"), 0)), slowB, fast);
+    F.Jump(m_cur, fast);
     m_cur = fast;
     St(M::Mem::U64, KS(h.top, "vm:heap.top"), 0, newTop);
-    St(M::Mem::U64, KS(h.used, "vm:heap.used"), 0, used);
-    MV chunk = Ld(M::Mem::U64, Ty::I64, KS(h.current, "vm:heap.current"), 0);
-    MV base = Ld(M::Mem::U64, Ty::I64, chunk, Heap::ChunkBaseOffset);
-    MV starts = Ld(M::Mem::U64, Ty::I64, chunk, Heap::ChunkStartsOffset);
+    MV base = Ld(M::Mem::U64, Ty::I64, KS(h.base, "vm:heap.base"), 0);
+    MV starts = Ld(M::Mem::U64, Ty::I64, KS(h.starts, "vm:heap.starts"), 0);
     MV bit = E(M::Op::Shr, Ty::I64, {E(M::Op::Sub, Ty::I64, {top, base}), K(3)});
     MV word = E(M::Op::Shr, Ty::I64, {bit, K(6)});
     MV mask = E(M::Op::Shl, Ty::I64, {K(1), bit});
@@ -2439,9 +2436,8 @@ bool Jit::Resolve(VmThread& t, std::string_view sym, MethodCode* frame, u64& out
         Heap::InlineState h = m_vm.GetHeap().Inline();
         const void* p = name == "heap.top" ? static_cast<const void*>(h.top)
                         : name == "heap.end" ? static_cast<const void*>(h.end)
-                        : name == "heap.used" ? static_cast<const void*>(h.used)
-                        : name == "heap.next" ? static_cast<const void*>(h.nextCollection)
-                        : name == "heap.current" ? static_cast<const void*>(h.current)
+                        : name == "heap.base" ? static_cast<const void*>(h.base)
+                        : name == "heap.starts" ? static_cast<const void*>(h.starts)
                         : name == "lock.waiters" ? static_cast<const void*>(m_vm.Lock().WaitersCounter())
                         : name == "jit.table" ? static_cast<const void*>(m_table)
                                                  : nullptr;

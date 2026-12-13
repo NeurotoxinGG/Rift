@@ -3,6 +3,7 @@
 #include "Rift/Runtime/GcWorkers.h"
 #include "Rift/Runtime/Object.h"
 
+#include <algorithm>
 #include <memory>
 #include <span>
 #include <functional>
@@ -36,26 +37,22 @@ public:
     static constexpr usize RegionSize = usize(1) << RegionShift;
 
     // Addresses of the nursery bump-allocation state, for compiled code that allocates inline. Memory between top
-    // and end is zeroed; an allocation must stay below the next collection, set its start bit and add to used.
+    // and end is zeroed and within the budget before the next collection; an allocation only moves top and sets its
+    // start bit, bit (p - base) / 8 of the bitmap at starts.
     struct InlineState {
         u8** top;
         u8** end;
-        usize* used;
-        const usize* nextCollection;
-        void** current; // Region*: base pointer at ChunkBaseOffset, start bitmap pointer at ChunkStartsOffset
+        u8* const* base;
+        u64* const* starts;
     };
-    static constexpr usize ChunkBaseOffset = 0;
-    static constexpr usize ChunkStartsOffset = 8;
-    InlineState Inline() {
-        return {&m_top, &m_end, &m_used, &m_nextCollection, reinterpret_cast<void**>(&m_current)};
-    }
+    InlineState Inline() { return {&m_top, &m_end, &m_base, &m_starts}; }
 
     explicit Heap(Vm& vm);
     ~Heap();
 
     void* Allocate(usize bytes);
     void* AllocateTenured(usize bytes);
-    usize Used() const { return m_used + m_oldUsed; }
+    usize Used() const { return m_used + usize(m_top - m_accounted) + m_oldUsed; }
     usize Committed() const { return m_committed; }
     usize Limit() const { return m_limit; }
     void Collect();
@@ -185,9 +182,19 @@ private:
 
     Region* m_current = nullptr;
     u8* m_top = nullptr;
-    u8* m_end = nullptr;
+    u8* m_end = nullptr;     // the zeroed frontier or the collection budget, whichever comes first
+    u8* m_zeroed = nullptr;  // memory from top to here is zeroed
+    u8* m_accounted = nullptr; // used counts the bump allocations below this
     u8* m_youngLimit = nullptr;
     usize m_used = 0;
+    void SyncUsed() {
+        m_used += usize(m_top - m_accounted);
+        m_accounted = m_top;
+    }
+    void CapEnd() {
+        usize budget = m_nextCollection > m_used ? m_nextCollection - m_used : 0;
+        m_end = std::max(m_top, usize(m_zeroed - m_top) < budget ? m_zeroed : m_top + budget);
+    }
     usize m_nextCollection = 0;
     usize m_nursery = 0;
     // The nursery grows while scavenges take a large share of the time and shrinks back when they are cheap.

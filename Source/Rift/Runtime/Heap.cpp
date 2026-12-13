@@ -244,14 +244,16 @@ bool Heap::IsObject(const void* p) const {
 
 // Eden is the holes left in nursery regions by tenured objects, then fresh regions.
 bool Heap::RefillYoung(usize bytes) {
+    SyncUsed();
     for (; m_holedCursor < m_holed.size(); ++m_holedCursor) {
         Region& r = m_regions[m_holed[m_holedCursor]];
         while (r.kind == Kind::Young && r.nextFree < r.free.size()) {
             Range g = r.free[r.nextFree++];
             if (usize(g.end - g.begin) >= bytes) {
                 m_current = &r;
-                m_top = m_end = g.begin;
+                m_top = m_zeroed = m_accounted = g.begin;
                 m_youngLimit = g.end;
+                CapEnd();
                 return true;
             }
         }
@@ -261,10 +263,11 @@ bool Heap::RefillYoung(usize bytes) {
         return false;
     m_young.push_back(u32(r - m_regions.data()));
     m_current = r;
-    m_top = r->base;
+    m_top = m_accounted = r->base;
     m_youngLimit = r->base + RegionSize;
-    m_end = r->zeroed ? m_youngLimit : m_top;
+    m_zeroed = r->zeroed ? m_youngLimit : m_top;
     r->zeroed = false;
+    CapEnd();
     return true;
 }
 
@@ -328,13 +331,15 @@ u8* Heap::PromotionLab(ScavengeWorker& w, usize bytes) {
 }
 
 void Heap::ExtendYoung(usize bytes) {
-    u8* end = std::min(m_youngLimit, std::max(m_top + bytes, m_end + ZeroChunk));
-    std::memset(m_end, 0, usize(end - m_end));
-    m_end = end;
+    u8* end = std::min(m_youngLimit, std::max(m_top + bytes, m_zeroed + ZeroChunk));
+    std::memset(m_zeroed, 0, usize(end - m_zeroed));
+    m_zeroed = end;
+    CapEnd();
 }
 
 void* Heap::Allocate(usize bytes) {
     bytes = (bytes + 7) & ~usize(7);
+    SyncUsed();
     if (m_permanentDepth && bytes < LargeObjectSize)
         return AllocatePermanent(bytes);
     if (bytes >= LargeObjectSize) {
@@ -359,7 +364,7 @@ void* Heap::Allocate(usize bytes) {
                 return nullptr;
         }
     }
-    if (usize(m_end - m_top) < bytes) {
+    if (usize(m_zeroed - m_top) < bytes) {
         usize left = m_current ? usize(m_youngLimit - m_top) : 0;
         if (left >= bytes)
             ExtendYoung(bytes);
@@ -367,13 +372,14 @@ void* Heap::Allocate(usize bytes) {
             return AllocateOld(bytes, true);
         else if (!RefillYoung(bytes))
             return nullptr;
-        if (usize(m_end - m_top) < bytes)
+        if (usize(m_zeroed - m_top) < bytes)
             ExtendYoung(bytes);
     }
     u8* p = m_top;
     m_top += bytes;
     SetStart(p);
-    m_used += bytes;
+    SyncUsed();
+    CapEnd();
     return p;
 }
 
@@ -487,6 +493,7 @@ void* Heap::AllocateLarge(usize bytes, bool young) {
     if (young) {
         m_youngLarge.push_back(first);
         m_used += usize(span) << RegionShift;
+        CapEnd();
     } else {
         m_oldUsed += usize(span) << RegionShift;
     }
@@ -776,6 +783,7 @@ void Heap::Scavenge(bool promoteAll) {
     ++m_youngCollections;
     m_promoted = m_survived = 0;
     m_promoteAll = promoteAll;
+    SyncUsed();
     usize nursery = m_used;
     std::string phases;
     auto phaseStart = std::chrono::steady_clock::now();
@@ -792,7 +800,7 @@ void Heap::Scavenge(bool promoteAll) {
     m_holed.clear();
     m_holedCursor = 0;
     m_current = nullptr;
-    m_top = m_end = m_youngLimit = nullptr;
+    m_top = m_end = m_zeroed = m_accounted = m_youngLimit = nullptr;
     m_survTop = m_survEnd = nullptr;
     m_survivorRegions.clear();
 
