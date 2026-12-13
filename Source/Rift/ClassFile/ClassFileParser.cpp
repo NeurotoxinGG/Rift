@@ -181,12 +181,6 @@ bool Parser::ParseField(FieldInfo& f) {
         case Attr::RuntimeVisibleAnnotations:
             f.annotations = {r.Cursor(), len};
             break;
-        case Attr::RuntimeInvisibleAnnotations:
-            f.invisibleAnnotations = {r.Cursor(), len};
-            break;
-        case Attr::RuntimeVisibleTypeAnnotations:
-            f.typeAnnotations = {r.Cursor(), len};
-            break;
         default:
             break;
         }
@@ -226,15 +220,6 @@ bool Parser::ParseCode(ByteReader r, Code& code) {
             code.lines = lines;
             break;
         }
-        case Attr::StackMapTable:
-            code.stackMapTable = {sub.Cursor(), alen};
-            break;
-        case Attr::LocalVariableTable:
-            code.localVariables = {sub.Cursor(), alen};
-            break;
-        case Attr::RuntimeVisibleTypeAnnotations:
-            code.typeAnnotations = {sub.Cursor(), alen};
-            break;
         default:
             break;
         }
@@ -246,6 +231,7 @@ bool Parser::ParseMethod(MethodInfo& m) {
     m.access = m_r.U2();
     m.name = Utf8At(m_r.U2());
     m.desc = Utf8At(m_r.U2());
+    MethodExtras extras;
     u16 attrs = m_r.U2();
     for (u16 a = 0; a < attrs; ++a) {
         Attr kind = Classify(m_r.U2());
@@ -261,7 +247,7 @@ bool Parser::ParseMethod(MethodInfo& m) {
             break;
         }
         case Attr::Exceptions:
-            m.exceptions = ClassList(r);
+            extras.exceptions = ClassList(r);
             break;
         case Attr::Signature:
             m.signature = Utf8At(r.U2());
@@ -273,28 +259,25 @@ bool Parser::ParseMethod(MethodInfo& m) {
                 params[i].name = Utf8At(r.U2());
                 params[i].access = r.U2();
             }
-            m.parameters = params;
+            extras.parameters = params;
             break;
         }
         case Attr::RuntimeVisibleAnnotations:
-            m.annotations = blob;
-            break;
-        case Attr::RuntimeInvisibleAnnotations:
-            m.invisibleAnnotations = blob;
+            extras.annotations = blob;
             break;
         case Attr::RuntimeVisibleParameterAnnotations:
-            m.parameterAnnotations = blob;
+            extras.parameterAnnotations = blob;
             break;
         case Attr::AnnotationDefault:
-            m.annotationDefault = blob;
-            break;
-        case Attr::RuntimeVisibleTypeAnnotations:
-            m.typeAnnotations = blob;
+            extras.annotationDefault = blob;
             break;
         default:
             break;
         }
     }
+    if (!extras.exceptions.empty() || !extras.parameters.empty() || !extras.annotations.empty() ||
+        !extras.parameterAnnotations.empty() || !extras.annotationDefault.empty())
+        m.extras = m_arena.New<MethodExtras>(extras);
     return m_r.Ok() && m.name && m.desc ? true : Fail("bad method");
 }
 

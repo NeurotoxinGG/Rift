@@ -48,7 +48,7 @@ std::vector<JClass*> ParamClasses(VmThread& t, std::string_view desc, JClass** r
 std::vector<JClass*> Exceptions(VmThread& t, JMethod* m) {
     std::vector<JClass*> out;
     if (m->info)
-        for (Symbol s : m->info->exceptions)
+        for (Symbol s : m->info->Extras().exceptions)
             if (JClass* c = VM(t).U().Lookup(s))
                 out.push_back(c);
     return out;
@@ -258,9 +258,9 @@ u64 GetDeclaredMethods0(VmThread& t, const u64* a) {
         Object* rtype = inner(MirrorOf(t, rt));
         Object* exc = inner(ClassArray(t, Exceptions(t, &m)));
         Object* sig = inner(m.info ? SignatureString(t, m.info->signature) : nullptr);
-        Object* ann = inner(m.info ? ByteArray(t, m.info->annotations) : nullptr);
-        Object* pann = inner(m.info ? ByteArray(t, m.info->parameterAnnotations) : nullptr);
-        Object* adef = inner(m.info ? ByteArray(t, m.info->annotationDefault) : nullptr);
+        Object* ann = inner(m.info ? ByteArray(t, m.info->Extras().annotations) : nullptr);
+        Object* pann = inner(m.info ? ByteArray(t, m.info->Extras().parameterAnnotations) : nullptr);
+        Object* adef = inner(m.info ? ByteArray(t, m.info->Extras().annotationDefault) : nullptr);
         u64 args[] = {Ret(o),   a[0],          Ret(name), Ret(ptypes), Ret(rtype), Ret(exc),
                       u64(i64(MethodModifiers(m))), u64(slots[i]), Ret(sig), Ret(ann), Ret(pann), Ret(adef)};
         vm.Call(t, init, args, 12);
@@ -296,8 +296,8 @@ u64 GetDeclaredConstructors0(VmThread& t, const u64* a) {
         Object* ptypes = inner(ClassArray(t, ParamClasses(t, vm.Sym().Str(m.desc))));
         Object* exc = inner(ClassArray(t, Exceptions(t, &m)));
         Object* sig = inner(m.info ? SignatureString(t, m.info->signature) : nullptr);
-        Object* ann = inner(m.info ? ByteArray(t, m.info->annotations) : nullptr);
-        Object* pann = inner(m.info ? ByteArray(t, m.info->parameterAnnotations) : nullptr);
+        Object* ann = inner(m.info ? ByteArray(t, m.info->Extras().annotations) : nullptr);
+        Object* pann = inner(m.info ? ByteArray(t, m.info->Extras().parameterAnnotations) : nullptr);
         u64 args[] = {Ret(o),   a[0],     Ret(ptypes), Ret(exc), u64(i64(MethodModifiers(m))), u64(slots[i]),
                       Ret(sig), Ret(ann), Ret(pann)};
         vm.Call(t, init, args, 9);

@@ -362,8 +362,6 @@ const Code* Inliner::Run() {
     auto* ls = m_arena.NewArray<LineNumber>(lines.size());
     std::copy(lines.begin(), lines.end(), ls);
     code->lines = {ls, lines.size()};
-    code->stackMapTable = {};
-    code->localVariables = {};
     return code;
 }
 

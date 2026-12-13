@@ -48,9 +48,6 @@ struct Code {
     Blob bytecode;
     std::span<const ExceptionHandler> handlers;
     std::span<const LineNumber> lines;
-    Blob stackMapTable;
-    Blob localVariables;
-    Blob typeAnnotations;
 };
 
 struct MethodParameter {
@@ -60,13 +57,20 @@ struct MethodParameter {
 
 struct FieldInfo {
     u16 access;
+    u16 constantValue;
     Symbol name;
     Symbol desc;
     Symbol signature;
-    u16 constantValue;
     Blob annotations;
-    Blob invisibleAnnotations;
-    Blob typeAnnotations;
+};
+
+// The attributes few methods have, kept apart so a method costs little without them.
+struct MethodExtras {
+    std::span<const Symbol> exceptions;
+    std::span<const MethodParameter> parameters;
+    Blob annotations;
+    Blob parameterAnnotations;
+    Blob annotationDefault;
 };
 
 struct MethodInfo {
@@ -75,13 +79,12 @@ struct MethodInfo {
     Symbol desc;
     Symbol signature;
     const Code* code;
-    std::span<const Symbol> exceptions;
-    std::span<const MethodParameter> parameters;
-    Blob annotations;
-    Blob invisibleAnnotations;
-    Blob parameterAnnotations;
-    Blob annotationDefault;
-    Blob typeAnnotations;
+    const MethodExtras* extras;
+
+    const MethodExtras& Extras() const {
+        static constexpr MethodExtras none{};
+        return extras ? *extras : none;
+    }
 };
 
 struct BootstrapMethod {

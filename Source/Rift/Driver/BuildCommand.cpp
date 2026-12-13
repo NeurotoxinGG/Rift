@@ -413,7 +413,7 @@ int Build(const Args& args) {
                     if (m.info && m.info->code &&
                         (name == "<clinit>" ||
                          (!r->IsInterface() && (name == "<init>" ? !r->IsAbstract()
-                                                                 : m.IsStatic() && !m.info->annotations.empty()))))
+                                                                 : m.IsStatic() && !m.info->Extras().annotations.empty()))))
                         pta.AddRoot(&m), more = true;
                 }
             }
@@ -638,8 +638,8 @@ int Build(const Args& args) {
                     std::vector<Symbol> types;
                     AnnotationTypes(*c, c->file->annotations, types);
                     for (const MethodInfo& mi : c->file->methods) {
-                        AnnotationTypes(*c, mi.annotations, types);
-                        AnnotationTypes(*c, mi.parameterAnnotations, types, true);
+                        AnnotationTypes(*c, mi.Extras().annotations, types);
+                        AnnotationTypes(*c, mi.Extras().parameterAnnotations, types, true);
                     }
                     for (const FieldInfo& fi : c->file->fields)
                         AnnotationTypes(*c, fi.annotations, types);
