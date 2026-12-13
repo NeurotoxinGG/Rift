@@ -22,7 +22,13 @@ u64 Null(VmThread&, const u64*) { return 0; }
 
 // java.lang.Object
 
-u64 GetClass(VmThread& t, const u64* a) { return Ret(V(t).Mirror(t, ArgRef(a, 0)->klass)); }
+u64 GetClass(VmThread& t, const u64* a) {
+    RClass* c = ArgRef(a, 0)->klass;
+    if (Object* m = std::atomic_ref(c->mirror).load(std::memory_order_acquire))
+        return Ret(m);
+    VmScope scope(t);
+    return Ret(V(t).Mirror(t, c));
+}
 u64 HashCode(VmThread& t, const u64* a) { return RetInt(i32(V(t).IdentityHash(ArgRef(a, 0)))); }
 u64 IdentityHashCode(VmThread& t, const u64* a) {
     Object* o = ArgRef(a, 0);
@@ -621,7 +627,7 @@ void RegisterLangNatives(Natives& n) {
     n.Register("java/lang/ref/Reference", "waitForReferencePendingList", "()V", WaitForPendingList);
     n.Register("java/lang/ref/Finalizer", "isFinalizationEnabled", "()Z", False);
 
-    for (NativeFn fn : {NativeFn(HashCode), NativeFn(IdentityHashCode), NativeFn(CurrentTimeMillis), NativeFn(NanoTime),
+    for (NativeFn fn : {NativeFn(GetClass), NativeFn(HashCode), NativeFn(IdentityHashCode), NativeFn(CurrentTimeMillis), NativeFn(NanoTime),
                         NativeFn(ArrayCopy), NativeFn(CurrentThreadFn), NativeFn(Noop), NativeFn(False), NativeFn(Null),
                         NativeFn(FloatToRawIntBits), NativeFn(IntBitsToFloat), NativeFn(IdentityBits),
                         NativeFn(AvailableProcessors), NativeFn(Math1<Sin>), NativeFn(Math1<Cos>), NativeFn(Math1<Tan>),

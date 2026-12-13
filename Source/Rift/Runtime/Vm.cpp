@@ -800,7 +800,6 @@ Object* Vm::Mirror(VmThread& t, RClass* c) {
         return nullptr;
     m_heap->PinForever(m);
     m->At<RClass*>(m_mirrorSlot) = c;
-    c->mirror = m;
     static JField *componentType, *primitive, *modifiers, *accessFlags, *classLoader;
     if (!componentType) {
         componentType = FindField(wk.klass->jc, "componentType");
@@ -833,6 +832,8 @@ Object* Vm::Mirror(VmThread& t, RClass* c) {
     if (classLoader && m_systemLoader && element->jc->file && !m_cp.IsLibraryClass(element->jc->name))
         m->At<Object*>(FieldOffset(classLoader)) = m_systemLoader;
     m_natives->OnMirrorCreated(t, c, m);
+    // Published complete: Object.getClass reads it without the VM lock.
+    std::atomic_ref(c->mirror).store(m, std::memory_order_release);
     return m;
 }
 

@@ -167,14 +167,19 @@ u64 HNative(VmThread* t, const u64* args, NativeFn fn) {
 
 // What a call slot's stub runs: the compiled calling convention, plus the method and its argument count the stub
 // carries.
+// A stub for a leaf native carries the native itself, flagged in the argument count, and calls it without the lock.
+constexpr u64 LeafStub = 0x80000000;
+
 u64 HStubInvoke(VmThread* t, u64 a0, u64 a1, u64 a2, const u64* rest, JMethod* m, u64 argc) {
-    VmScope scope(*t);
     u64 args[256];
     args[0] = a0;
     args[1] = a1;
     args[2] = a2;
-    for (u64 i = 3; i < argc; ++i)
+    for (u64 i = 3; i < (argc & 0xff); ++i)
         args[i] = rest[i - 3];
+    if (argc & LeafStub)
+        return reinterpret_cast<NativeFn>(m)(*t, args);
+    VmScope scope(*t);
     return t->vm->Interp().Invoke(*t, m, args, u32(argc));
 }
 
@@ -2329,9 +2334,12 @@ JitEntry* Jit::CallSlot(JMethod* m) {
     MethodDescIterator it(m_vm.Sym().Str(m->desc));
     for (TypeDesc t; it.Next(t);)
         ++argc;
+    NativeFn leaf = m_vm.Native().Find(m);
+    if (leaf && !m_vm.Native().IsLeaf(leaf))
+        leaf = nullptr;
     R6::Assembler a;
-    a.MovRI64(R6::Gpr::R10, i64(m));
-    a.MovRI(R6::Gpr::R11, argc);
+    a.MovRI64(R6::Gpr::R10, leaf ? i64(leaf) : i64(m));
+    a.MovRI(R6::Gpr::R11, leaf ? u32(argc | LeafStub) : argc);
     a.MovRI64(R6::Gpr::Rax, i64(m_stubCommon));
     a.JmpR(R6::Gpr::Rax);
     a.Finish();
