@@ -4,6 +4,7 @@
 #include "Rift/HIR/Verifier.h"
 #include "Rift/HIR/Printer.h"
 #include "Rift/MIR/Mir.h"
+#include "Rift/Opt/Boxes.h"
 #include "Rift/Opt/Inline.h"
 #include "Rift/Opt/Pipeline.h"
 #include "Rift/Opt/IfConvert.h"
@@ -668,6 +669,7 @@ bool Lowering::IsLeaf(const std::vector<H::BlockId>& rpo) const {
             const H::Value& x = G.V(v);
             switch (x.op) {
             case H::Op::New:
+            case H::Op::Box:
             case H::Op::NewArray:
             case H::Op::NewMultiArray:
             case H::Op::MonitorEnter:
@@ -1330,6 +1332,41 @@ bool Lowering::LowerValue(H::ValueId v) {
             break;
         }
         r = Allocate(K(size), c, M::None, [&] { return Call(Fn(&HNew), Ty::I64, {m_thread, KClass(c)}); });
+        break;
+    }
+    case H::Op::Box: {
+        Opt::BoxMethod box;
+        if (!Opt::FindBox(m_vm.U(), x.Ptr<JMethod>(), box)) {
+            m_error = "box";
+            return false;
+        }
+        SetSite(x.bci);
+        RClass* c = m_vm.Class(box.box);
+        bool wide = opType(0) == H::Type::I64;
+        Ty vt = wide ? Ty::I64 : Ty::I32;
+        MV val = op(0);
+        MB join = NewBlock(), below = NewBlock(), cached = NewBlock(), fresh = NewBlock();
+        r = F.AddParam(join, Ty::I64);
+        Branch(Cmp(M::Cond::Lt, val, K(box.low, vt)), fresh, below);
+        m_cur = below;
+        MV high = box.cacheHigh ? Ld(M::Mem::I32, Ty::I32, KS(m_vm.StaticAddress(box.cacheHigh), StaticSym(box.cacheHigh)), 0)
+                                : K(box.high, vt);
+        if (wide && box.cacheHigh)
+            high = E(M::Op::SExt32, Ty::I64, {high});
+        Branch(Cmp(M::Cond::Gt, val, high), fresh, cached);
+        m_cur = cached;
+        MV array = Ld(M::Mem::U64, Ty::I64, KS(m_vm.StaticAddress(box.cacheArray), StaticSym(box.cacheArray)), 0);
+        MV index = E(M::Op::Sub, vt, {val, K(box.low, vt)}); // in [0, high - low]: non-negative and zero-extended
+        F.Jump(m_cur, join, {Ld(M::Mem::U64, Ty::I64, array, ArrayHeaderSize, index, 8)});
+        m_cur = fresh;
+        u32 size = (c->instanceSize + 7) & ~7u;
+        Check("size:" + std::string(c->Name()), c->instanceSize);
+        MV o = Allocate(K(size), c, M::None, [&] { return Call(Fn(&HNew), Ty::I64, {m_thread, KClass(c)}); });
+        u32 off = m_vm.FieldOffset(box.value);
+        Check("offset:" + FieldKey(box.value), off);
+        St(StoreMem(opType(0)), o, off, val);
+        F.Jump(m_cur, join, {o});
+        m_cur = join;
         break;
     }
     case H::Op::NewArray: {
@@ -2123,8 +2160,9 @@ std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot,
         if (aot)
             io.growthFactor = 2; // no profile says which code is hot, so code size stays proportional
         io.allow = [&](JMethod* callee) {
+            Opt::BoxMethod box;
             return !m_vm.Native().Find(callee) && !Opt::FindIntrinsic(m_vm.U(), callee) &&
-                   !Opt::IsUnsafeAccess(m_vm.U(), callee);
+                   !Opt::IsUnsafeAccess(m_vm.U(), callee) && !Opt::FindBox(m_vm.U(), callee, box);
         };
         io.dispatch = [&](JClass* receiver, JMethod* resolved) -> JMethod* {
             JMethod* target = m_vm.Dispatch(m_vm.Class(receiver), resolved);
@@ -2164,6 +2202,8 @@ std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot,
         }
         Opt::Inline(*g, io);
         if (Opt::Intrinsify(*g).calls)
+            Opt::Optimize(*g, st);
+        if (Opt::SinkBoxes(*g))
             Opt::Optimize(*g, st);
     check("Intrinsify");
     }

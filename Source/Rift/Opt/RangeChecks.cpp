@@ -33,6 +33,7 @@ private:
         const Value& x = G.V(v);
         switch (x.op) {
         case Op::New:
+        case Op::Box:
         case Op::NewArray:
         case Op::NewMultiArray:
         case Op::ProfileReceiver:

@@ -70,6 +70,8 @@ X(RawStore, Effect)
 X(RawCas, Effect)
 
 X(New, Alloc)
+// valueOf of a primitive (aux: the JMethod): the cached box or a new one, so loads of its value fold away.
+X(Box, Alloc)
 X(NewArray, Alloc)
 X(NewMultiArray, Alloc)
 

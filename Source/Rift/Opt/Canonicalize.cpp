@@ -1,4 +1,5 @@
 #include "Rift/Opt/Canonicalize.h"
+#include "Rift/Opt/Boxes.h"
 
 #include "Rift/HIR/Graph.h"
 #include "Rift/Opt/Intrinsics.h"
@@ -138,6 +139,8 @@ private:
     ValueId FoldBinary(ValueId v);
     ValueId SimplifyBinary(ValueId v);
     ValueId SimplifyCompare(ValueId v);
+    ValueId CompareBox(ValueId v, ValueId box, ValueId other, Cond c);
+    bool BoxEscapes(ValueId box) const;
     ValueId SimplifyGuard(ValueId v);
     ValueId FoldConvert(ValueId v);
     bool SimplifyTerminator(ValueId v);
@@ -411,6 +414,72 @@ ValueId Canonicalizer::SimplifyBinary(ValueId v) {
     return NoIndex;
 }
 
+// Whether anything but reads of its value, comparisons and type tests sees the box, so its identity matters.
+bool Canonicalizer::BoxEscapes(ValueId box) const {
+    std::vector<ValueId> work{box};
+    bool escapes = false;
+    while (!work.empty() && !escapes) {
+        ValueId a = work.back();
+        work.pop_back();
+        m_g.ForEachUse(a, [&](ValueId user, u32) {
+            switch (m_g.V(user).op) {
+            case Op::NullCheck:
+            case Op::Pi:
+                work.push_back(user);
+                break;
+            case Op::GetField:
+            case Op::Compare:
+            case Op::ClassIs:
+            case Op::InstanceOf:
+                break;
+            default:
+                escapes = true;
+            }
+        });
+    }
+    return escapes;
+}
+
+// A box nothing else can see equals another reference only if it came from the cache: then the other one is that
+// cache entry. The box itself need not exist.
+ValueId Canonicalizer::CompareBox(ValueId v, ValueId box, ValueId other, Cond c) {
+    while (m_g.V(box).op == Op::NullCheck || m_g.V(box).op == Op::Pi)
+        box = m_g.Operand(box, 0);
+    BoxMethod bm;
+    if (m_g.V(box).op != Op::Box || !FindBox(m_u, m_g.V(box).Ptr<JMethod>(), bm) || BoxEscapes(box))
+        return NoIndex;
+    ValueId o = other;
+    while (m_g.V(o).op == Op::NullCheck || m_g.V(o).op == Op::Pi)
+        o = m_g.Operand(o, 0);
+    if (o == box)
+        return NoIndex;
+    ValueId x = m_g.Operand(box, 0);
+    Type t = m_g.V(x).type == Type::I64 ? Type::I64 : Type::I32;
+    auto emit = [&](Op op, Type type, std::initializer_list<ValueId> ops, u64 aux = 0) {
+        ValueId r = m_g.InsertBefore(v, op, type, std::span<const ValueId>(ops.begin(), ops.size()), aux);
+        Track(r, 1);
+        return r;
+    };
+    if (m_g.V(x).type != t)
+        x = emit(Op::Extend, t, {x});
+    ValueId low = emit(Op::Const, t, {}, u64(i64(bm.low)));
+    ValueId high = bm.cacheHigh ? emit(Op::GetStatic, Type::I32, {}, u64(bm.cacheHigh)) : emit(Op::Const, t, {}, u64(i64(bm.high)));
+    if (m_g.V(high).type != t)
+        high = emit(Op::Extend, t, {high});
+    ValueId inRange = emit(Op::Select, Type::Bool, {emit(Op::Compare, Type::Bool, {x, low}, u64(Cond::Ge)),
+                                                      emit(Op::Compare, Type::Bool, {x, high}, u64(Cond::Le)),
+                                                      emit(Op::Const, Type::Bool, {}, 0)});
+    ValueId index = emit(Op::Sub, t, {x, low});
+    if (t == Type::I64)
+        index = emit(Op::Narrow, Type::I32, {index});
+    index = emit(Op::Select, Type::I32, {inRange, index, emit(Op::Const, Type::I32, {}, 0)});
+    ValueId array = emit(Op::GetStatic, Type::Ref, {}, u64(bm.cacheArray));
+    ValueId entry = emit(Op::ArrayLoad, Type::Ref, {array, index});
+    ValueId same = emit(Op::Compare, Type::Bool, {other, entry}, u64(c));
+    ++m_stats.simplified;
+    return emit(Op::Select, Type::Bool, {inRange, same, emit(Op::Const, Type::Bool, {}, c == Cond::Ne ? 1 : 0)});
+}
+
 ValueId Canonicalizer::SimplifyCompare(ValueId v) {
     Value& x = m_g.V(v);
     ValueId a = m_g.Operand(v, 0), b = m_g.Operand(v, 1);
@@ -430,7 +499,9 @@ ValueId Canonicalizer::SimplifyCompare(ValueId v) {
             return ++m_stats.folded, MakeBool(v, c == Cond::Ne);
         if (IsNull(a) && IsNull(b))
             return ++m_stats.folded, MakeBool(v, c == Cond::Eq);
-        return NoIndex;
+        if (ValueId r = CompareBox(v, a, b, c); r != NoIndex)
+            return r;
+        return CompareBox(v, b, a, c);
     }
     if (IsConst(a) && IsConst(b)) {
         ++m_stats.folded;
@@ -718,6 +789,20 @@ ValueId Canonicalizer::Simplify(ValueId v) {
             return c;
         }
         return MakeInt(v, x.type, i64(*bits));
+    }
+    case Op::GetField: {
+        ValueId o = m_g.Operand(v, 0);
+        while (m_g.V(o).op == Op::NullCheck || m_g.V(o).op == Op::Pi)
+            o = m_g.Operand(o, 0);
+        BoxMethod box;
+        if (m_g.V(o).op != Op::Box || !FindBox(m_u, m_g.V(o).Ptr<JMethod>(), box) || x.Ptr<JField>() != box.value)
+            return NoIndex;
+        ValueId value = m_g.Operand(o, 0);
+        if (m_g.V(value).type != x.type) {
+            value = m_g.InsertBefore(v, Op::Narrow, x.type, std::span<const ValueId>(&value, 1));
+            Track(value, 1);
+        }
+        return ++m_stats.simplified, value;
     }
     case Op::ArrayLength: {
         ValueId arr = m_g.Operand(v, 0);
@@ -1070,7 +1155,7 @@ void Canonicalizer::Visit(ValueId v) {
         return;
     }
     bool removable = (IsPure(x.op) && !MayThrow(x.op)) || x.op == Op::GetField || x.op == Op::GetStatic ||
-                     x.op == Op::ArrayLoad || x.op == Op::ArrayLength || x.op == Op::Pi;
+                     x.op == Op::ArrayLoad || x.op == Op::ArrayLength || x.op == Op::Pi || x.op == Op::Box;
     if (removable && !m_g.HasUses(v)) {
         for (u32 i = 0; i < x.operandCount; ++i)
             Push(m_g.Operand(v, i));

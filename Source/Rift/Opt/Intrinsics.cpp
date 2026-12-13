@@ -1,5 +1,6 @@
 #include "Rift/Opt/Intrinsics.h"
 
+#include "Rift/Opt/Boxes.h"
 #include "Rift/Universe/Universe.h"
 
 #include <bit>
@@ -590,6 +591,23 @@ IntrinsifyStats Intrinsify(Graph& g) {
             g.Remove(v);
             g.CollapseTryJump(b); // a raw access cannot throw, so a try region around it is gone
             ++stats.unsafe;
+            continue;
+        }
+        if (BoxMethod box; FindBox(u, g.V(v).Ptr<JMethod>(), box)) {
+            BlockId b = g.V(v).block;
+            ValueId term = g.Terminator(b);
+            if (term != NoIndex && g.V(term).op == Op::TryJump)
+                continue;
+            ValueId arg = g.Operand(v, 0);
+            ValueId init = g.InsertBefore(v, Op::ClassInit, Type::Void, {}, u64(box.cache));
+            g.V(init).bci = g.V(v).bci;
+            ValueId r = g.InsertBefore(v, Op::Box, Type::Ref, std::span<const ValueId>(&arg, 1), g.V(v).aux);
+            g.V(r).bci = g.V(v).bci;
+            g.StampOf(r) = {box.box, Stamp::NonNull | Stamp::Exact};
+            g.ReplaceAllUses(v, r);
+            g.Remove(v);
+            ++stats.calls;
+            ++stats.boxes;
             continue;
         }
         auto id = FindIntrinsic(u, g.V(v).Ptr<JMethod>());

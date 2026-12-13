@@ -35,6 +35,7 @@ std::optional<u64> FoldIntrinsic(Intrinsic id, std::span<const u64> args);
 struct IntrinsifyStats {
     u32 calls = 0;
     u32 unsafe = 0;
+    u32 boxes = 0;
 };
 
 // Replaces calls of intrinsic methods with Intrinsic values, and Unsafe memory accessors with raw memory ops.
