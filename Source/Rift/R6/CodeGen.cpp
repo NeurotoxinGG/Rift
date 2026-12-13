@@ -2184,24 +2184,11 @@ void Gen::Emit() {
     for (u32 i = 0; i < m_order.size(); ++i)
         m_layoutPos[m_order[i]] = i;
     m_loopHead.assign(F.BlockCount(), 0);
-    std::vector<u32> latch(F.BlockCount(), 0);
     for (BlockId p : m_order)
         if (!F.B(p).cold)
             for (const Succ& s : F.B(p).succs)
-                if (m_layoutPos[s.target] <= m_layoutPos[p] && !F.B(s.target).cold) {
+                if (m_layoutPos[s.target] <= m_layoutPos[p] && !F.B(s.target).cold)
                     m_loopHead[s.target] = 1;
-                    latch[s.target] = std::max(latch[s.target], m_layoutPos[p]);
-                }
-    // As in C2, only inner loops are aligned: the padding before an outer loop's head buys little.
-    for (BlockId h = 0; h < F.BlockCount(); ++h)
-        if (m_loopHead[h])
-            for (u32 k = m_layoutPos[h] + 1; k <= latch[h]; ++k)
-                if (m_loopHead[m_order[k]] && latch[m_order[k]] <= latch[h]) {
-                    m_loopHead[h] = 2;
-                    break;
-                }
-    for (u8& h : m_loopHead)
-        h = h == 1;
     for (usize i = 0; i < m_order.size() && m_error.empty(); ++i)
         EmitBlock(m_order[i], i + 1 < m_order.size() ? m_order[i + 1] : None);
     A.FinishShort();
