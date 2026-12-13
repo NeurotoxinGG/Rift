@@ -20,7 +20,9 @@
 #include "Rift/R6/Cpu.h"
 #include "Rift/Runtime/Heap.h"
 #include "Rift/Runtime/Image.h"
+#include "Rift/Opt/Kernels.h"
 #include "Rift/Runtime/Interpreter.h"
+#include "Rift/Runtime/StringKernels.h"
 #include "Rift/Runtime/Natives.h"
 #include "Rift/Support/Sampler.h"
 
@@ -259,7 +261,31 @@ template <typename F> i64 Fn(F* f) { return i64(reinterpret_cast<uintptr_t>(f));
     X(HThrow) X(HLinkError) X(HInitClass) X(HNew) X(HNewArray) X(HNewMulti) X(HAssignable) X(HArrayStoreCheck)         \
     X(HInvoke) X(HInvokeVirtual) X(HInvokeHandle) X(HResolveConstant) X(HMonitorEnter) X(HMonitorExit) X(HYield)       \
     X(HTierUp) X(HProfileReceiver)                                                                                     \
-    X(HFRem32) X(HFRem64) X(HRound64) X(HRound32) X(HFma64) X(HFma32) X(HMemMove)
+    X(HFRem32) X(HFRem64) X(HRound64) X(HRound32) X(HFma64) X(HFma32) X(HMemMove)                                     \
+    X(KHashCode) X(KMismatch) X(KLatin1IndexOfChar) X(KLatin1IndexOf) X(KLatin1IndexOfAll) X(KLatin1Equals)            \
+    X(KLatin1CompareTo) X(KUtf16IndexOfChar) X(KCountPositives) X(KInflate) X(KCompress) X(KUtf16IndexOf)              \
+    X(KUtf16IndexOfAll) X(KUtf16IndexOfLatin1) X(KUtf16IndexOfLatin1All)
+
+i64 KernelFn(Opt::Kernel k) {
+    switch (k) {
+    case Opt::Kernel::HashCode: return Fn(&KHashCode);
+    case Opt::Kernel::Mismatch: return Fn(&KMismatch);
+    case Opt::Kernel::Latin1IndexOfChar: return Fn(&KLatin1IndexOfChar);
+    case Opt::Kernel::Latin1IndexOf: return Fn(&KLatin1IndexOf);
+    case Opt::Kernel::Latin1IndexOfAll: return Fn(&KLatin1IndexOfAll);
+    case Opt::Kernel::Latin1Equals: return Fn(&KLatin1Equals);
+    case Opt::Kernel::Latin1CompareTo: return Fn(&KLatin1CompareTo);
+    case Opt::Kernel::Utf16IndexOfChar: return Fn(&KUtf16IndexOfChar);
+    case Opt::Kernel::Utf16IndexOf: return Fn(&KUtf16IndexOf);
+    case Opt::Kernel::Utf16IndexOfAll: return Fn(&KUtf16IndexOfAll);
+    case Opt::Kernel::Utf16IndexOfLatin1: return Fn(&KUtf16IndexOfLatin1);
+    case Opt::Kernel::Utf16IndexOfLatin1All: return Fn(&KUtf16IndexOfLatin1All);
+    case Opt::Kernel::CountPositives: return Fn(&KCountPositives);
+    case Opt::Kernel::Inflate: return Fn(&KInflate);
+    case Opt::Kernel::Compress: return Fn(&KCompress);
+    default: return 0;
+    }
+}
 
 // Method handle forms are spun at run time and named by a counter, so an image cannot name them. Call site classes
 // are named by their site and spun again on demand.
@@ -1426,6 +1452,11 @@ bool Lowering::LowerValue(H::ValueId v) {
             Unrelocatable("method handle call");
             MV area = StoreArgs(v, 0);
             res = Call(Fn(&HInvokeHandle), Ty::I64, {m_thread, K(Ptr(m)), K(desc.id), area, n});
+        } else if (Opt::Kernel kernel; x.op == H::Op::InvokeStatic && Opt::FindKernel(m_vm.U(), m, kernel)) {
+            std::vector<MV> args;
+            for (u32 i = 0; i < G.OperandCount(v); ++i)
+                args.push_back(Get(G.Operand(v, i)));
+            res = Call(KernelFn(kernel), Ty::I64, args);
         } else if (u32 shift; x.op == H::Op::InvokeStatic && PrimitiveArrayCopy(v, m, shift)) {
             // System.arraycopy between primitive arrays of one type: checks inline, then a plain memmove; the
             // native runs only to throw.

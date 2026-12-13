@@ -4,6 +4,7 @@
 #include "Rift/HIR/GraphBuilder.h"
 #include "Rift/HIR/Verifier.h"
 #include "Rift/HIR/Printer.h"
+#include "Rift/Opt/Kernels.h"
 #include "Rift/Opt/Pipeline.h"
 #include "Rift/Universe/Universe.h"
 
@@ -193,6 +194,10 @@ std::unique_ptr<Graph> Inliner::Callee(JMethod* m, bool hot) {
         return nullptr;
     if ((m == G.Method() && m_round > 1) || (O.allow && !O.allow(m)))
         return nullptr;
+    if (Kernel k; FindKernel(U, m, k)) {
+        Trace(m, "kernel", 0);
+        return nullptr;
+    }
     if (auto it = m_rejected.find(m); it != m_rejected.end() && it->second)
         return nullptr;
     if (auto it = m_size.find(m); it != m_size.end() && !hot)
