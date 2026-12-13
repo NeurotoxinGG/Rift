@@ -47,6 +47,10 @@ public:
     u32 LabelOffset(Label l) const { return m_labels[l.id]; }
     // Resolves every jump; call once before taking the code.
     void Finish();
+    // Finish that also shortens jumps to rel8 where they reach and redoes alignment; offsets taken before it move,
+    // and Moved maps them to the final code. An offset at the start of padding stays before it.
+    void FinishShort();
+    u32 Moved(u32 offset) const;
 
     void MovRR(bool w64, Gpr dst, Gpr src);
     void MovRI(Gpr dst, i64 imm);
@@ -58,6 +62,7 @@ public:
     void Store(u8 size, Mem m, Gpr src);
     void StoreImm(u8 size, Mem m, i32 imm);
     void Lea(Gpr dst, Mem m);
+    void Lea32(Gpr dst, Mem m);
     void MovZx(u8 fromSize, Gpr dst, Gpr src); // into 32 bits
     void MovSx(u8 fromSize, bool w64, Gpr dst, Gpr src);
     void Movsxd(Gpr dst, Gpr src);
@@ -157,11 +162,19 @@ private:
     struct Fixup {
         u32 at;    // offset of the rel32 field
         u32 label;
+        u8 kind = 0; // 0 call, 1 jmp, 2 jcc
+    };
+    // A stretch of the code whose size changes when relaxed: a jump, or alignment padding of align bytes.
+    struct Shrink {
+        u32 key;   // offsets from here on lie past the stretch
+        i32 delta; // bytes removed up to the end of the stretch
     };
 
     std::vector<u8> m_code;
     std::vector<u32> m_labels;
     std::vector<Fixup> m_fixups;
+    std::vector<std::pair<u32, u32>> m_aligns; // offset, bytes
+    std::vector<Shrink> m_shrinks;
 };
 
 } // namespace Rift::R6

@@ -987,7 +987,9 @@ Cc Gen::Compare(ValueId c, bool& floatEq, bool& floatNe) {
             return IntCc(in.cond);
         }
         Gpr ra = GprOf(a, Scratch0);
-        if (lb.kind == Loc::Imm && ImmFits(lb.imm, w64))
+        if (lb.kind == Loc::Imm && lb.imm == 0)
+            A.TestRR(w64, ra, ra);
+        else if (lb.kind == Loc::Imm && ImmFits(lb.imm, w64))
             A.AluRI(Alu::Cmp, w64, ra, i32(lb.imm));
         else
             A.AluRR(Alu::Cmp, w64, ra, GprOf(b, Scratch1));
@@ -1057,11 +1059,47 @@ void Gen::EmitInst(ValueId v) {
         if (in.op != Op::Sub && L(b).kind == Loc::Gp && Gpr(L(b).reg) == d &&
             !(L(a).kind == Loc::Gp && Gpr(L(a).reg) == d))
             std::swap(a, b);
+        const Loc& la = L(a);
         const Loc& lb = L(b);
+        bool aInD = la.kind == Loc::Gp && Gpr(la.reg) == d;
         bool bInD = lb.kind == Loc::Gp && Gpr(lb.reg) == d;
+        auto lea = [&](Mem m) {
+            if (w64)
+                A.Lea(d, m);
+            else
+                A.Lea32(d, m);
+            FinishGpr(v, d);
+        };
+        // Into a register apart from the operands: lea adds without a copy first.
+        if (!aInD && !bInD && la.kind == Loc::Gp) {
+            Gpr ra = Gpr(la.reg);
+            if (in.op == Op::Add && lb.kind == Loc::Imm && ImmFits(lb.imm, w64))
+                return lea(At(ra, i32(lb.imm)));
+            if (in.op == Op::Sub && lb.kind == Loc::Imm && (w64 ? FitsI32(-lb.imm) : true))
+                return lea(At(ra, i32(-lb.imm)));
+            if (in.op == Op::Add && lb.kind == Loc::Gp)
+                return lea(At(ra, Gpr(lb.reg), 1));
+        }
+        if (in.op == Op::Mul && lb.kind == Loc::Imm && ImmFits(lb.imm, w64)) {
+            A.ImulRRI(w64, d, GprOf(a, d), i32(lb.imm));
+            FinishGpr(v, d);
+            break;
+        }
+        // a - b with b already in the destination: negate it in place and add a.
+        if (in.op == Op::Sub && bInD && !aInD) {
+            A.Neg(w64, d);
+            if (la.kind == Loc::Imm && ImmFits(la.imm, w64))
+                A.AluRI(Alu::Add, w64, d, i32(la.imm));
+            else if (la.kind == Loc::Stack)
+                A.AluRM(Alu::Add, w64, d, StackMem(la.off));
+            else
+                A.AluRR(Alu::Add, w64, d, GprOf(a, Scratch1));
+            FinishGpr(v, d);
+            break;
+        }
         if (bInD)
             d = Scratch0;
-        ToGpr(d, L(a));
+        ToGpr(d, la);
         if (in.op == Op::Mul) {
             if (lb.kind == Loc::Imm && ImmFits(lb.imm, w64))
                 A.ImulRRI(w64, d, d, i32(lb.imm));
@@ -1094,11 +1132,27 @@ void Gen::EmitInst(ValueId v) {
                    : in.op == Op::Rotl ? Shift::Rol
                                        : Shift::Ror;
         ValueId a = op0(), b = op1();
+        const Loc& lv = L(v);
         if (L(b).kind == Loc::Imm) {
             Gpr d = DestGpr(v);
-            ToGpr(d, L(a));
-            A.ShiftI(sh, w64, d, u8(L(b).imm & (w64 ? 63 : 31)));
+            u8 count = u8(L(b).imm & (w64 ? 63 : 31));
+            if (sh == Shift::Shl && count == 1 && L(a).kind == Loc::Gp && Gpr(L(a).reg) != d) {
+                Gpr ra = Gpr(L(a).reg);
+                if (w64)
+                    A.Lea(d, At(ra, ra, 1));
+                else
+                    A.Lea32(d, At(ra, ra, 1));
+            } else {
+                ToGpr(d, L(a));
+                A.ShiftI(sh, w64, d, count);
+            }
             FinishGpr(v, d);
+        } else if (lv.kind == Loc::Gp && Gpr(lv.reg) != Gpr::Rcx &&
+                   !(L(b).kind == Loc::Gp && L(b).reg == lv.reg)) {
+            Gpr d = Gpr(lv.reg);
+            ToGpr(d, L(a));
+            ToGpr(Gpr::Rcx, L(b));
+            A.ShiftCl(sh, w64, d);
         } else {
             ToGpr(Scratch0, L(a));
             ToGpr(Gpr::Rcx, L(b));
@@ -1283,20 +1337,35 @@ void Gen::EmitInst(ValueId v) {
     case Op::FCmp: {
         if (v == m_skip)
             break;
+        // setcc writes only the low byte; clearing the register first keeps it from depending on whatever last wrote
+        // it, which can chain loop iterations together. The clear goes before the compare when the compare leaves
+        // the register alone, as a short xor.
+        ValueId a = op0(), b = op1();
+        const Loc& lv = L(v);
+        auto holds = [&](ValueId x) { return L(x).kind == Loc::Gp && L(x).reg == lv.reg; };
+        Gpr z = Scratch0;
+        bool early = false;
+        if (a != m_foldedLoad && lv.kind == Loc::Gp && !holds(a) && !holds(b)) {
+            z = Gpr(lv.reg);
+            early = true;
+        } else if (in.op == Op::FCmp || (L(a).kind == Loc::Gp && a != m_foldedLoad)) {
+            early = true;
+        }
+        if (early)
+            A.AluRR(Alu::Xor, false, z, z);
         bool feq, fne;
         Cc cc = Compare(v, feq, fne);
-        // setcc writes only the low byte; clearing the register first (without touching the flags) keeps it from
-        // depending on whatever last wrote it, which can chain loop iterations together.
-        A.MovRIKeepFlags(Scratch0, 0);
+        if (!early)
+            A.MovRIKeepFlags(z, 0);
         if (feq || fne) {
             A.MovRIKeepFlags(Scratch1, 0);
-            A.Setcc(feq ? Cc::NP : Cc::P, Scratch0);
+            A.Setcc(feq ? Cc::NP : Cc::P, z);
             A.Setcc(cc, Scratch1);
-            A.AluRR(feq ? Alu::And : Alu::Or, false, Scratch0, Scratch1);
+            A.AluRR(feq ? Alu::And : Alu::Or, false, z, Scratch1);
         } else {
-            A.Setcc(cc, Scratch0);
+            A.Setcc(cc, z);
         }
-        FromGpr(L(v), Scratch0);
+        FinishGpr(v, z);
         break;
     }
     case Op::Select: {
@@ -1319,10 +1388,18 @@ void Gen::EmitInst(ValueId v) {
                 A.MovRI(d, L(b).imm);
             else
                 ToGpr(d, L(b));
+            // The compare needs r11 only for an operand neither in a register nor an immediate.
+            ValueId cb = F.Operand(c, 1);
+            bool early = L(a).kind == Loc::Imm && F.Operand(c, 0) != m_foldedLoad &&
+                         (L(cb).kind == Loc::Gp || (L(cb).kind == Loc::Imm && ImmFits(L(cb).imm, IsWide(F.I(cb).ty))));
+            if (early)
+                A.MovRI(Scratch1, L(a).imm);
             bool feq, fne;
             Cc cc = Compare(c, feq, fne);
             Gpr ra;
-            if (L(a).kind == Loc::Imm) {
+            if (early) {
+                ra = Scratch1;
+            } else if (L(a).kind == Loc::Imm) {
                 A.MovRIKeepFlags(Scratch1, L(a).imm);
                 ra = Scratch1;
             } else {
@@ -1924,7 +2001,11 @@ void Gen::Emit() {
                     m_loopHead[s.target] = 1;
     for (usize i = 0; i < m_order.size() && m_error.empty(); ++i)
         EmitBlock(m_order[i], i + 1 < m_order.size() ? m_order[i + 1] : None);
-    A.Finish();
+    A.FinishShort();
+    for (Reloc& r : m_relocs)
+        r.offset = A.Moved(r.offset);
+    for (auto& use : m_literalUses)
+        use.first = A.Moved(use.first);
     if (m_literals.empty())
         return;
     std::vector<u8>& code = A.Code();
