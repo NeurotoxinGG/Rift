@@ -35,6 +35,8 @@ std::vector<u8> JarOfDirectory(const std::string& dir);
 std::vector<u8> JarOf(const std::vector<std::pair<std::string, std::vector<u8>>>& files);
 // The bundled jar holding the class library classes the program can use.
 constexpr const char* LibraryJarName = "rift-jdk.jar";
+// The bundled files of the class library's home that the library reads, such as time zones and security settings.
+constexpr const char* HomeJarName = "rift-home.jar";
 // Writes a copy of the running executable with payload as an added .rift section.
 bool WriteExecutable(const std::string& path, std::span<const u8> payload, std::string& error);
 // Writes the runtime with the linker's code and address table as sections of their own, and payload.

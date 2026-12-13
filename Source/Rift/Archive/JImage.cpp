@@ -83,7 +83,10 @@ bool JImage::Open(const std::string& path) {
         std::string_view ext = String(u32(attrs[AttrExtension]));
         if (!ext.empty())
             name.append(".").append(ext);
-        m_index.emplace(std::move(name), Location{attrs[AttrOffset], attrs[AttrCompressed], attrs[AttrUncompressed]});
+        Location loc{attrs[AttrOffset], attrs[AttrCompressed], attrs[AttrUncompressed], module};
+        if (name == "module-info.class")
+            m_moduleInfos.emplace(std::string(module), loc);
+        m_index.emplace(std::move(name), loc);
     }
     return true;
 }
@@ -92,7 +95,10 @@ bool JImage::Read(std::string_view path, std::vector<u8>& out) const {
     auto it = m_index.find(std::string(path));
     if (it == m_index.end())
         return false;
-    const Location& loc = it->second;
+    return ReadLocation(it->second, out);
+}
+
+bool JImage::ReadLocation(const Location& loc, std::vector<u8>& out) const {
     if (loc.compressed)
         return false;
     usize start = m_indexSize + usize(loc.offset);

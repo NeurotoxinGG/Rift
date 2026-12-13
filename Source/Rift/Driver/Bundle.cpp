@@ -356,6 +356,7 @@ int RunBundle(std::span<const u8> payload, int argc, char** argv) {
     fs::path cache = fs::temp_directory_path(ec) / std::format("rift-{:016x}", hash);
     fs::create_directories(cache, ec);
     std::vector<std::string> entries;
+    std::string javaHome;
     for (usize i = 0; i < b.jarViews.size(); ++i) {
         auto& [name, data] = b.jarViews[i];
         fs::path file = cache / std::format("{}-{}", i, name);
@@ -368,6 +369,26 @@ int RunBundle(std::span<const u8> payload, int argc, char** argv) {
             fs::rename(part, file, ec);
         }
         std::string path = file.string();
+        if (name == HomeJarName) {
+            fs::path home = cache / "home";
+            if (!fs::exists(home / ".done", ec)) {
+                ZipArchive zip;
+                if (zip.Open(path)) {
+                    for (const ZipEntry& e : zip.Entries()) {
+                        std::vector<u8> bytes;
+                        if (!zip.Extract(e, bytes))
+                            continue;
+                        fs::path out = home / std::string(e.name);
+                        fs::create_directories(out.parent_path(), ec);
+                        std::ofstream(out, std::ios::binary)
+                            .write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+                    }
+                    std::ofstream(home / ".done") << "1";
+                }
+            }
+            javaHome = home.string();
+            continue;
+        }
         if (!cp.AddJar(path, err, name == LibraryJarName)) {
             std::fprintf(stderr, "%s: %s\n", name.c_str(), err.c_str());
             return 1;
@@ -388,6 +409,8 @@ int RunBundle(std::span<const u8> payload, int argc, char** argv) {
     for (int i = 1; i < argc; ++i)
         args.push_back(argv[i]);
     Runtime::Vm vm(universe, cp, entries);
+    if (!javaHome.empty())
+        vm.SetProperty("java.home", javaHome);
     for (const std::string& d : b.defines) {
         usize eq = d.find('=');
         vm.SetProperty(d.substr(0, eq), eq == std::string::npos ? "" : d.substr(eq + 1));

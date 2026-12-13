@@ -346,6 +346,10 @@ u64 VmProperties(VmThread& t, const u64*) {
         cp += e;
     }
     std::string home = vm.U().Lookup("java/lang/Object") ? Env("RIFT_JAVA_HOME", "C:\\Program Files\\Java\\27") : "";
+    // An executable carries its own copy of the class library's files.
+    for (const auto& [k, v] : vm.Properties())
+        if (k == "java.home")
+            home = v;
     std::vector<std::string> kv = {
         "java.home", home,
         "java.vm.specification.name", "Java Virtual Machine Specification",
@@ -371,6 +375,8 @@ u64 VmProperties(VmThread& t, const u64*) {
         "java.awt.headless", "true",
     };
     for (const auto& [k, v] : vm.Properties()) {
+        if (k == "java.home")
+            continue;
         kv.push_back(k);
         kv.push_back(v);
     }

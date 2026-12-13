@@ -1,6 +1,7 @@
 #include "Rift/Driver/BuildCommand.h"
 
 #include "Rift/Analysis/PointsTo.h"
+#include "Rift/Archive/JImageWriter.h"
 #include "Rift/Cli/Command.h"
 #include "Rift/Cli/Diagnostics.h"
 #include "Rift/Cli/Progress.h"
@@ -15,12 +16,14 @@
 #include "Rift/Universe/Universe.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <filesystem>
 #include <iterator>
 #include <cstdio>
 #include <format>
 #include <fstream>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace Rift::Driver {
@@ -43,9 +46,19 @@ void PoolClassNames(std::span<const u8> b, std::vector<std::string>& out) {
                 return;
             std::string_view s(reinterpret_cast<const char*>(b.data() + at + 3), len);
             at += 3 + len;
-            // A plain internal name, or the L...; types inside a descriptor or signature.
-            if (s.find('/') == std::string_view::npos)
+            // A dotted name, as reflection and the module system's provider lists spell classes.
+            if (s.find('/') == std::string_view::npos) {
+                bool dotted = s.size() > 2 && s.find('.') != std::string_view::npos && s.front() != '.' && s.back() != '.';
+                for (char ch : s)
+                    dotted &= std::isalnum(u8(ch)) || ch == '.' || ch == '_' || ch == '$';
+                if (dotted) {
+                    std::string n(s);
+                    std::replace(n.begin(), n.end(), '.', '/');
+                    out.push_back(std::move(n));
+                }
                 break;
+            }
+            // A plain internal name, or the L...; types inside a descriptor or signature.
             if (s.find(';') == std::string_view::npos && s.find('(') == std::string_view::npos &&
                 s.find(' ') == std::string_view::npos && s[0] != '[') {
                 out.emplace_back(s);
@@ -78,6 +91,95 @@ void PoolClassNames(std::span<const u8> b, std::vector<std::string>& out) {
         default:
             return;
         }
+    }
+}
+
+// The modules a module descriptor requires, and the service providers it declares as service and provider internal
+// names.
+void ModuleInfo(std::span<const u8> b, std::vector<std::string>& required,
+                std::vector<std::pair<std::string, std::string>>& out) {
+    usize at = 0;
+    bool ok = true;
+    auto u1 = [&] { return at < b.size() ? b[at++] : (ok = false, u8(0)); };
+    auto u2 = [&] { u16 v = u16(u1() << 8); return u16(v | u1()); };
+    auto u4 = [&] { u32 v = u32(u2()) << 16; return v | u2(); };
+    at = 8;
+    u16 count = u2();
+    std::vector<std::string_view> utf8(count);
+    std::vector<u16> classes(count), modules(count);
+    for (u16 i = 1; i < count && ok; ++i) {
+        u8 tag = u1();
+        switch (tag) {
+        case 1: {
+            u16 len = u2();
+            if (at + len > b.size())
+                return;
+            utf8[i] = {reinterpret_cast<const char*>(b.data() + at), len};
+            at += len;
+            break;
+        }
+        case 7:
+            classes[i] = u2();
+            break;
+        case 19:
+            modules[i] = u2();
+            break;
+        case 3: case 4: case 9: case 10: case 11: case 12: case 17: case 18:
+            at += 4;
+            break;
+        case 5: case 6:
+            at += 8;
+            ++i;
+            break;
+        case 8: case 16: case 20:
+            at += 2;
+            break;
+        case 15:
+            at += 3;
+            break;
+        default:
+            return;
+        }
+    }
+    auto className = [&](u16 i) { return i < count && classes[i] < count ? std::string(utf8[classes[i]]) : std::string(); };
+    at += 6;
+    at += usize(u2()) * 2; // interfaces
+    for (int members = 0; members < 2 && ok; ++members) {
+        u16 n = u2();
+        for (u16 i = 0; i < n && ok; ++i) {
+            at += 6;
+            for (u16 a = u2(); a > 0 && ok; --a) {
+                at += 2;
+                at += u4();
+            }
+        }
+    }
+    for (u16 a = u2(); a > 0 && ok; --a) {
+        u16 nameIndex = u2();
+        std::string_view name = nameIndex < count ? utf8[nameIndex] : std::string_view();
+        u32 len = u4();
+        usize end = at + len;
+        if (name == "Module") {
+            at += 6;
+            for (u16 n = u2(); n > 0 && ok; --n) {
+                u16 m = u2();
+                if (m < count && modules[m] < count)
+                    required.emplace_back(utf8[modules[m]]);
+                at += 4;
+            }
+            for (int table = 0; table < 2; ++table)
+                for (u16 n = u2(); n > 0 && ok; --n) {
+                    at += 4; // exports or opens: package and flags
+                    at += usize(u2()) * 2;
+                }
+            at += usize(u2()) * 2; // uses
+            for (u16 n = u2(); n > 0 && ok; --n) {
+                std::string service = className(u2());
+                for (u16 k = u2(); k > 0 && ok; --k)
+                    out.emplace_back(service, className(u2()));
+            }
+        }
+        at = end;
     }
 }
 
@@ -195,26 +297,181 @@ int Build(const Args& args) {
             // That is every class library class the program loaded, and the closure of the classes their constant
             // pools name, which covers annotation types and classes found by name in the library itself.
             std::vector<std::pair<std::string, std::vector<u8>>> library;
-            std::unordered_set<std::string> seen;
+            std::unordered_set<std::string> seen, packages, subpackages, kept;
+            std::unordered_map<std::string, std::vector<std::string>> byPackage, resources;
+            cp.ForEachLibraryFile([&](std::string_view n) {
+                usize slash = n.rfind('/');
+                if (slash == std::string_view::npos)
+                    return;
+                if (n.ends_with(".class"))
+                    byPackage[std::string(n.substr(0, slash))].emplace_back(n.substr(0, n.size() - 6));
+                else
+                    resources[std::string(n.substr(0, slash))].emplace_back(n);
+            });
             std::vector<std::string> work;
             for (JClass* c : universe.Classes())
                 if (!c->IsArray() && !c->isPrimitive && cp.IsLibraryClass(c->name))
                     work.emplace_back(symbols.Str(c->name));
+            // The closure stays inside the modules of the classes the program loaded.
+            std::unordered_map<std::string, std::string> moduleOf;
+            cp.ForEachLibraryModuleFile([&](std::string_view path, std::string_view module) {
+                if (path.ends_with(".class"))
+                    moduleOf.emplace(path.substr(0, path.size() - 6), module);
+            });
+            std::unordered_set<std::string> usedModules{"java.base"};
+            for (const std::string& n : work)
+                if (auto it = moduleOf.find(n); it != moduleOf.end())
+                    usedModules.insert(it->second);
+            // The class library finds some classes by names it computes: root locale data, protocol handlers,
+            // charsets and security providers. Each family comes whole.
+            for (const char* family : {"sun/text/resources", "sun/util/resources", "sun/net/www/protocol/",
+                                       "sun/nio/cs", "sun/security/provider", "sun/security/ssl", "sun/security/rsa",
+                                       "sun/security/ec", "com/sun/crypto/provider"})
+                for (auto& [package, names] : byPackage) {
+                    std::string_view f(family);
+                    bool member = f.ends_with('/') ? package.starts_with(f)
+                                                   : package == f || (package.starts_with(f) && package[f.size()] == '/' &&
+                                                                      package.find("/ext", f.size()) == std::string::npos);
+                    if (member)
+                        for (const std::string& n : names)
+                            work.push_back(n);
+                }
+            std::vector<std::pair<std::string, std::string>> provides;
+            std::unordered_map<std::string, std::vector<std::string>> requiresOf;
+            cp.ForEachLibraryModuleInfo([&](std::string_view module, std::span<const u8> bytes) {
+                ModuleInfo(bytes, requiresOf[std::string(module)], provides);
+            });
+            // A module brings the modules it requires into the module graph, and with them their providers.
+            auto requireAll = [&] {
+                std::vector<std::string> todo(usedModules.begin(), usedModules.end());
+                while (!todo.empty()) {
+                    std::string m = std::move(todo.back());
+                    todo.pop_back();
+                    for (const std::string& r : requiresOf[m])
+                        if (usedModules.insert(r).second)
+                            todo.push_back(r);
+                }
+            };
+            requireAll();
+            for (bool more = true; more;) {
             while (!work.empty()) {
                 std::string name = std::move(work.back());
                 work.pop_back();
                 if (!seen.insert(name).second)
+                    continue;
+                if (auto it = moduleOf.find(name); it != moduleOf.end() && !usedModules.contains(it->second))
                     continue;
                 std::vector<u8> data;
                 bool isLibrary = false;
                 if (!cp.Read(name + ".class", data, isLibrary) || !isLibrary)
                     continue;
                 PoolClassNames(data, work);
+                kept.insert(name);
                 library.emplace_back(name + ".class", std::move(data));
+                // Classes found by computed names, such as locale data and providers, live beside the ones named.
+                if (usize slash = name.rfind('/'); slash != std::string::npos && packages.insert(name.substr(0, slash)).second) {
+                    std::string package = name.substr(0, slash);
+                    for (const std::string& sibling : byPackage[package])
+                        work.push_back(sibling);
+                    // And those one package down, such as the root locale data beside the classes that load it.
+                    if (!subpackages.contains(package))
+                        for (auto& [other, names] : byPackage)
+                            if (other.size() > package.size() && other.starts_with(package) &&
+                                other[package.size()] == '/' && other.find('/', package.size() + 1) == std::string::npos &&
+                                subpackages.insert(other).second)
+                                for (const std::string& n : names)
+                                    work.push_back(n);
+                    for (const std::string& file : resources[package]) {
+                        std::vector<u8> bytes;
+                        bool fromLibrary = false;
+                        if (cp.Read(file, bytes, fromLibrary) && fromLibrary)
+                            library.emplace_back(file, std::move(bytes));
+                    }
+                }
+            }
+            // A bundled service brings the providers the library's modules declare for it, with their modules.
+            more = false;
+            // Providers in modules the program does not use otherwise come only from a few platform modules; tools,
+            // extra locales and charsets, and optional security providers stay out.
+            static const std::unordered_set<std::string> providerModules{"jdk.management", "jdk.zipfs",
+                                                                         "jdk.crypto.mscapi", "jdk.crypto.ec"};
+            for (auto& [service, provider] : provides)
+                if (kept.contains(service) && !kept.contains(provider) && !provider.empty()) {
+                    auto it = moduleOf.find(provider);
+                    if (it != moduleOf.end() && !usedModules.contains(it->second) && !providerModules.contains(it->second))
+                        continue;
+                    if (it != moduleOf.end() && usedModules.insert(it->second).second) {
+                        requireAll();
+                        // The new module's classes the closure passed over before are wanted now.
+                        for (const std::string& n : seen)
+                            if (!kept.contains(n))
+                                work.push_back(n);
+                        seen = kept;
+                    }
+                    seen.erase(provider);
+                    work.push_back(provider);
+                    more = true;
+                }
             }
             if (std::getenv("RIFT_IMAGE_STATS"))
                 std::fprintf(stderr, "library: %zu classes\n", library.size());
             b.jars.push_back({LibraryJarName, JarOf(library)});
+            // The boot module graph holds only the bundled modules, so the library never looks for the rest.
+            std::string limit;
+            for (const std::string& m : usedModules)
+                limit += (limit.empty() ? "" : ",") + m;
+            b.defines.push_back("jdk.module.limitmods=" + limit);
+            // The class library's own files outside its classes: settings, time zones, certificates and fonts.
+            if (std::string lib = AutoDetectJdk(); !lib.empty() && lib.ends_with("/lib/modules")) {
+                namespace fs = std::filesystem;
+                fs::path home = fs::path(lib).parent_path().parent_path();
+                std::vector<std::pair<std::string, std::vector<u8>>> files;
+                std::error_code ec;
+                auto add = [&](const fs::path& p) {
+                    std::ifstream in(p, std::ios::binary);
+                    files.emplace_back(fs::relative(p, home, ec).generic_string(),
+                                       std::vector<u8>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
+                };
+                for (const char* dir : {"conf", "lib/security"})
+                    for (auto it = fs::recursive_directory_iterator(home / dir, ec); !ec && it != fs::recursive_directory_iterator(); ++it)
+                        if (it->is_regular_file())
+                            add(it->path());
+                for (const char* file : {"lib/tzdb.dat", "lib/tzmappings", "lib/fontconfig.bfc", "lib/psfontj2d.properties"})
+                    if (fs::is_regular_file(home / file, ec))
+                        add(home / file);
+                // The module image the class library reads its own resources from: those of every module the
+                // bundled classes come from.
+                u32 version = 1u << 16;
+                if (std::ifstream real(lib, std::ios::binary); real) {
+                    u32 head[2] = {};
+                    real.read(reinterpret_cast<char*>(head), sizeof head);
+                    if (head[0] == 0xCAFEDADAu)
+                        version = head[1];
+                }
+                std::unordered_set<std::string> bundled, modules;
+                for (const auto& [file, bytes] : library)
+                    bundled.insert(file);
+                std::vector<std::pair<std::string, std::string>> moduleFiles;
+                cp.ForEachLibraryModuleFile([&](std::string_view path, std::string_view module) {
+                    if (bundled.contains(std::string(path)))
+                        modules.emplace(module);
+                    if (!path.ends_with(".class"))
+                        moduleFiles.emplace_back(module, path);
+                });
+                std::vector<JImageEntry> imageEntries;
+                for (auto& [module, path] : moduleFiles) {
+                    std::vector<u8> bytes;
+                    bool fromLibrary = false;
+                    if (modules.contains(module) && cp.Read(path, bytes, fromLibrary) && fromLibrary)
+                        imageEntries.push_back({module, path, std::move(bytes)});
+                }
+                std::vector<u8> image = WriteJImage(version, imageEntries);
+                if (std::getenv("RIFT_IMAGE_STATS"))
+                    std::fprintf(stderr, "home: %zu modules, %zu resources, image %zu KiB\n", modules.size(),
+                                 imageEntries.size(), image.size() >> 10);
+                files.emplace_back("lib/modules", std::move(image));
+                b.jars.push_back({HomeJarName, JarOf(files)});
+            }
             Link::Linker linker;
             std::string why;
             if (!linker.Layout(image, why)) {

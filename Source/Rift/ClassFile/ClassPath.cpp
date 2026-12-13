@@ -42,6 +42,29 @@ bool ClassPath::AddDirectory(const std::string& path, bool library) {
     return true;
 }
 
+void ClassPath::ForEachLibraryFile(const std::function<void(std::string_view)>& f) const {
+    for (const auto& [image, library] : m_images)
+        if (library)
+            image->ForEach([&](std::string_view n) {
+                if (n != "module-info.class")
+                    f(n);
+            });
+}
+
+void ClassPath::ForEachLibraryModuleFile(
+    const std::function<void(std::string_view, std::string_view)>& f) const {
+    for (const auto& [image, library] : m_images)
+        if (library)
+            image->ForEachInModule([&](std::string_view n, std::string_view m) { f(n, m); });
+}
+
+void ClassPath::ForEachLibraryModuleInfo(
+    const std::function<void(std::string_view, std::span<const u8>)>& f) const {
+    for (const auto& [image, library] : m_images)
+        if (library)
+            image->ForEachModuleInfo([&](std::string_view m, const std::vector<u8>& b) { f(m, b); });
+}
+
 void ClassPath::ForEachClassName(const std::function<void(std::string_view)>& f, bool includeLibrary) const {
     for (const auto& [image, library] : m_images)
         if (includeLibrary || !library)
