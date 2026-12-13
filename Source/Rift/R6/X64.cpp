@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace Rift::R6 {
 
@@ -48,25 +50,70 @@ void Assembler::Finish() {
 void Assembler::FinishShort() {
     struct Item {
         u32 start, size, align; // align 0 for a jump
-        u32 fixup;
+        u32 label;
+        bool jcc;
+        u8 cc;
         u32 newStart = 0, newSize = 0;
         bool shortForm = true;
+        bool dead = false;
     };
     std::vector<Item> items;
-    for (u32 i = 0; i < m_fixups.size(); ++i) {
-        const Fixup& f = m_fixups[i];
+    for (const Fixup& f : m_fixups) {
         if (f.kind == 1)
-            items.push_back({f.at - 1, 5, 0, i});
+            items.push_back({f.at - 1, 5, 0, f.label, false, 0});
         else if (f.kind == 2)
-            items.push_back({f.at - 2, 6, 0, i});
+            items.push_back({f.at - 2, 6, 0, f.label, true, u8(m_code[f.at - 1] & 15)});
     }
     for (auto [at, bytes] : m_aligns) {
         u32 pad = (bytes - at % bytes) % bytes;
-        items.push_back({at, pad, bytes, ~0u});
+        items.push_back({at, pad, bytes, ~0u, false, 0});
     }
     std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
         return a.start < b.start || (a.start == b.start && a.align > b.align);
     });
+    // A jump to a jump goes straight to the final target.
+    std::unordered_map<u32, u32> jmpAt;
+    for (u32 i = 0; i < items.size(); ++i)
+        if (!items[i].align && !items[i].jcc)
+            jmpAt[items[i].start] = i;
+    for (u32 i = 0; i < items.size(); ++i) {
+        Item& it = items[i];
+        if (it.align)
+            continue;
+        for (int hops = 0; hops < 8; ++hops) {
+            auto j = jmpAt.find(m_labels[it.label]);
+            if (j == jmpAt.end() || j->second == i || items[j->second].label == it.label)
+                break;
+            it.label = items[j->second].label;
+        }
+    }
+    std::unordered_set<u32> targeted;
+    for (const Item& it : items)
+        if (!it.align)
+            targeted.insert(m_labels[it.label]);
+    for (const Fixup& f : m_fixups)
+        if (f.kind == 0)
+            targeted.insert(m_labels[f.label]);
+    for (usize i = 0; i < items.size(); ++i) {
+        Item& it = items[i];
+        if (it.align)
+            continue;
+        // A jump to the instruction after it does nothing.
+        if (m_labels[it.label] == it.start + it.size) {
+            it.dead = true;
+            continue;
+        }
+        // jcc over a jmp: the inverse jcc to the jmp's target.
+        if (it.jcc && i + 1 < items.size()) {
+            Item& next = items[i + 1];
+            if (!next.align && !next.jcc && !next.dead && next.start == it.start + it.size &&
+                m_labels[it.label] == next.start + next.size && !targeted.contains(next.start)) {
+                it.cc ^= 1;
+                it.label = next.label;
+                next.dead = true;
+            }
+        }
+    }
     // A label at the start of padding stays before it; one bound after empty padding goes after the new padding.
     std::vector<u32> keys(items.size());
     for (usize i = 0; i < items.size(); ++i)
@@ -82,14 +129,17 @@ void Assembler::FinishShort() {
         for (usize i = 0; i < items.size(); ++i) {
             Item& it = items[i];
             it.newStart = u32(i64(it.start) - delta);
-            it.newSize = it.align ? (it.align - it.newStart % it.align) % it.align : it.shortForm ? 2 : it.size;
+            it.newSize = it.align ? (it.align - it.newStart % it.align) % it.align
+                         : it.dead        ? 0
+                         : it.shortForm   ? 2
+                                          : it.size;
             delta += i64(it.size) - i64(it.newSize);
             deltas[i] = i32(delta);
         }
         for (Item& it : items) {
-            if (it.align || !it.shortForm)
+            if (it.align || it.dead || !it.shortForm)
                 continue;
-            i64 rel = i64(map(m_labels[m_fixups[it.fixup].label])) - i64(it.newStart + 2);
+            i64 rel = i64(map(m_labels[it.label])) - i64(it.newStart + 2);
             if (!FitsI8(rel)) {
                 it.shortForm = false;
                 changed = true;
@@ -121,10 +171,11 @@ void Assembler::FinishShort() {
             }
             continue;
         }
-        const Fixup& f = m_fixups[it.fixup];
-        i64 target = map(m_labels[f.label]);
-        bool jcc = f.kind == 2;
-        u8 cc = jcc ? m_code[it.start + 1] & 15 : 0;
+        if (it.dead)
+            continue;
+        i64 target = map(m_labels[it.label]);
+        bool jcc = it.jcc;
+        u8 cc = it.cc;
         if (it.shortForm) {
             code.push_back(jcc ? u8(0x70 | cc) : 0xeb);
             code.push_back(u8(i8(target - i64(it.newStart + 2))));
