@@ -3,6 +3,8 @@
 #include "Rift/Analysis/Dominators.h"
 #include "Rift/Universe/Universe.h"
 
+#include <algorithm>
+#include <functional>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -36,10 +38,95 @@ public:
 private:
     // One step of the chain run ahead of the fast copy.
     struct Item {
-        enum Kind : u8 { Class, NonNull, Load } kind;
-        ValueId value; // the ClassIs, the NullCheck, or the GetField
+        enum Kind : u8 { Class, NonNull, Load, Index, Range } kind;
+        ValueId value; // the ClassIs, the NullCheck, the GetField or the BoundsCheck
         bool test = false;
+        // Range: the index is a counter from init stepping by one while below limit (or at most it), plus offset.
+        ValueId init = NoIndex, limit = NoIndex;
+        i32 offset = 0;
+        bool inclusive = false;
     };
+
+    static bool ConstI32(const Graph& g, ValueId v, i32& out) {
+        if (g.V(v).op != Op::Const || g.V(v).type != Type::I32)
+            return false;
+        out = i32(u32(g.V(v).aux));
+        return true;
+    }
+
+    // Whether idx is a counter of the loop plus a constant: one that enters at init, steps by one on every back
+    // edge, and is below limit (or at most it) under a test that every back edge passes.
+    bool CounterRange(const Analysis::Loop& loop, ValueId idx, BlockId at, Item& it,
+                      const std::function<bool(ValueId)>& avail) const {
+        ValueId p = idx;
+        i32 c = 0;
+        if (G.V(idx).op == Op::Add) {
+            if (ConstI32(G, G.Operand(idx, 1), c))
+                p = G.Operand(idx, 0);
+            else if (ConstI32(G, G.Operand(idx, 0), c))
+                p = G.Operand(idx, 1);
+        }
+        BlockId h = loop.header;
+        if (G.V(p).op != Op::Param || G.V(p).type != Type::I32 || G.V(p).block != h)
+            return false;
+        auto inLoop = [&](BlockId b) { return std::find(loop.blocks.begin(), loop.blocks.end(), b) != loop.blocks.end(); };
+        u32 index = u32(G.V(p).aux);
+        std::vector<ValueId> scratch;
+        std::vector<BlockId> latches;
+        ValueId init = NoIndex;
+        for (const PredEdge& pe : G.B(h).preds) {
+            ValueId arg = G.EdgeArgs(pe.block, pe.succIndex, scratch)[index];
+            if (inLoop(pe.block)) {
+                i32 one;
+                bool step = G.V(arg).op == Op::Add && ((G.Operand(arg, 0) == p && ConstI32(G, G.Operand(arg, 1), one)) ||
+                                                       (G.Operand(arg, 1) == p && ConstI32(G, G.Operand(arg, 0), one))) &&
+                            one == 1;
+                if (!step && arg != p)
+                    return false;
+                latches.push_back(pe.block);
+            } else {
+                if (init != NoIndex && init != arg)
+                    return false;
+                init = arg;
+            }
+        }
+        if (init == NoIndex)
+            return false;
+        for (BlockId d = at; inLoop(d);) {
+            const Block& blk = G.B(d);
+            if (blk.preds.size() == 1 && inLoop(blk.preds[0].block)) {
+                const PredEdge& pe = blk.preds[0];
+                ValueId term = G.Terminator(pe.block);
+                if (term != NoIndex && G.V(term).op == Op::Branch && G.B(pe.block).succs[0].target != G.B(pe.block).succs[1].target) {
+                    ValueId cond = G.Operand(term, 0);
+                    const Value& cv = G.V(cond);
+                    if (cv.op == Op::Compare && !(cv.aux & CompareUnordered) && G.V(G.Operand(cond, 0)).type == Type::I32) {
+                        Cond k = CompareCond(cv.aux);
+                        if (pe.succIndex != 0)
+                            k = Negate(k);
+                        ValueId a = G.Operand(cond, 0), b = G.Operand(cond, 1);
+                        if (b == p && a != p) {
+                            std::swap(a, b);
+                            k = Swap(k);
+                        }
+                        if (a == p && (k == Cond::Lt || k == Cond::Le) && avail(b) &&
+                            std::all_of(latches.begin(), latches.end(), [&](BlockId l) { return m_dom.Dominates(d, l); })) {
+                            it.init = init;
+                            it.limit = b;
+                            it.offset = c;
+                            it.inclusive = k == Cond::Le;
+                            return true;
+                        }
+                    }
+                }
+            }
+            BlockId idom = m_dom.Idom(d);
+            if (idom == d || d == h)
+                break;
+            d = idom;
+        }
+        return false;
+    }
 
     bool InRegion(ValueId v) const { return m_in[G.V(v).block]; }
 
@@ -112,7 +199,7 @@ private:
             for (BlockId b : loop.blocks)
                 for (ValueId v = G.B(b).first; v != NoIndex && m_items.size() < MaxChecks; v = G.V(v).next) {
                     const Value& x = G.V(v);
-                    if (m_avail.count(v) || m_speculated.count(v))
+                    if (m_avail.count(v) || m_speculated.count(v) || m_elided.count(v))
                         continue;
                     if (x.op == Op::ClassIs) {
                         ValueId r = G.Operand(v, 0);
@@ -134,6 +221,20 @@ private:
                             m_class[v] = it->second;
                         m_avail.insert(v);
                         changed = true;
+                    } else if (x.op == Op::BoundsCheck) {
+                        ValueId arr = G.Operand(v, 0), idx = G.Operand(v, 1);
+                        if (!avail(arr) || !nonNull(arr))
+                            continue;
+                        Item it{Item::Index, v};
+                        if (!avail(idx) && !CounterRange(loop, idx, b, it, avail))
+                            continue;
+                        if (it.limit != NoIndex)
+                            it.kind = Item::Range;
+                        else
+                            m_avail.insert(v);
+                        m_items.push_back(it);
+                        m_elided.insert(v);
+                        learned = changed = true;
                     } else if (x.op == Op::GetField) {
                         ValueId o = G.Operand(v, 0);
                         const JField* f = x.Ptr<JField>();
@@ -164,6 +265,7 @@ private:
         if (size > MaxRegion || tries)
             return false;
         m_speculated.clear();
+        m_elided.clear();
         m_stored.clear();
         for (BlockId b : m_region)
             G.ForEachValue(b, [&](ValueId v) {
@@ -292,6 +394,29 @@ private:
                 map[it.value] = get(r);
                 break;
             }
+            case Item::Index:
+            case Item::Range: {
+                ValueId arr = get(G.Operand(it.value, 0));
+                ValueId len = G.Append(cur, Op::ArrayLength, Type::I32, {arr});
+                if (it.kind == Item::Index) {
+                    ValueId idx = get(G.Operand(it.value, 1));
+                    fail(G.Append(cur, Op::Compare, Type::Bool, {idx, len}, u64(Cond::Below)));
+                    map[it.value] = idx;
+                } else {
+                    // In 64 bits nothing overflows: init + offset >= 0 and limit + offset (+ 1 when inclusive) <= length.
+                    auto wide = [&](ValueId x) { return G.Append(cur, Op::Convert, Type::I64, {get(x)}); };
+                    ValueId off = G.Append(cur, Op::Const, Type::I64, {}, u64(i64(it.offset)));
+                    ValueId lo = G.Append(cur, Op::Add, Type::I64, {wide(it.init), off});
+                    ValueId zero = G.Append(cur, Op::Const, Type::I64, {}, 0);
+                    fail(G.Append(cur, Op::Compare, Type::Bool, {lo, zero}, u64(Cond::Ge)));
+                    ValueId end = G.Append(cur, Op::Const, Type::I64, {}, u64(i64(it.offset) + (it.inclusive ? 1 : 0)));
+                    ValueId hi = G.Append(cur, Op::Add, Type::I64, {wide(it.limit), end});
+                    ValueId len64 = G.Append(cur, Op::Convert, Type::I64, {len});
+                    fail(G.Append(cur, Op::Compare, Type::Bool, {hi, len64}, u64(Cond::Le)));
+                }
+                ++m_stats.checks;
+                break;
+            }
             case Item::Load: {
                 const Value& x = G.V(it.value);
                 ValueId o = G.Operand(it.value, 0);
@@ -330,8 +455,12 @@ private:
             BlockId c = blocks[b];
             for (ValueId v = G.B(b).first; v != NoIndex; v = G.V(v).next) {
                 const Value x = G.V(v);
-                if (map.count(v))
+                if (map.count(v) && !m_elided.count(v))
                     continue;
+                if (m_elided.count(v)) {
+                    map[v] = get(G.Operand(v, 1));
+                    continue;
+                }
                 if (IsTerminator(x.op)) {
                     const auto& succs = G.B(b).succs;
                     u32 edgeArgs = 0;
@@ -409,6 +538,7 @@ private:
     std::vector<Item> m_items;
     std::unordered_set<ValueId> m_avail;
     std::unordered_set<ValueId> m_speculated;
+    std::unordered_set<ValueId> m_elided; // bounds checks the chain decides for the whole loop
     std::unordered_set<ValueId> m_nonNull;
     std::unordered_set<const JField*> m_stored;
     std::unordered_map<ValueId, JClass*> m_class;
