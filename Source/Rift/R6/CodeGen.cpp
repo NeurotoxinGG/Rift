@@ -393,6 +393,12 @@ void Gen::Number() {
             for (u32 i = 0; i < s.argCount; ++i)
                 ++m_uses[F.EdgeArg(s, i)];
     }
+    // An argument to a parameter nobody reads is not a use: the edge moves nothing there.
+    for (BlockId b : m_order)
+        for (const Succ& s : F.B(b).succs)
+            for (u32 i = 0; i < s.argCount; ++i)
+                if (!m_uses[F.B(s.target).params[i]])
+                    --m_uses[F.EdgeArg(s, i)];
 }
 
 void Gen::Liveness() {
@@ -569,7 +575,8 @@ void Gen::Allocate() {
     std::vector<ValueId> order;
     for (BlockId b : m_order) {
         for (ValueId v : F.B(b).params)
-            order.push_back(v);
+            if (m_uses[v])
+                order.push_back(v);
         for (ValueId v : F.B(b).insts)
             if (Needed(v))
                 order.push_back(v);
@@ -1267,7 +1274,7 @@ void Gen::Layout() {
     off += 8 * m_spillSlots;
     for (BlockId b : m_order)
         for (ValueId v : F.B(b).insts)
-            if (F.I(v).op == Op::StackAddr) {
+            if (F.I(v).op == Op::StackAddr && m_uses[v]) {
                 areas = true;
                 off = (off + 15) & ~15u;
                 m_areaOffset[v] = i32(off);
