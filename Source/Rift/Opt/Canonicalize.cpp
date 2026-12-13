@@ -143,6 +143,7 @@ private:
     bool SimplifyTerminator(ValueId v);
     void CollapseTryJump(BlockId b);
     bool SimplifyParams();
+    void MeetArgStamps(BlockId b, u32 i);
     std::optional<bool> InstanceOfResult(ValueId obj, JClass* c) const;
     bool MergeBlocks();
     bool ThreadJumps();
@@ -500,6 +501,12 @@ ValueId Canonicalizer::SimplifyGuard(ValueId v) {
         for (ValueId p = x.prev; p != NoIndex; p = m_g.V(p).prev)
             if (m_g.V(p).op == Op::NullCheck && m_g.Operand(p, 0) == a)
                 return removed(p);
+        // Inlining may have given the operand a class the check, built from a parameter, did not know.
+        if (const Stamp& in = m_g.StampOf(a); in.klass && !m_g.StampOf(v).klass) {
+            m_g.StampOf(v).klass = in.klass;
+            m_g.StampOf(v).flags |= in.flags & Stamp::Exact;
+            PushUsers(v);
+        }
         break;
     case Op::DivZeroCheck:
         if (IsConst(a) && IntOf(a) != 0)
@@ -768,6 +775,37 @@ bool Canonicalizer::SimplifyTerminator(ValueId v) {
     return false;
 }
 
+// A reference parameter whose arguments all have one class has it too, and is non-null or exact when they all are.
+void Canonicalizer::MeetArgStamps(BlockId b, u32 i) {
+    Block& blk = m_g.B(b);
+    ValueId param = blk.params[i];
+    if (m_g.V(param).type != Type::Ref)
+        return;
+    JClass* klass = nullptr;
+    u8 flags = Stamp::NonNull | Stamp::Exact;
+    for (const PredEdge& p : blk.preds) {
+        const Edge& e = m_g.B(p.block).succs[p.succIndex];
+        ValueId arg = m_g.Operand(m_g.Terminator(p.block), e.argBegin + i);
+        if (arg == param)
+            continue;
+        const Stamp& s = m_g.StampOf(arg);
+        if (s.IsAlwaysNull()) {
+            flags &= ~Stamp::NonNull;
+            continue;
+        }
+        if (!s.klass || (klass && s.klass != klass))
+            return;
+        klass = s.klass;
+        flags &= s.flags & (Stamp::NonNull | Stamp::Exact);
+    }
+    Stamp& ps = m_g.StampOf(param);
+    if (!klass || (ps.klass && ps.klass != klass) || (ps.klass == klass && (ps.flags | flags) == ps.flags))
+        return;
+    ps.klass = klass;
+    ps.flags |= flags;
+    PushUsers(param);
+}
+
 bool Canonicalizer::SimplifyParams() {
     bool changed = false;
     std::vector<ValueId> scratch;
@@ -791,6 +829,8 @@ bool Canonicalizer::SimplifyParams() {
                 same = arg;
             }
             if (!unique || same == NoIndex) {
+                if (!unique)
+                    MeetArgStamps(b, i);
                 ++i;
                 continue;
             }
