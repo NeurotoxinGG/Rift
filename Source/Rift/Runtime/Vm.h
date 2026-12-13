@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <immintrin.h>
+#include <intrin.h>
 #include <condition_variable>
 #include <functional>
 #include <memory>
@@ -213,6 +214,7 @@ public:
         if (t)
             Leave(*t);
         Acquire();
+        m_since = __rdtsc();
         if (t)
             t->state.store(u32(ThreadState::InVm), std::memory_order_relaxed);
     }
@@ -226,7 +228,10 @@ public:
         t.state.store(u32(ThreadState::InJava));
         Release();
     }
-    bool Contended() const { return m_waiters.load(std::memory_order_relaxed) != 0; }
+    // Someone waits and the holder had the lock for a time slice: interpreted code then lets the waiter in.
+    bool Contended() const {
+        return m_waiters.load(std::memory_order_relaxed) != 0 && __rdtsc() - m_since > SliceTicks;
+    }
     // Lets a waiter in: reacquires once another thread took the lock, or after a short wait.
     void LetIn(VmThread& t) {
         Leave(t);
@@ -234,6 +239,7 @@ public:
         for (u32 i = 0; i < 4096 && m_waiters.load() != 0 && m_held.load(std::memory_order_relaxed) == 0; ++i)
             Pause();
         Acquire();
+        m_since = __rdtsc();
         t.state.store(u32(ThreadState::InVm), std::memory_order_relaxed);
     }
 
@@ -269,7 +275,9 @@ private:
         _mm_pause();
 #endif
     }
+    static constexpr u64 SliceTicks = u64(1) << 21;
     alignas(64) std::atomic<u32> m_held{0};
+    u64 m_since = 0;
     std::atomic<u32> m_waiters{0};
 };
 
