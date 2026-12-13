@@ -922,8 +922,9 @@ void Gen::Fuse() {
                 ValueId other = !operand ? v : F.Operand(c, 0) == v ? F.Operand(c, 1) : F.Operand(c, 0);
                 bool alu = ci.op == Op::Add || ci.op == Op::Sub || ci.op == Op::And || ci.op == Op::Or ||
                            ci.op == Op::Xor || ci.op == Op::Mul;
-                // load; op; store back to the same place: one operation on memory.
-                if (alu && exact && ci.op != Op::Mul && ci.ty == in.ty && other != v && m_uses[c] == 1 &&
+                // load; op; store back to the same place: one operation on memory. Not on indexed addresses:
+                // back-to-back updates of one element (mark bits) run slower than a separate load and store.
+                if (alu && exact && in.operandCount == 1 && ci.op != Op::Mul && ci.ty == in.ty && other != v && m_uses[c] == 1 &&
                     (F.Operand(c, 0) == v || ci.op != Op::Sub)) {
                     usize k = after + 1;
                     while (k < blk.insts.size() && Remat(blk.insts[k]) && F.I(blk.insts[k]).op == Op::Const)
