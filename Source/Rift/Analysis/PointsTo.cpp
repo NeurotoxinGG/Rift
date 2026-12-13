@@ -114,6 +114,8 @@ struct PointsTo::State {
     JClass* javaLangClass = nullptr;
     std::vector<u32> classObjects;
     std::unordered_set<u32> classObjectSet;
+    JMethod* current = nullptr;                             // the method being processed
+    std::unordered_map<JMethod*, JMethod*> reachedFrom;     // the method whose code first reached each
     std::unordered_set<u64> coneReflects; // api << 32 | member name of reflection on unknown classes
     std::unordered_set<u64> reflected;
     std::unordered_map<u64, JMethod*> dispatch;
@@ -470,6 +472,7 @@ struct PointsTo::State {
             return it->second;
         auto rm = std::make_unique<ReachableMethod>();
         rm->method = m;
+        reachedFrom.emplace(m, current);
         std::string_view desc = sym.Str(m->desc);
         if (!m->IsStatic())
             rm->params.push_back(NewNode(nullptr, m->owner));
@@ -933,8 +936,36 @@ struct PointsTo::State {
     PointsToStats Stats() const;
 };
 
+// Class library code that only spins classes at run time, which a closed world cannot run: Rift has its own method
+// handles and lambdas, so the library never needs it. Kept out of the analysis, it keeps the class file API out of
+// every executable.
+bool NeverRuns(std::string_view owner, std::string_view name) {
+    return (owner == "java/lang/invoke/LambdaForm" && name == "compileToBytecode") ||
+           owner == "java/lang/invoke/InvokerBytecodeGenerator" ||
+           owner == "jdk/internal/foreign/abi/BindingSpecializer" ||
+           (owner == "java/lang/reflect/ProxyGenerator" && name == "<clinit>") ||
+           (owner == "java/lang/invoke/ClassSpecializer$Factory" && name == "generateConcreteSpeciesCodeFile") ||
+           (owner == "java/lang/invoke/MethodHandleImpl$BindCaller" && name == "generateInvokerTemplate") ||
+           (owner == "java/lang/invoke/InnerClassLambdaMetafactory" && name == "spinInnerClass") ||
+           (owner == "java/lang/invoke/MethodHandles$Lookup" &&
+            (name == "makeHiddenClassDefiner" || name == "validateAndFindInternalName"));
+}
+
 void PointsTo::State::Process(ReachableMethod& rm) {
     JMethod* m = rm.method;
+    if (NeverRuns(sym.Str(m->owner->name), sym.Str(m->name))) {
+        rm.neverRuns = true;
+        return;
+    }
+    // Java methods the runtime replaces with its own: their result is any object of the declared type.
+    if (sym.Str(m->owner->name) == "java/lang/reflect/ProxyGenerator" && sym.Str(m->name) == "generateProxyClass") {
+        rm.neverRuns = true;
+        if (JClass* bytes = u.Lookup("[B")) {
+            Instantiate(bytes);
+            AddEdge(Declared(bytes), rm.ret);
+        }
+        return;
+    }
     if (m->IsNative()) {
         if (nativeSet.insert(m).second)
             natives.push_back(m);
@@ -1153,7 +1184,9 @@ void PointsTo::State::Run(const std::function<void(const PointsToStats&)>& progr
         if (!toBuild.empty()) {
             ReachableMethod* rm = toBuild.back();
             toBuild.pop_back();
+            current = rm->method;
             Process(*rm);
+            current = nullptr;
         } else {
             u32 n = work.back();
             work.pop_back();
@@ -1359,6 +1392,10 @@ void PointsTo::Run(const std::function<void(const PointsToStats&)>& progress) {
     while (m_s->ResolveNames());
 }
 PointsToStats PointsTo::Stats() const { return m_s->Stats(); }
+JMethod* PointsTo::ReachedFrom(JMethod* m) const {
+    auto it = m_s->reachedFrom.find(m);
+    return it == m_s->reachedFrom.end() ? nullptr : it->second;
+}
 std::span<const std::unique_ptr<ReachableMethod>> PointsTo::Methods() const { return m_s->methods; }
 std::span<JClass* const> PointsTo::Instantiated() const { return m_s->instantiatedList; }
 std::span<JMethod* const> PointsTo::ReachedNatives() const { return m_s->natives; }

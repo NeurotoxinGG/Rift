@@ -7,6 +7,7 @@
 #include "Rift/Cli/Progress.h"
 #include "Rift/ClassFile/ClassPath.h"
 #include "Rift/ClassFile/Descriptor.h"
+#include "Rift/ClassFile/Opcodes.h"
 #include "Rift/Driver/Bundle.h"
 #include "Rift/Driver/Reachability.h"
 #include "Rift/Driver/ClassPathOptions.h"
@@ -253,7 +254,8 @@ int Build(const Args& args) {
             if (path.ends_with(".class"))
                 moduleOf.emplace(path.substr(0, path.size() - 6), module);
         });
-        std::unordered_set<std::string> rooted, classNames, named, namedPackages;
+        std::unordered_set<std::string> rooted, classNames, named, namedPackages, protocolsRooted;
+        std::set<std::string> schemes{"file", "jar", "jrt"};
         std::unordered_set<const JMethod*> scanned;
         cp.ForEachClassName([&](std::string_view n) { classNames.emplace(n); });
         // The application's resources can name classes for reflection, as plugin and service lists. Those under
@@ -353,6 +355,13 @@ int Build(const Args& args) {
                 for (u32 v = 0; v < m->graph->ValueCount(); ++v)
                     if (const HIR::Value& x = m->graph->V(v); x.op == HIR::Op::ConstString) {
                         std::string_view text = symbols.Str(Symbol{u32(x.aux)});
+                        // URL schemes the application names: "https://...".
+                        if (usize colon = text.find(':'); !cp.IsLibraryClass(m->method->owner->name) && colon != std::string_view::npos && colon > 1 && colon < 12 &&
+                            std::all_of(text.begin(), text.begin() + colon,
+                                        [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); }))
+                            if (schemes.emplace(text.substr(0, colon)).second && std::getenv("RIFT_ROOT_TRACE"))
+                                std::fprintf(stderr, "[root] scheme %s from %s.%s\n", std::string(text).c_str(),
+                                             symbols.Str(m->method->owner->name).data(), symbols.Str(m->method->name).data());
                         if (usize slash = text.rfind('/'); slash != std::string_view::npos && text.size() < 300)
                             if (auto it = resourceOf.find(std::string(text.substr(slash + 1)));
                                 it != resourceOf.end() && it->second.ends_with(text.substr(text.front() == '/')) &&
@@ -417,11 +426,111 @@ int Build(const Args& args) {
                 if (applied[i] || r.action == "proxy" || (!r.trigger.empty() && !reachedOwners.contains(r.trigger)))
                     continue;
                 applied[i] = true;
+                if (r.action == "protocols") {
+                    // Protocol handlers are found by the URL's scheme: the class library's own, and those the
+                    // program names.
+                    applied[i] = false;
+                    for (const std::string& scheme : schemes) {
+                        std::string base = r.target + "/" + scheme;
+                        if (!protocolsRooted.insert(base).second)
+                            continue;
+                        for (auto& [package, names] : classesIn)
+                            if (package == base || package.starts_with(base + "/"))
+                                for (const std::string& n : names)
+                                    if (JClass* c = universe.Lookup(n); c && !c->IsInterface() && !c->IsAbstract())
+                                        for (JMethod& m : c->methods)
+                                            if (symbols.Str(m.name) == "<init>" || symbols.Str(m.name) == "<clinit>")
+                                                pta.AddRoot(&m), more = true;
+                    }
+                    continue;
+                }
+                if (r.action == "services") {
+                    // A provider's service table pairs each service type with implementation class names. An
+                    // implementation is needed once the program reaches the engine class of its type.
+                    applied[i] = false;
+                    static const std::unordered_map<std::string, std::string> engines = {
+                        {"SSLContext", "javax/net/ssl/SSLContext"},
+                        {"TrustManagerFactory", "javax/net/ssl/TrustManagerFactory"},
+                        {"KeyManagerFactory", "javax/net/ssl/KeyManagerFactory"},
+                        {"Cipher", "javax/crypto/Cipher"},
+                        {"Mac", "javax/crypto/Mac"},
+                        {"KeyGenerator", "javax/crypto/KeyGenerator"},
+                        {"KeyAgreement", "javax/crypto/KeyAgreement"},
+                        {"SecretKeyFactory", "javax/crypto/SecretKeyFactory"},
+                        {"KEM", "javax/crypto/KEM"},
+                        {"KDF", "javax/crypto/KDF"},
+                        {"MessageDigest", "java/security/MessageDigest"},
+                        {"Signature", "java/security/Signature"},
+                        {"KeyPairGenerator", "java/security/KeyPairGenerator"},
+                        {"KeyFactory", "java/security/KeyFactory"},
+                        {"SecureRandom", "java/security/SecureRandom"},
+                        {"KeyStore", "java/security/KeyStore"},
+                        {"AlgorithmParameters", "java/security/AlgorithmParameters"},
+                        {"AlgorithmParameterGenerator", "java/security/AlgorithmParameterGenerator"},
+                        {"CertificateFactory", "java/security/cert/CertificateFactory"},
+                        {"CertPathBuilder", "java/security/cert/CertPathBuilder"},
+                        {"CertPathValidator", "java/security/cert/CertPathValidator"},
+                        {"CertStore", "java/security/cert/CertStore"},
+                        {"Policy", "java/security/Policy"},
+                        {"Configuration", "javax/security/auth/login/Configuration"},
+                        {"SaslClientFactory", "javax/security/sasl/Sasl"},
+                        {"SaslServerFactory", "javax/security/sasl/Sasl"},
+                        {"GssApiMechanism", "org/ietf/jgss/GSSManager"},
+                        {"TransformService", "javax/xml/crypto/dsig/TransformService"},
+                        {"XMLSignatureFactory", "javax/xml/crypto/dsig/XMLSignatureFactory"},
+                        {"KeyInfoFactory", "javax/xml/crypto/dsig/keyinfo/KeyInfoFactory"},
+                    };
+                    JClass* pc = universe.Lookup(r.target);
+                    if (!pc || !pc->file)
+                        continue;
+                    std::vector<JClass*> owners{pc};
+                    for (JClass* k : universe.Classes())
+                        if (!k->IsArray() && symbols.Str(k->name).starts_with(r.target + "$"))
+                            owners.push_back(k);
+                    for (JClass* k : owners) {
+                        if (!k->file)
+                            continue;
+                        const ConstantPool& pool = k->file->pool;
+                        for (const MethodInfo& mi : k->file->methods) {
+                            if (!mi.code)
+                                continue;
+                            std::span<const u8> code = mi.code->bytecode;
+                            const std::string* engine = nullptr;
+                            for (u32 pc2 = 0; pc2 < code.size();) {
+                                u8 op = code[pc2];
+                                u16 index = op == 0x12 && pc2 + 1 < code.size() ? code[pc2 + 1]
+                                            : op == 0x13 && pc2 + 2 < code.size() ? u16(code[pc2 + 1] << 8 | code[pc2 + 2])
+                                                                                  : 0;
+                                if (index && pool.Tag(index) == CpTag::String) {
+                                    std::string text(symbols.Str(pool.String(index)));
+                                    if (auto e = engines.find(text); e != engines.end()) {
+                                        engine = &e->second;
+                                    } else if (engine && text.find('.') != std::string::npos) {
+                                        std::replace(text.begin(), text.end(), '.', '/');
+                                        if (classNames.contains(text) && reachedOwners.contains(*engine) &&
+                                            named.insert(text).second) {
+                                            more = true;
+                                            if (std::getenv("RIFT_ROOT_TRACE"))
+                                                std::fprintf(stderr, "[root] service %s %s\n", engine->c_str(), text.c_str());
+                                        }
+                                    }
+                                }
+                                u32 len = InstructionLength(code.data(), pc2, u32(code.size()));
+                                if (!len)
+                                    break;
+                                pc2 += len;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if (r.action == "strings") {
                     std::vector<u8> bytes;
                     bool fromLibrary = false;
                     if (cp.Read(r.target + ".class", bytes, fromLibrary))
                         DottedNames(bytes, named), more = true;
+                    if (std::getenv("RIFT_ROOT_TRACE"))
+                        std::fprintf(stderr, "[root] strings %s\n", r.target.c_str());
                     continue;
                 }
                 std::vector<std::string> targets;
@@ -607,6 +716,16 @@ int Build(const Args& args) {
                 pta.Run();
         }
     }
+    if (const char* why = std::getenv("RIFT_WHY"))
+        for (const auto& rm : pta.Methods()) {
+            std::string n = std::string(symbols.Str(rm->method->owner->name)) + "." + std::string(symbols.Str(rm->method->name));
+            if (n != why)
+                continue;
+            for (JMethod* m = rm->method; m; m = pta.ReachedFrom(m))
+                std::fprintf(stderr, "[why] %s.%s%s\n", symbols.Str(m->owner->name).data(), symbols.Str(m->name).data(),
+                             symbols.Str(m->desc).data());
+            break;
+        }
     if (const char* dump = std::getenv("RIFT_PTA_DUMP"))
         for (const auto& rm : pta.Methods()) {
             std::string owner(symbols.Str(rm->method->owner->name));
@@ -630,7 +749,8 @@ int Build(const Args& args) {
     std::vector<JMethod*> methods;
     for (const auto& m : pta.Methods())
         // Static initializers too: the executable has no interpreter.
-        if (m->method->info && m->method->info->code && !m->method->IsNative() && !m->method->IsAbstract())
+        if (m->method->info && m->method->info->code && !m->method->IsNative() && !m->method->IsAbstract() &&
+            !m->neverRuns)
             methods.push_back(m->method);
     if (std::getenv("RIFT_ROOT_TRACE"))
         for (JMethod* m : methods)

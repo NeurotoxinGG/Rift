@@ -20,6 +20,8 @@ inline constexpr std::string_view ProxyPrefix = "$RiftProxy";
 // The name of the proxy class for the interfaces in order: the same at build time and at run time.
 std::string ProxyName(Universe& u, std::span<JClass* const> interfaces);
 // The proxy class implementing the interfaces in order, made once per list.
+// The class file of the proxy class for the interfaces in order.
+std::vector<u8> ProxyBytes(Universe& u, std::span<JClass* const> interfaces);
 // When bytes is given, it receives the class file of a class made by this call.
 JClass* ProxyClass(Universe& u, std::span<JClass* const> interfaces, std::string& error,
                    std::vector<u8>* bytes = nullptr);

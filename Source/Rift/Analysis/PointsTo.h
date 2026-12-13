@@ -22,6 +22,7 @@ struct ReachableMethod {
     std::vector<u32> nodeOf;
     std::vector<u32> params;
     u32 ret = NoIndex;
+    bool neverRuns = false; // class library code the runtime never runs
 };
 
 struct PointsToStats {
@@ -66,6 +67,8 @@ public:
     std::span<const std::unique_ptr<ReachableMethod>> Methods() const;
     std::span<JClass* const> Instantiated() const;
     std::span<JMethod* const> ReachedNatives() const;
+    // The method whose code first reached m, or null for roots and methods reached outside any method's code.
+    JMethod* ReachedFrom(JMethod* m) const;
     std::span<const u32> TypesOf(const ReachableMethod& m, HIR::ValueId v) const;
     // Rewrites the reachable graphs with the results: direct calls and exact stamps.
     ApplyStats Apply();

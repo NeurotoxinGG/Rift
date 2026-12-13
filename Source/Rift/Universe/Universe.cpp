@@ -174,6 +174,12 @@ JClass* Universe::DefineClass(std::vector<u8> bytes, std::string& error) {
     if (!cf)
         return nullptr;
     usize errors = m_errors.size();
+    // A name looked up before and not found is defined now.
+    if (auto it = m_byName.find(cf->name.id); it != m_byName.end() && it->second->state == ClassState::Error) {
+        JClass* failed = it->second;
+        failed->state = ClassState::Loading;
+        failed->state = Link(failed, cf) ? ClassState::Linked : ClassState::Error;
+    }
     bool defining = m_defining;
     m_defining = true;
     JClass* c = Lookup(cf->name);

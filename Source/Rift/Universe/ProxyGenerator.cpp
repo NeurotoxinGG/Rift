@@ -69,19 +69,19 @@ std::string ProxyName(Universe& u, std::span<JClass* const> interfaces) {
             hash = (hash ^ u8(ch)) * 0x100000001b3ull;
         hash = (hash ^ ';') * 0x100000001b3ull;
         // A proxy for a package-private interface lives in that interface's package.
-        if (!(i->access & AccPublic))
-            package = std::string(n.substr(0, n.rfind('/')));
+        if (!(i->access & AccPublic)) {
+            usize slash = n.rfind('/');
+            package = slash == std::string_view::npos ? std::string() : std::string(n.substr(0, slash));
+        }
     }
-    return std::format("{}/{}{:016x}", package, ProxyPrefix, hash);
+    return std::format("{}{}{}{:016x}", package, package.empty() ? "" : "/", ProxyPrefix, hash);
 }
 
-JClass* ProxyClass(Universe& u, std::span<JClass* const> interfaces, std::string& error, std::vector<u8>* bytes) {
+std::vector<u8> ProxyBytes(Universe& u, std::span<JClass* const> interfaces) {
     std::vector<std::string> names;
     for (JClass* i : interfaces)
         names.emplace_back(u.Symbols().Str(i->name));
     std::string name = ProxyName(u, interfaces);
-    if (JClass* c = u.Loaded(name))
-        return c;
     ClassWriter w(name, "java/lang/reflect/Proxy", AccPublic | AccFinal | AccSuper | AccSynthetic);
     for (const std::string& n : names)
         w.AddInterface(n);
@@ -172,7 +172,13 @@ JClass* ProxyClass(Universe& u, std::span<JClass* const> interfaces, std::string
         w.EndMethod(0);
     }
 
-    std::vector<u8> file = w.Finish();
+    return w.Finish();
+}
+
+JClass* ProxyClass(Universe& u, std::span<JClass* const> interfaces, std::string& error, std::vector<u8>* bytes) {
+    if (JClass* c = u.Loaded(ProxyName(u, interfaces)))
+        return c;
+    std::vector<u8> file = ProxyBytes(u, interfaces);
     if (bytes)
         *bytes = file;
     return u.DefineClass(std::move(file), error);

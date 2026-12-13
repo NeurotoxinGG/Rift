@@ -30,6 +30,29 @@ u64 FindLoadedClass0(VmThread& t, const u64* a) {
     return c ? Ret(vm.Mirror(t, vm.Class(c))) : 0;
 }
 
+// ProxyGenerator.generateProxyClass(loader, name, interfaces, flags): the class file of Rift's own proxy class for the
+// interfaces, so the class library never generates proxy bytecode; defining it hands out the class a build made.
+u64 GenerateProxyClass(VmThread& t, const u64* a) {
+    Vm& vm = V(t);
+    Object* list = ArgRef(a, 2);
+    if (!list)
+        return Throw(t, "java/lang/NullPointerException", "interfaces");
+    JMethod* toArray = vm.Dispatch(list->klass, vm.Method("java/util/List", "toArray", "()[Ljava/lang/Object;"));
+    auto* array = toArray ? reinterpret_cast<Array*>(vm.Call(t, toArray, {u64(list)})) : nullptr;
+    if (t.exception)
+        return 0;
+    std::vector<JClass*> interfaces;
+    for (i32 i = 0; array && i < array->length; ++i)
+        if (RClass* c = vm.FromMirror(array->Elements<Object*>()[i]))
+            interfaces.push_back(c->jc);
+    std::vector<u8> bytes = ProxyBytes(vm.U(), interfaces);
+    auto* out = static_cast<Array*>(vm.NewArray(t, vm.wk.byteArray, i32(bytes.size())));
+    if (!out)
+        return 0;
+    std::memcpy(out->Elements<u8>(), bytes.data(), bytes.size());
+    return Ret(out);
+}
+
 u64 FindBootstrapClass(VmThread& t, const u64* a) {
     Vm& vm = V(t);
     std::string name = Utf8(t, ArgRef(a, 0));
@@ -51,9 +74,14 @@ Object* Define(VmThread& t, const u8* data, i32 len) {
         for (const std::string& n : interfaces)
             if (JClass* i = vm.U().Lookup(n))
                 classes.push_back(i);
-        if (classes.size() == interfaces.size())
-            if (JClass* p = vm.U().Lookup(ProxyName(vm.U(), classes)))
+        if (classes.size() == interfaces.size()) {
+            std::string name = ProxyName(vm.U(), classes);
+            JClass* p = vm.U().Loaded(name);
+            if (!p)
+                p = vm.U().Lookup(name);
+            if (p)
                 return vm.Mirror(t, vm.Class(p));
+        }
         if (std::getenv("RIFT_IMAGE_TRACE")) {
             std::string list;
             for (const std::string& n : interfaces)
@@ -293,6 +321,10 @@ u64 Natives::InvokeHandle(VmThread& t, JMethod* m, Symbol callDesc, const u64* a
 void RegisterMiscNatives(Natives& n) {
     constexpr std::string_view L = "java/lang/ClassLoader";
     n.Register(L, "registerNatives", "()V", Noop);
+    // Rift writes proxy classes itself, so the generator's class file constants are never needed.
+    n.Register("java/lang/reflect/ProxyGenerator", "<clinit>", "()V", Noop);
+    n.Register("java/lang/reflect/ProxyGenerator", "generateProxyClass",
+               "(Ljava/lang/ClassLoader;Ljava/lang/String;Ljava/util/List;I)[B", GenerateProxyClass);
     n.Register(L, "findLoadedClass0", "(Ljava/lang/String;)Ljava/lang/Class;", FindLoadedClass0);
     n.Register(L, "findBootstrapClass", "(Ljava/lang/String;)Ljava/lang/Class;", FindBootstrapClass);
     n.Register(L, "defineClass1",

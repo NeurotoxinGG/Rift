@@ -304,7 +304,11 @@ i64 KernelFn(Opt::Kernel k) {
 
 // Method handle forms are spun at run time and named by a counter, so an image cannot name them. Call site classes
 // are named by their site and spun again on demand.
-bool Generated(std::string_view name) { return name.find("LambdaForm$") != std::string_view::npos; }
+// Classes the class library spins at run time, which are hidden: java/lang/invoke/LambdaForm$MH/0x....
+bool Generated(std::string_view name) {
+    usize at = name.find("LambdaForm$");
+    return at != std::string_view::npos && name.find('/', at) != std::string_view::npos;
+}
 
 struct HelperInfo {
     const char* name;

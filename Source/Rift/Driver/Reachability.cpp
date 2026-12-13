@@ -40,18 +40,18 @@ std::vector<ReachabilityRule> ParseReachability(std::string_view text) {
 
 std::string_view BuiltinReachability() {
     return R"(
-# Protocol handlers come by name from the protocol.
+# Protocol handlers come by name from the protocol: those of the schemes reachable code names.
 if java/net/URL
-package sun/net/www/protocol/*
+protocols sun/net/www/protocol
 
 # Security providers make their services by the class names in their service tables.
 if java/security/Provider
-strings sun/security/provider/SunEntries
-strings sun/security/rsa/SunRsaSignEntries
-strings sun/security/ec/SunEC
-strings sun/security/ssl/SunJSSE
-strings com/sun/crypto/provider/SunJCE
-strings sun/security/mscapi/SunMSCAPI
+services sun/security/provider/SunEntries
+services sun/security/rsa/SunRsaSignEntries
+services sun/security/ec/SunEC
+services sun/security/ssl/SunJSSE
+services com/sun/crypto/provider/SunJCE
+services sun/security/mscapi/SunMSCAPI
 strings sun/security/jca/ProviderConfig
 
 # Locale data and providers by name.

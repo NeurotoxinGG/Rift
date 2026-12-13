@@ -132,10 +132,13 @@ const ClassFile* ClassPath::Define(std::vector<u8> bytes, std::string& error) {
         error = err.message;
         return nullptr;
     }
-    if (!m_loaded.emplace(cf->name.id, cf).second) {
+    // A name looked up before and not found may be defined now.
+    auto [it, fresh] = m_loaded.emplace(cf->name.id, cf);
+    if (!fresh && it->second) {
         error = "duplicate class " + std::string(m_symbols.Str(cf->name));
         return nullptr;
     }
+    it->second = cf;
     return cf;
 }
 

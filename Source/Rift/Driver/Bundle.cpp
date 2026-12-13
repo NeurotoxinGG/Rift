@@ -143,6 +143,10 @@ std::vector<u8> JarOfDirectory(const std::string& dir) {
     for (auto it = fs::recursive_directory_iterator(dir, ec); !ec && it != fs::recursive_directory_iterator(); ++it) {
         if (!it->is_regular_file())
             continue;
+        // Built executables and images are not part of the program, and a directory often holds them.
+        std::string ext = it->path().extension().string();
+        if (ext == ".exe" || ext == ".rimg" || ext == ".pdb")
+            continue;
         std::ifstream in(it->path(), std::ios::binary);
         files.emplace_back(fs::relative(it->path(), dir).generic_string(),
                            std::vector<u8>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
