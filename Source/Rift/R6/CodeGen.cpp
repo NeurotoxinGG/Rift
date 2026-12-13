@@ -1453,7 +1453,7 @@ Mem Gen::Address(ValueId v) {
     if (index == None)
         return At(b, i32(disp));
     const Loc& il = L(index);
-    if (il.kind == Loc::Imm)
+    if (il.kind == Loc::Imm && FitsI32(disp + il.imm * in.scale))
         return At(b, i32(disp + il.imm * in.scale));
     return At(b, GprOf(index, Scratch1), in.scale, i32(disp));
 }
