@@ -191,6 +191,18 @@ JMethod* Inliner::Target(ValueId invoke) {
 constexpr u32 TinyLeaf = 12;
 constexpr u32 ExtraLeafRounds = 3;
 
+bool HasLoop(const Graph& g) {
+    std::vector<u32> order(g.BlockCount(), NoIndex);
+    auto rpo = g.ReversePostOrder();
+    for (u32 i = 0; i < rpo.size(); ++i)
+        order[rpo[i]] = i;
+    for (BlockId b : rpo)
+        for (const Edge& e : g.B(b).succs)
+            if (order[e.target] <= order[b])
+                return true;
+    return false;
+}
+
 std::unique_ptr<Graph> Inliner::Callee(JMethod* m, bool hot) {
     if (m->IsNative() || m->IsAbstract() || !m->info || !m->info->code)
         return nullptr;
@@ -562,6 +574,12 @@ InlineStats Inliner::Run() {
             auto callee = Callee(m, hot);
             if (!callee || callee->B(callee->Entry()).params.size() != G.OperandCount(v))
                 continue;
+            // A call the profile never reached, from code entered in the middle of a loop: a callee with loops of
+            // its own is better compiled on its own than grown into that code.
+            if (fit != m_frequency.end() && fit->second < 0 && HasLoop(*callee)) {
+                Trace(m, "unprofiled loop", 0);
+                continue;
+            }
             static const char* dump = std::getenv("RIFT_VERIFY_DUMP");
             std::string before = dump && !m_broken && U.Symbols().Str(m->name) == dump ? HIR::Print(G) : std::string();
             InlineAt(v, *callee);
