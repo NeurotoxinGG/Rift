@@ -612,6 +612,23 @@ ValueId Canonicalizer::SimplifyGuard(ValueId v) {
             return removed(a);
         break;
     }
+    case Op::ArrayStoreCheck: {
+        // Safe when the array's actual component type is known (an exact array, or one whose component has no
+        // subclasses) and the value is null or of that type.
+        ValueId val = m_g.Operand(v, 1);
+        const Stamp& arr = m_g.StampOf(a);
+        if (IsNull(val) || (arr.klass && arr.klass->IsArray() && arr.klass->component &&
+                            ((arr.flags & Stamp::Exact) || arr.klass->component->IsLeaf()) &&
+                            m_g.StampOf(val).klass &&
+                            m_u.IsAssignable(m_g.StampOf(val).klass, arr.klass->component))) {
+            ++m_stats.guardsRemoved;
+            BlockId b = x.block;
+            m_g.Remove(v);
+            CollapseTryJump(b);
+            return NoIndex;
+        }
+        break;
+    }
     case Op::BoundsCheck: {
         ValueId idx = m_g.Operand(v, 1);
         const Value& arr = m_g.V(a);
