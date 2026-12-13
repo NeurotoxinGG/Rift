@@ -5,6 +5,7 @@
 #include "Rift/Runtime/Vm.h"
 
 #include <algorithm>
+#include <emmintrin.h>
 #include <mutex>
 #include <atomic>
 #include <bit>
@@ -87,7 +88,7 @@ Heap::Heap(Vm& vm) : m_vm(vm) {
     m_workers = std::make_unique<GcWorkers>(u32(std::clamp<usize>(EnvSize("RIFT_GC_THREADS", std::min(8u, (cores + 1) / 2)), 1, 64)));
     m_survivorLimit = m_nursery / 2;
     m_nextCollection = m_nursery;
-    m_tlabSize = std::clamp(m_nursery / 16, usize(4) << 10, usize(32) << 10) & ~(TlabAlign - 1);
+    m_tlabSize = std::clamp(m_nursery / 16, usize(4) << 10, usize(128) << 10) & ~(TlabAlign - 1);
 
     m_reserved = ((m_limit * 2 + (usize(256) << 20)) + RegionSize - 1) & ~(RegionSize - 1);
     m_bump.base = VM::Reserve(m_reserved, true, m_watched);
@@ -370,13 +371,54 @@ void* Heap::Allocate(usize bytes) {
     return p;
 }
 
+bool Heap::RefillTlab(VmThread& t) {
+    u8* chunk;
+    u8* dirty;
+    usize size;
+    {
+        VmScope scope(t);
+        size = m_tlabSize;
+        chunk = static_cast<u8*>(AllocateShared(size, true, &dirty));
+        if (!chunk)
+            return false;
+        ClearStart(chunk);
+    }
+    // Still in Java: no collection can recycle the buffer before it is zeroed.
+    // Plain stores keep the buffer in cache for the objects about to fill it; a large memset may bypass the cache.
+    auto* end = reinterpret_cast<__m128i*>(chunk + size);
+    for (auto* p = reinterpret_cast<__m128i*>(uintptr_t(dirty) & ~uintptr_t(63)); p < end; p += 4) {
+        _mm_store_si128(p, _mm_setzero_si128());
+        _mm_store_si128(p + 1, _mm_setzero_si128());
+        _mm_store_si128(p + 2, _mm_setzero_si128());
+        _mm_store_si128(p + 3, _mm_setzero_si128());
+    }
+    t.tlab.top = chunk;
+    t.tlab.end = chunk + size;
+    t.tlab.base = m_bump.base;
+    t.tlab.starts = m_bump.starts;
+    return true;
+}
+
+void* Heap::AllocateLocal(VmThread& t, usize bytes) {
+    bytes = (bytes + 7) & ~usize(7);
+    if (bytes > m_tlabSize / 4 || std::atomic_ref(m_permanentDepth).load(std::memory_order_relaxed))
+        return nullptr;
+    Tlab& l = t.tlab;
+    if (usize(l.end - l.top) < bytes && !RefillTlab(t))
+        return nullptr;
+    u8* p = l.top;
+    l.top += bytes;
+    SetStart(p);
+    return p;
+}
+
 void Heap::RetireTlabs() {
     m_vm.ForEachThread([](VmThread& t) { t.tlab.top = t.tlab.end = nullptr; });
 }
 
 // Nursery space shared by all threads: buffers, and objects too big for one. Allocations take whole multiples of
 // TlabAlign.
-void* Heap::AllocateShared(usize bytes, bool buffer) {
+void* Heap::AllocateShared(usize bytes, bool buffer, u8** dirty) {
     bytes = (bytes + TlabAlign - 1) & ~(TlabAlign - 1);
     SyncUsed();
     if (bytes >= LargeObjectSize) {
@@ -403,17 +445,24 @@ void* Heap::AllocateShared(usize bytes, bool buffer) {
     }
     if (usize(m_zeroed - m_bump.top) < bytes) {
         usize left = m_current ? usize(m_youngLimit - m_bump.top) : 0;
-        if (left >= bytes)
-            ExtendYoung(bytes);
-        else if (!buffer && bytes > MediumObject && left >= MediumObject)
+        if (left >= bytes) {
+            if (!dirty)
+                ExtendYoung(bytes);
+        } else if (!buffer && bytes > MediumObject && left >= MediumObject) {
             return AllocateOld(bytes, true);
-        else if (!RefillYoung(bytes))
+        } else if (!RefillYoung(bytes)) {
             return nullptr;
-        if (usize(m_zeroed - m_bump.top) < bytes)
+        }
+        if (usize(m_zeroed - m_bump.top) < bytes && !dirty)
             ExtendYoung(bytes);
     }
     u8* p = m_bump.top;
     m_bump.top += bytes;
+    if (dirty) {
+        // The caller zeroes from *dirty on, outside the lock.
+        *dirty = std::min(m_zeroed, m_bump.top);
+        m_zeroed = std::max(m_zeroed, m_bump.top);
+    }
     SetStart(p);
     SyncUsed();
     CapEnd();
@@ -1051,7 +1100,7 @@ void Heap::AdaptNursery(double pauseMs) {
     }
     m_survivorLimit = m_nursery / 2;
     m_nextCollection = m_nursery;
-    m_tlabSize = std::clamp(m_nursery / 16, usize(4) << 10, usize(32) << 10) & ~(TlabAlign - 1);
+    m_tlabSize = std::clamp(m_nursery / 16, usize(4) << 10, usize(128) << 10) & ~(TlabAlign - 1);
 }
 
 void Heap::Collect() { CollectFull(); }

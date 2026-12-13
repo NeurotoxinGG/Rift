@@ -635,12 +635,22 @@ JMethod* Vm::Dispatch(RClass* receiver, JMethod* resolved) {
     return m;
 }
 
-Object* Vm::New(VmThread& t, RClass* c) {
-    void* p = m_heap->Allocate(c->instanceSize);
-    if (!p) {
+// Callable without the VM lock: small objects come from the thread's buffer, and only the rest take the lock.
+void* Vm::Allocate(VmThread& t, usize bytes) {
+    if (&t == CurrentThread)
+        if (void* p = m_heap->AllocateLocal(t, bytes))
+            return p;
+    VmScope scope(t);
+    void* p = m_heap->Allocate(bytes);
+    if (!p)
         Throw(t, "java/lang/OutOfMemoryError", "Java heap space");
+    return p;
+}
+
+Object* Vm::New(VmThread& t, RClass* c) {
+    void* p = Allocate(t, c->instanceSize);
+    if (!p)
         return nullptr;
-    }
     auto* o = static_cast<Object*>(p);
     o->klass = c;
     return o;
@@ -652,11 +662,9 @@ Array* Vm::NewArray(VmThread& t, RClass* arrayClass, i32 length) {
         return nullptr;
     }
     usize bytes = ArrayHeaderSize + (usize(length) << arrayClass->elemShift);
-    void* p = m_heap->Allocate(bytes);
-    if (!p) {
-        Throw(t, "java/lang/OutOfMemoryError", "Java heap space");
+    void* p = Allocate(t, bytes);
+    if (!p)
         return nullptr;
-    }
     auto* a = static_cast<Array*>(p);
     a->klass = arrayClass;
     a->length = length;
@@ -672,11 +680,9 @@ u32 Vm::ObjectSize(Object* o) const {
 
 Object* Vm::Clone(VmThread& t, Object* o) {
     u32 size = ObjectSize(o);
-    void* p = m_heap->Allocate(size);
-    if (!p) {
-        Throw(t, "java/lang/OutOfMemoryError", "Java heap space");
+    void* p = Allocate(t, size);
+    if (!p)
         return nullptr;
-    }
     std::memcpy(p, o, size);
     auto* c = static_cast<Object*>(p);
     c->flags = 0;
@@ -735,7 +741,8 @@ std::u16string Vm::StringChars(Object* s) {
 
 std::string Vm::StringUtf8(Object* s) { return EncodeUtf8(StringChars(s)); }
 
-Object* Vm::Intern(VmThread&, Object* s) {
+Object* Vm::Intern(VmThread& t, Object* s) {
+    VmScope scope(t);
     std::u16string key = StringChars(s);
     auto it = m_interned.find(key);
     if (it != m_interned.end())
@@ -840,6 +847,7 @@ Object* Vm::Mirror(VmThread& t, RClass* c) {
 RClass* Vm::FromMirror(Object* mirror) { return mirror ? mirror->At<RClass*>(m_mirrorSlot) : nullptr; }
 
 bool Vm::Throw(VmThread& t, std::string_view className, std::string_view message) {
+    VmScope scope(t);
     if (m_trace)
         Trace(std::format("throw {} {}", className, message));
     Object* pending = t.exception;

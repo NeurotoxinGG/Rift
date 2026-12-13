@@ -381,6 +381,7 @@ public:
 
     // Creates and records an exception of the named class; false is returned for convenience.
     bool Throw(VmThread& t, std::string_view className, std::string_view message = {});
+    void* Allocate(VmThread& t, usize bytes);
     bool ThrowObject(VmThread& t, Object* e);
 
     u64 Call(VmThread& t, JMethod* m, std::initializer_list<u64> args);

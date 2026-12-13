@@ -125,12 +125,10 @@ u64 HInitClass(VmThread* t, RClass* c) {
 }
 
 u64 HNew(VmThread* t, RClass* c) {
-    VmScope scope(*t);
     return reinterpret_cast<u64>(t->vm->New(*t, c));
 }
 
 u64 HNewArray(VmThread* t, RClass* c, u64 length) {
-    VmScope scope(*t);
     return reinterpret_cast<u64>(t->vm->NewArray(*t, c, i32(length)));
 }
 
