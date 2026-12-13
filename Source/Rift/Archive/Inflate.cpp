@@ -330,6 +330,49 @@ InflateStream::InflateStream(bool zlib) : zlibMode(zlib), m_state(zlib ? ZHeader
 
 InflateStream::~InflateStream() { delete m_tables; }
 
+// The running Adler-32 of a zlib stream's output, over what was decoded since the last check.
+void InflateStream::Check() {
+    if (!zlibMode || m_checked >= m_len)
+        return;
+    u32 a = m_sum & 0xffff, b = m_sum >> 16;
+    const u8* p = m_win.data() + m_checked;
+    usize n = m_len - m_checked;
+    while (n) {
+        usize chunk = std::min<usize>(n, 5552);
+        n -= chunk;
+        while (chunk--) {
+            a += *p++;
+            b += a;
+        }
+        a %= 65521;
+        b %= 65521;
+    }
+    m_sum = b << 16 | a;
+    m_checked = m_len;
+}
+
+bool InflateStream::SetDictionary(std::span<const u8> dict) {
+    if (zlibMode) {
+        u32 a = 1, b = 0;
+        for (u8 c : dict) {
+            a = (a + c) % 65521;
+            b = (b + a) % 65521;
+        }
+        if (m_state != DictWait || (b << 16 | a) != m_dictId)
+            return false;
+        m_state = BlockHeader;
+    } else if (m_len != m_taken || m_state == Done || m_state == Bad) {
+        return false;
+    }
+    // The dictionary is history the stream may copy from, never output.
+    Reserve(dict.size());
+    if (!dict.empty())
+        std::memcpy(m_win.data() + m_len, dict.data(), dict.size());
+    m_len += dict.size();
+    m_taken = m_checked = m_len;
+    return true;
+}
+
 bool InflateStream::Pull() {
     if (!m_avail)
         return false;
@@ -381,9 +424,11 @@ void InflateStream::Reserve(usize n) {
         return;
     usize keep = std::min<usize>(m_taken, m_len > 32768 ? m_len - 32768 : 0);
     if (keep >= (64u << 10)) {
+        Check();
         std::memmove(m_win.data(), m_win.data() + keep, m_len - keep);
         m_len -= keep;
         m_taken -= keep;
+        m_checked -= keep;
         if (m_len + n <= m_win.size())
             return;
     }
@@ -488,13 +533,22 @@ usize InflateStream::Feed(std::span<const u8> in, Status& status) {
                 m_state = Bad;
                 break;
             }
-            if (h & 0x20) {
-                status = Status::NeedDictionary;
-                return in.size() - m_avail;
-            }
-            m_state = BlockHeader;
+            m_state = h & 0x20 ? DictId : BlockHeader;
             break;
         }
+        case DictId:
+            if (!Need(32)) {
+                going = false;
+                break;
+            }
+            m_dictId = 0;
+            for (int i = 0; i < 4; ++i)
+                m_dictId = m_dictId << 8 | Bits(8);
+            m_state = DictWait;
+            [[fallthrough]];
+        case DictWait:
+            status = Status::NeedDictionary;
+            return in.size() - m_avail;
         case BlockHeader: {
             if (!Need(3)) {
                 going = false;
@@ -688,7 +742,8 @@ usize InflateStream::Feed(std::span<const u8> in, Status& status) {
             m_adler = 0;
             for (int i = 0; i < 4; ++i)
                 m_adler = m_adler << 8 | Bits(8);
-            m_state = Done;
+            Check();
+            m_state = m_adler == m_sum ? Done : Bad;
             break;
         case Done:
         case Bad:
@@ -696,6 +751,7 @@ usize InflateStream::Feed(std::span<const u8> in, Status& status) {
             break;
         }
     }
+    Check();
     // Whole bytes still held belong to the caller's input: hand them back.
     if (m_state == Done) {
         u32 back = m_bits >> 3;
@@ -713,7 +769,7 @@ void InflateStream::Take(usize n) {
     m_taken += n;
     if (Finished()) {
         std::vector<u8>().swap(m_win);
-        m_len = m_taken = 0;
+        m_len = m_taken = m_checked = 0;
         delete m_tables;
         m_tables = nullptr;
     }
