@@ -557,6 +557,8 @@ void Gen::Allocate() {
             else if (in.op == Op::SDiv || in.op == Op::SRem || in.op == Op::UDiv || in.op == Op::URem ||
                      in.op == Op::MulHigh || in.op == Op::UMulHigh)
                 mask = 1u << u32(Gpr::Rax) | 1u << u32(Gpr::Rdx);
+            else if (in.op == Op::Cas)
+                mask = 1u << u32(Gpr::Rax);
             else if ((in.op == Op::Rotl || in.op == Op::Rotr ||
                       (!Target().bmi2 && (in.op == Op::Shl || in.op == Op::Sar || in.op == Op::Shr))) &&
                      F.I(F.Operand(v, 1)).op != Op::Const)
@@ -623,7 +625,7 @@ void Gen::Allocate() {
                 }
                 if (Needed(v))
                     prefer[v] = u8(Gpr::Rax);
-            } else if (in.op == Op::SDiv || in.op == Op::UDiv) {
+            } else if (in.op == Op::SDiv || in.op == Op::UDiv || in.op == Op::Cas) {
                 prefer[v] = u8(Gpr::Rax);
             } else if (in.op == Op::SRem || in.op == Op::URem || in.op == Op::MulHigh || in.op == Op::UMulHigh) {
                 prefer[v] = u8(Gpr::Rdx);
@@ -2104,6 +2106,16 @@ void Gen::EmitInst(ValueId v) {
         break;
     case Op::Vec:
         EmitVector(v);
+        break;
+    case Op::Cas:
+        ToGpr(Scratch0, L(op0()));
+        ToGpr(Scratch1, L(F.Operand(v, 2)));
+        ToGpr(Gpr::Rax, L(op1()));
+        A.LockCmpxchg(w64, At(Scratch0), Scratch1);
+        FromGpr(L(v), Gpr::Rax);
+        break;
+    case Op::Fence:
+        A.Fence();
         break;
     case Op::Load: {
         Mem m = Address(v);

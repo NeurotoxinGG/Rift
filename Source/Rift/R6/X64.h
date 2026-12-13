@@ -100,6 +100,8 @@ public:
     void Setcc(Cc c, Gpr r);
     void Cmov(Cc c, bool w64, Gpr dst, Gpr src);
     void Xchg(bool w64, Gpr a, Gpr b);
+    void LockCmpxchg(bool w64, Mem m, Gpr src);
+    void Fence();
 
     void Jmp(Label l);
     void CallL(Label l);

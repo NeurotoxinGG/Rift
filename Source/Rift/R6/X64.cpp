@@ -545,6 +545,17 @@ void Assembler::Setcc(Cc c, Gpr r) { OpRR(false, {0x0f, u8(0x90 | u8(c))}, 0, R(
 void Assembler::Cmov(Cc c, bool w64, Gpr dst, Gpr src) { OpRR(w64, {0x0f, u8(0x40 | u8(c))}, R(dst), R(src)); }
 void Assembler::Xchg(bool w64, Gpr a, Gpr b) { OpRR(w64, {0x87}, R(a), R(b)); }
 
+void Assembler::LockCmpxchg(bool w64, Mem m, Gpr src) {
+    Byte(0xf0);
+    OpRM(w64, {0x0f, 0xb1}, R(src), m);
+}
+
+// lock or [rsp], 0: a full barrier, cheaper than mfence.
+void Assembler::Fence() {
+    Byte(0xf0);
+    AluMI(Alu::Or, 4, At(Gpr::Rsp), 0);
+}
+
 void Assembler::Jmp(Label l) {
     Byte(0xe9);
     m_fixups.push_back({Offset(), l.id, 1});
