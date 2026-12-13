@@ -132,6 +132,7 @@ private:
     void Layout();
     void Emit();
     void EmitBlock(BlockId b, BlockId next);
+    u32 m_coldStart = 0;
     void EmitInst(ValueId v);
     void EmitTerminator(BlockId b, ValueId v, BlockId next);
     void EmitEdge(BlockId from, u32 succ);
@@ -2691,9 +2692,15 @@ void Gen::Emit() {
                 if (m_layoutPos[s.target] <= m_layoutPos[p] && !F.B(s.target).cold)
                     m_loopHead[s.target] = 1;
     Pads();
-    for (usize i = 0; i < m_order.size() && m_error.empty(); ++i)
+    u32 coldStart = ~0u;
+    for (usize i = 0; i < m_order.size() && m_error.empty(); ++i) {
+        if (coldStart == ~0u && F.B(m_order[i]).cold)
+            coldStart = A.Offset();
         EmitBlock(m_order[i], i + 1 < m_order.size() ? m_order[i + 1] : None);
+    }
+    u32 hotEnd = coldStart == ~0u ? A.Offset() : coldStart;
     A.FinishShort();
+    m_coldStart = coldStart == ~0u ? u32(A.Code().size()) : A.Moved(hotEnd);
     for (Reloc& r : m_relocs)
         r.offset = A.Moved(r.offset);
     for (auto& use : m_literalUses)
@@ -2732,6 +2739,7 @@ bool Gen::Run(std::vector<u8>& out, CodeStats* stats) {
     out = std::move(A.Code());
     if (stats) {
         stats->spills = m_spillSlots;
+        stats->coldStart = m_coldStart;
         stats->frameSize = m_frame;
         stats->relocs = std::move(m_relocs);
         stats->literalBase = m_literals.empty() ? 0 : m_literalBase;

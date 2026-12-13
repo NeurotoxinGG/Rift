@@ -16,6 +16,7 @@ struct Reloc {
 struct CodeStats {
     u32 spills = 0;
     u32 frameSize = 0;
+    u32 coldStart = 0; // where the cold blocks, laid out last, begin
     std::vector<Reloc> relocs;
     // The 8-byte literals after the code start at literalBase; each use is a disp32 ending its instruction.
     u32 literalBase = 0;

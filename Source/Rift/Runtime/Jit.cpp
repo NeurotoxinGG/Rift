@@ -1581,6 +1581,13 @@ bool Lowering::LowerValue(H::ValueId v) {
         MV len = op(0);
         auto slow = [&] { return Call(Fn(&HNewArray), Ty::I64, {m_thread, KClass(c), E(M::Op::SExt32, Ty::I64, {len})}); };
         u32 maxLen = u32((Heap::LargeObjectSize - ArrayHeaderSize - 8) >> c->elemShift);
+        // A constant length that fits picks the small path and its size here.
+        if (const H::Value& lv = G.V(G.Operand(v, 0)); lv.op == H::Op::Const && i64(i32(lv.aux)) >= 0 &&
+                                                        u32(i32(lv.aux)) <= maxLen) {
+            i64 bytes = ((i64(u32(i32(lv.aux))) << c->elemShift) + ArrayHeaderSize + 7) & -8;
+            r = Allocate(K(bytes), c, len, slow);
+            break;
+        }
         MB small = NewBlock(), big = NewBlock(true), done = NewBlock();
         r = F.AddParam(done, Ty::I64);
         Branch(Cmp(M::Cond::Above, len, K(maxLen, Ty::I32)), big, small);
@@ -2689,6 +2696,14 @@ bool Jit::CompileForImage(VmThread& t, JMethod* m, ImageMethod& out, std::string
     f.SinkCompares();
     if (!R6::Generate(f, out.code, err, &stats))
         return false;
+    // RIFT_CODE_SIZES=<file>: machine code and bytecode size of every method the image compiles.
+    static std::FILE* sizes = [] {
+        const char* p = std::getenv("RIFT_CODE_SIZES");
+        return p ? std::fopen(p, "w") : nullptr;
+    }();
+    if (sizes)
+        std::fprintf(sizes, "%zu %u %zu %s\n", out.code.size(), stats.coldStart,
+                     m->info && m->info->code ? usize(m->info->code->bytecode.size()) : usize(0), f.name.c_str());
     if (const char* bytes = std::getenv("RIFT_JIT_BYTES"); bytes && f.name.find(bytes) != std::string::npos)
         if (std::FILE* o = std::fopen("aot.bin", "wb")) {
             std::fwrite(out.code.data(), 1, out.code.size(), o);
