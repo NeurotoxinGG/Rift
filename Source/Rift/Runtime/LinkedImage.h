@@ -15,6 +15,8 @@ namespace Rift::Runtime {
 struct LinkedMethod {
     u32 key;       // string offset
     u32 code;      // offset in the code section
+    u32 size;
+    u32 calls, callCount;
     u32 slots, slotCount;
     u32 sites, siteCount;
     u32 checks, checkCount;
@@ -28,11 +30,11 @@ struct LinkedCheck {
 
 struct LinkedHeader {
     u32 magic, version;
-    u32 methods, slots, slotRefs, sites, checks, checkRefs, stringBytes, pad;
+    u32 methods, slots, slotRefs, sites, checks, checkRefs, stringBytes, calls;
 };
 
 constexpr u32 LinkedMagic = 0x4b4e4c52; // RLNK
-constexpr u32 LinkedVersion = 1;
+constexpr u32 LinkedVersion = 2;
 
 class LinkedImage {
 public:
@@ -71,6 +73,8 @@ public:
         take(sites, h.sites);
         take(checks, h.checks);
         take(checkRefs, h.checkRefs);
+        take(callReturns, h.calls);
+        take(callSites, h.calls);
         std::span<const char> strings;
         take(strings, h.stringBytes);
         m_strings = strings.data();
@@ -87,6 +91,7 @@ public:
     std::span<const u32> sites;
     std::span<const LinkedCheck> checks;
     std::span<const u32> checkRefs;
+    std::span<const u32> callReturns, callSites;
 
 private:
     const char* m_strings = nullptr;

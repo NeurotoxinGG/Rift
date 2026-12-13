@@ -11,7 +11,7 @@ namespace Rift::Runtime {
 
 namespace {
 
-constexpr char Magic[8] = {'R', 'I', 'F', 'T', 'I', 'M', 'G', '3'};
+constexpr char Magic[8] = {'R', 'I', 'F', 'T', 'I', 'M', 'G', '4'};
 
 struct Writer {
     std::vector<u8> out;
@@ -106,6 +106,13 @@ std::vector<u8> Image::Serialize() const {
         body.Var(m.siteBcis.size());
         for (u32 b : m.siteBcis)
             body.Var(b);
+        body.Var(m.callSites.size());
+        u32 lastCall = 0;
+        for (auto [ret, site] : m.callSites) {
+            body.Var(ret - lastCall);
+            body.Var(site);
+            lastCall = ret;
+        }
         body.Var(m.checks.size());
         for (auto& c : m.checks)
             body.Var(check(c));
@@ -217,6 +224,12 @@ bool Image::LoadMethod(u32 i, ImageMethod& m) const {
     u64 nb = r.Var();
     for (u64 k = 0; k < nb && r.ok; ++k)
         m.siteBcis.push_back(u32(r.Var()));
+    u64 ncs = r.Var();
+    u32 lastCall = 0;
+    for (u64 k = 0; k < ncs && r.ok; ++k) {
+        lastCall += u32(r.Var());
+        m.callSites.push_back({lastCall, u32(r.Var())});
+    }
     u64 nc = r.Var();
     for (u64 k = 0; k < nc && r.ok; ++k) {
         u64 ci = r.Var();

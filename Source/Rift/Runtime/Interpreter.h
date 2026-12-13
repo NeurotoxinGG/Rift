@@ -66,6 +66,14 @@ struct FrameInfo {
     u32 siteCount = 0;
     const u8* refSlots = nullptr;
     const u32* siteBcis = nullptr;
+    // Compiled code: the site of each call by its return address offset, ascending, so a frame needs no pc store
+    // at its calls. A site of ExplicitSite means the frame's pc names it.
+    const u8* code = nullptr;
+    u32 codeSize = 0;
+    u32 callCount = 0;
+    const u32* callReturns = nullptr;
+    const u32* callSites = nullptr;
+    static constexpr u32 ExplicitSite = 0xfffffffe;
 };
 
 struct MethodCode : FrameInfo {
@@ -79,6 +87,20 @@ struct MethodCode : FrameInfo {
     std::vector<SiteCache> caches;
     std::vector<i32> switchKeys;
     std::vector<u32> bcis;
+    std::vector<u32> returnStore, siteStore;
+    void SetCalls(const u8* start, usize size, std::span<const std::pair<u32, u32>> calls) {
+        code = start;
+        codeSize = u32(size);
+        returnStore.clear();
+        siteStore.clear();
+        for (auto [ret, site] : calls) {
+            returnStore.push_back(ret);
+            siteStore.push_back(site);
+        }
+        callCount = u32(returnStore.size());
+        callReturns = returnStore.data();
+        callSites = siteStore.data();
+    }
     // Points the frame info at the vectors, once they are complete.
     void Publish() {
         bcis.resize(insns.size());

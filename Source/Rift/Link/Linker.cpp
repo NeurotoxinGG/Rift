@@ -40,7 +40,7 @@ bool Linker::Layout(const Image& image, std::string& err) {
     std::unordered_map<std::pair<u32, u64>, u32, PairHash> checkIndex;
     std::vector<LinkedCheck> checks;
     std::vector<LinkedMethod> methods;
-    std::vector<u32> slotRefs, sites, checkRefs;
+    std::vector<u32> slotRefs, sites, checkRefs, callReturns, callSites;
     methods.reserve(image.methods.size());
     for (const ImageMethod& im : image.methods) {
         LinkedMethod lm{};
@@ -99,13 +99,24 @@ bool Linker::Layout(const Image& image, std::string& err) {
                 m_fixups.push_back({base + at, u32(literalSlot[index])});
         if (literals && allRelocated)
             out.resize(literals);
+        lm.size = u32(out.size());
         text.insert(text.end(), out.begin(), out.end());
+        lm.calls = u32(callReturns.size());
+        lm.callCount = u32(im.callSites.size());
+        for (auto [ret, site] : im.callSites) {
+            callReturns.push_back(ret);
+            callSites.push_back(site);
+        }
         lm.sites = u32(sites.size());
         lm.siteCount = u32(im.siteBcis.size());
         sites.insert(sites.end(), im.siteBcis.begin(), im.siteBcis.end());
+        // The executable carries the classes and the runtime the code was compiled against, so layouts cannot
+        // change under it: only the CPU it runs on can.
         lm.checks = u32(checkRefs.size());
-        lm.checkCount = u32(im.checks.size());
         for (auto& [name, value] : im.checks) {
+            if (name != "cpu")
+                continue;
+            ++lm.checkCount;
             std::pair<u32, u64> key{str(name), value};
             auto [it, fresh] = checkIndex.emplace(key, u32(checks.size()));
             if (fresh)
@@ -116,7 +127,7 @@ bool Linker::Layout(const Image& image, std::string& err) {
     }
     slotCount = u32(slotNames.size());
     LinkedHeader h{LinkedMagic, LinkedVersion, u32(methods.size()), slotCount, u32(slotRefs.size()), u32(sites.size()),
-                   u32(checks.size()), u32(checkRefs.size()), u32(strings.size()), 0};
+                   u32(checks.size()), u32(checkRefs.size()), u32(strings.size()), u32(callReturns.size())};
     metadata.resize(sizeof h);
     std::memcpy(metadata.data(), &h, sizeof h);
     Append(metadata, methods);
@@ -125,6 +136,8 @@ bool Linker::Layout(const Image& image, std::string& err) {
     Append(metadata, sites);
     Append(metadata, checks);
     Append(metadata, checkRefs);
+    Append(metadata, callReturns);
+    Append(metadata, callSites);
     Append(metadata, strings);
     return true;
 }

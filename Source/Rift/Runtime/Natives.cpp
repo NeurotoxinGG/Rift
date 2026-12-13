@@ -201,7 +201,7 @@ void Natives::FillInStackTrace(VmThread& t, Object* throwable) {
                 continue;
             skipping = false;
         }
-        frames.push_back(i64(m->id) << 32 | f->code->siteBcis[f->pc]);
+        frames.push_back(i64(m->id) << 32 | FrameBci(f));
     }
     RClass* longArray = m_vm.ArrayClass(m_vm.PrimitiveClass(BasicType::Long));
     RootScope roots(t);
