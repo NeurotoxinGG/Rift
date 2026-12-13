@@ -306,8 +306,14 @@ i64 KernelFn(Opt::Kernel k) {
 // are named by their site and spun again on demand.
 // Classes the class library spins at run time, which are hidden: java/lang/invoke/LambdaForm$MH/0x....
 bool Generated(std::string_view name) {
-    usize at = name.find("LambdaForm$");
-    return at != std::string_view::npos && name.find('/', at) != std::string_view::npos;
+    for (usize at = name.find("LambdaForm$"); at != std::string_view::npos; at = name.find("LambdaForm$", at + 1)) {
+        usize i = at + 11;
+        while (i < name.size() && std::isalnum(u8(name[i])))
+            ++i;
+        if (i < name.size() && name[i] == '/')
+            return true;
+    }
+    return false;
 }
 
 struct HelperInfo {
