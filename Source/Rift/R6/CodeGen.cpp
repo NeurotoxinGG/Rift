@@ -2566,6 +2566,12 @@ void Gen::Pads() {
                 ok = F.Terminator(prev) != None && F.I(F.Terminator(prev)).op == Op::Jump && user(prev, k);
         if (!ok)
             continue;
+        for (auto [b, k] : in[t])
+            if (user(b, k)) {
+                if (m_padUser[b].empty())
+                    m_padUser[b].assign(F.B(b).succs.size(), 0);
+                m_padUser[b][k] = 1;
+            }
         m_padOf[t] = i32(m_pads.size());
         m_pads.push_back({A.NewLabel(), std::move(moves)});
     }
