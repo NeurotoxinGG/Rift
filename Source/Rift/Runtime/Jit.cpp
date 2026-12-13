@@ -2306,14 +2306,12 @@ std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot,
     Opt::InlineOptions io;
     if (m_options.inlining) {
         if (aot) {
-            io.growthFactor = 2; // no profile says which code is hot, so code size stays proportional
-            auto knob = [](const char* name, u32& v) {
-                if (const char* e = std::getenv(name))
-                    v = u32(std::atoi(e));
-            };
-            knob("RIFT_AOT_GROWTH", io.growthFactor);
-            knob("RIFT_AOT_MIN_GROWTH", io.minGrowth);
-            knob("RIFT_AOT_CALLEE", io.maxCalleeSize);
+            // No profile says which code is hot: small callees everywhere, bigger ones in loops, and code size stays
+            // proportional to the caller.
+            io.growthFactor = 2;
+            io.maxCalleeSize = 15;
+            io.maxHotCalleeSize = 60;
+            io.loopsAreHot = true;
         }
         io.allow = [&](JMethod* callee) {
             Opt::BoxMethod box;

@@ -203,6 +203,38 @@ bool HasLoop(const Graph& g) {
     return false;
 }
 
+// The blocks of the graph's natural loops.
+std::vector<u8> LoopBlocks(const Graph& g) {
+    std::vector<u8> in(g.BlockCount(), 0);
+    std::vector<u32> order(g.BlockCount(), NoIndex);
+    auto rpo = g.ReversePostOrder();
+    for (u32 i = 0; i < rpo.size(); ++i)
+        order[rpo[i]] = i;
+    std::vector<BlockId> work;
+    for (BlockId b : rpo)
+        for (const Edge& e : g.B(b).succs) {
+            BlockId h = e.target;
+            if (order[h] > order[b])
+                continue;
+            in[h] = 1;
+            work.assign(1, b);
+            std::vector<u8> seen(g.BlockCount(), 0);
+            seen[h] = 1;
+            while (!work.empty()) {
+                BlockId x = work.back();
+                work.pop_back();
+                if (seen[x])
+                    continue;
+                seen[x] = 1;
+                in[x] = 1;
+                for (const PredEdge& p : g.B(x).preds)
+                    if (order[p.block] != NoIndex)
+                        work.push_back(p.block);
+            }
+        }
+    return in;
+}
+
 std::unique_ptr<Graph> Inliner::Callee(JMethod* m, bool hot) {
     if (m->IsNative() || m->IsAbstract() || !m->info || !m->info->code)
         return nullptr;
@@ -548,6 +580,7 @@ InlineStats Inliner::Run() {
                     sites.push_back(v);
             });
         std::vector<u8> cold = ColdBlocks(rpo);
+        std::vector<u8> loops = O.loopsAreHot ? LoopBlocks(G) : std::vector<u8>();
         // Calls on the way to a throw, such as building its message, stay calls unless the profile saw them run.
         auto freq = [&](ValueId v) -> i64 {
             if (!O.frequency)
@@ -592,6 +625,7 @@ InlineStats Inliner::Run() {
             }
             auto fit = m_frequency.find(v);
             bool hot = fit != m_frequency.end() && (fit->second >= O.hotCount || (fit->second < 0 && O.unknownIsHot));
+            hot |= O.loopsAreHot && G.V(v).block < loops.size() && loops[G.V(v).block];
             auto callee = Callee(m, hot);
             if (!callee || callee->B(callee->Entry()).params.size() != G.OperandCount(v))
                 continue;

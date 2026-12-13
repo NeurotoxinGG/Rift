@@ -322,8 +322,11 @@ int Build(const Args& args) {
                 std::string mod = std::move(todo.back());
                 todo.pop_back();
                 for (const std::string& r : moduleRequires[mod])
-                    if (modules.insert(r).second)
+                    if (modules.insert(r).second) {
                         todo.push_back(r);
+                        if (std::getenv("RIFT_ROOT_TRACE"))
+                            std::fprintf(stderr, "[module] %s requires %s\n", mod.c_str(), r.c_str());
+                    }
             }
             auto provide = [&](const std::string& provider) {
                 if (auto it = moduleOf.find(provider); it != moduleOf.end() && !modules.contains(it->second))
