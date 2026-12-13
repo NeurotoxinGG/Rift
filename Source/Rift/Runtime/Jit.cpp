@@ -153,6 +153,8 @@ u64 HArrayStoreCheck(VmThread* t, Array* arr, Object* v) {
 }
 
 u64 HInvoke(VmThread* t, JMethod* m, const u64* args, u64 n) {
+    if (u64 r; m->IsNative() && Natives::TryCallBound(*t, m, args, u32(n), r))
+        return r;
     VmScope scope(*t);
     return t->vm->Interp().Invoke(*t, m, args, u32(n));
 }
@@ -177,6 +179,8 @@ u64 HStubInvoke(VmThread* t, u64 a0, u64 a1, u64 a2, const u64* rest, JMethod* m
         args[i] = rest[i - 3];
     if (argc & LeafStub)
         return reinterpret_cast<NativeFn>(m)(*t, args);
+    if (u64 r; m->IsNative() && Natives::TryCallBound(*t, m, args, u32(argc), r))
+        return r;
     VmScope scope(*t);
     return t->vm->Interp().Invoke(*t, m, args, u32(argc));
 }
@@ -415,6 +419,17 @@ constexpr i64 OffCaught = offsetof(VmThread, caught);
 constexpr i64 OffTop = offsetof(VmThread, top);
 constexpr i64 OffStackLimit = offsetof(VmThread, stackLimit);
 constexpr i64 OffTlab = offsetof(VmThread, tlab);
+constexpr i64 OffJniEnv = offsetof(VmThread, jniEnv);
+constexpr i64 OffInNative = offsetof(VmThread, inNative);
+static_assert(sizeof(VmThread::inNative) == 1);
+constexpr i64 OffSavedRegs = offsetof(VmThread, savedRegs);
+constexpr i64 OffState = offsetof(VmThread, state);
+// A JNI call's local references go when it returns: compiled code puts the end of each list back. The lists hold
+// trivially destructible pointers and counts, and an MSVC vector is its first, last and end pointers.
+static_assert(sizeof(std::vector<Object*>) == 24 && sizeof(std::vector<usize>) == 24);
+constexpr i64 OffJniLocalsEnd = offsetof(VmThread, jniLocals) + 8;
+constexpr i64 OffJniFramesEnd = offsetof(VmThread, jniFrames) + 8;
+static_assert(offsetof(VmThread, savedRsp) == offsetof(VmThread, savedRegs) + 256);
 constexpr i64 OffFrameParent = offsetof(Frame, parent);
 constexpr i64 OffFrameCode = offsetof(Frame, code);
 constexpr i64 OffFrameSlots = offsetof(Frame, slots);
@@ -604,6 +619,13 @@ private:
     std::string StaticSym(JField* f) const { return "static:" + FieldKey(f); }
     MV KClass(RClass* c) { return KS(c, ClassSym(c)); }
     MV KMethod(JMethod* m) { return KS(m, "method:" + MethodKey(m)); }
+    // A JNI native called straight from compiled code once its first call bound it.
+    bool DirectJni(JMethod* m, H::ValueId v) const {
+        H::Op op = G.V(v).op;
+        return m->IsNative() && !m->IsSynchronized() && (op == H::Op::InvokeStatic || op == H::Op::InvokeSpecial) &&
+               G.OperandCount(v) <= 56 && !m_vm.Native().Find(m);
+    }
+    MV CallJni(JMethod* m, H::ValueId v);
     MV CallNative(JMethod* m, MV area) {
         NativeFn fn = m_vm.Native().Find(m);
         if (m_vm.Native().IsLeaf(fn))
@@ -980,6 +1002,79 @@ std::vector<M::ValueId> Lowering::EntryArgs(MV target, H::ValueId v) {
 }
 
 // Stores the operands of v from index first on into the argument area in their slot form.
+// The native's arguments in its own calling convention: the JNI environment, the class or receiver, then the
+// Java arguments. All of them also stay in the argument area of this frame, where a collection running while the
+// native does finds the references among them. The thread is safe for collections during the call and checks for
+// one on its way back. Until a first call through the VM binds the native (or for a thread without a JNI
+// environment), the VM calls it.
+M::ValueId Lowering::CallJni(JMethod* m, H::ValueId v) {
+    MV area = StoreArgs(v, 0);
+    MV n = K(G.OperandCount(v));
+    MV bind = Ld(M::Mem::U64, Ty::I64, KMethod(m), offsetof(JMethod, jni));
+    MB check = NewBlock(), fast = NewBlock(), slow = NewBlock(true), join = NewBlock();
+    MV res = F.AddParam(join, Ty::I64);
+    Branch(Cmp(M::Cond::Eq, bind, K(0)), slow, check);
+    m_cur = check;
+    MV env = Ld(M::Mem::U64, Ty::I64, m_thread, OffJniEnv);
+    Branch(Cmp(M::Cond::Eq, env, K(0)), slow, fast);
+    m_cur = fast;
+    std::vector<MV> args{Ld(M::Mem::U64, Ty::I64, bind, 0), E(M::Op::Add, Ty::I64, {m_thread, K(OffSavedRegs)}), env};
+    if (m->IsStatic())
+        args.push_back(Ld(M::Mem::U64, Ty::I64, bind, 8));
+    for (u32 i = 0; i < G.OperandCount(v); ++i) {
+        H::ValueId o = G.Operand(v, i);
+        args.push_back(To64(G.V(o).type, Get(o)));
+    }
+    MV locals = Ld(M::Mem::U64, Ty::I64, m_thread, OffJniLocalsEnd);
+    MV frames = Ld(M::Mem::U64, Ty::I64, m_thread, OffJniFramesEnd);
+    bool fp = m->returnType == BasicType::Float || m->returnType == BasicType::Double;
+    i64 flags = M::CallXmmArgs | M::CallEntersSafe | (fp ? M::CallFpResult : 0) |
+                i64(u64(u32(i32(OffState - OffSavedRegs))) << 32);
+    // JNI functions the native calls take the VM lock while it is set.
+    St(M::Mem::U8, m_thread, OffInNative, K(1, Ty::I32));
+    MV r = Tagged(F.EmitN(m_cur, M::Op::CallInd, Ty::I64, args, flags));
+    St(M::Mem::U8, m_thread, OffInNative, K(0, Ty::I32));
+    // Back to Java: the state store must be seen before the safepoint word is read.
+    St(M::Mem::U32, m_thread, OffState, K(i64(ThreadState::InJava), Ty::I32));
+    E(M::Op::Fence, Ty::Void, {});
+    MB wait = NewBlock(true), back = NewBlock();
+    MV poll = m_pollAddr != M::None ? m_pollAddr : KS(m_vm.SafepointWord(), "vm:safepoint");
+    Branch(Cmp(M::Cond::Ne, Ld(M::Mem::U32, Ty::I32, poll, 0), K(0, Ty::I32)), wait, back);
+    m_cur = wait;
+    Call(Fn(&HYield), Ty::I64, {m_thread});
+    F.Jump(m_cur, back);
+    m_cur = back;
+    St(M::Mem::U64, m_thread, OffJniLocalsEnd, locals);
+    St(M::Mem::U64, m_thread, OffJniFramesEnd, frames);
+    switch (m->returnType) {
+    case BasicType::Object:
+    case BasicType::Array: {
+        // A weak global reference is its slot's address plus one.
+        MB weak = NewBlock(true), strong = NewBlock(), done = NewBlock();
+        MV obj = F.AddParam(done, Ty::I64);
+        Branch(Cmp(M::Cond::Ne, E(M::Op::And, Ty::I64, {r, K(1)}), K(0)), weak, strong);
+        m_cur = strong;
+        F.Jump(m_cur, done, {r});
+        m_cur = weak;
+        F.Jump(m_cur, done, {Ld(M::Mem::U64, Ty::I64, r, -1)});
+        m_cur = done;
+        r = obj;
+        break;
+    }
+    case BasicType::Boolean:
+        // Any nonzero low byte is true.
+        r = E(M::Op::Shr, Ty::I64, {E(M::Op::Add, Ty::I64, {E(M::Op::And, Ty::I64, {r, K(0xff)}), K(0xff)}), K(8)});
+        break;
+    default:
+        break;
+    }
+    F.Jump(m_cur, join, {r});
+    m_cur = slow;
+    F.Jump(m_cur, join, {Call(Fn(&HInvoke), Ty::I64, {m_thread, KMethod(m), area, n})});
+    m_cur = join;
+    return res;
+}
+
 M::ValueId Lowering::StoreArgs(H::ValueId v, u32 first) {
     u32 n = G.OperandCount(v);
     for (u32 i = first; i < n; ++i) {
@@ -1788,6 +1883,8 @@ bool Lowering::LowerValue(H::ValueId v) {
         } else if (m_vm.Native().Find(m)) {
             MV area = StoreArgs(v, 0);
             res = CallNative(m, area);
+        } else if (DirectJni(m, v)) {
+            res = CallJni(m, v);
         } else if (m->IsNative() || m->IsAbstract() || m->id >= Jit::TableSize) {
             MV area = StoreArgs(v, 0);
             res = Call(Fn(&HInvoke), Ty::I64, {m_thread, KMethod(m), area, n});

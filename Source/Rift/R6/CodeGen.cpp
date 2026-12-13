@@ -2244,11 +2244,22 @@ void Gen::EmitInst(ValueId v) {
         if (m_hasVec)
             A.Vzeroupper();
         static constexpr Gpr ArgRegs[] = {Gpr::Rcx, Gpr::Rdx, Gpr::R8, Gpr::R9};
-        u32 first = in.op == Op::CallInd;
+        i64 flags = in.op == Op::CallInd ? in.imm : 0;
+        u32 first = in.op == Op::CallInd ? (flags & CallEntersSafe ? 2 : 1) : 0;
         u32 count = in.operandCount - first;
         for (u32 i = 4; i < count; ++i) {
             ToGpr(Scratch0, L(F.Operand(v, first + i)));
             A.Store(8, StackMem(i32(32 + 8 * (i - 4))), Scratch0);
+        }
+        if (flags & CallEntersSafe) {
+            // The registers a collector scans while the callee runs, then the stack above here, then the state.
+            ToGpr(Scratch0, L(F.Operand(v, 1)));
+            static constexpr Gpr Saved[] = {Gpr::Rbx, Gpr::Rbp, Gpr::Rdi, Gpr::Rsi,
+                                            Gpr::R12, Gpr::R13, Gpr::R14, Gpr::R15};
+            for (u32 i = 0; i < 8; ++i)
+                A.Store(8, At(Scratch0, i32(8 * i)), Saved[i]);
+            A.Store(8, At(Scratch0, 256), Gpr::Rsp);
+            A.StoreImm(4, At(Scratch0, i32(flags >> 32)), 0);
         }
         // Argument moves only ever use r10 as a temporary, so r11 holds the target across them.
         // An indirect target already in a register the argument moves leave alone is called where it is.
@@ -2266,6 +2277,9 @@ void Gen::EmitInst(ValueId v) {
         for (u32 i = 0; i < count && i < 4; ++i)
             moves.push_back({Loc{Loc::Gp, u8(ArgRegs[i])}, L(F.Operand(v, first + i))});
         ParallelMove(moves);
+        if (flags & CallXmmArgs)
+            for (u32 i = 0; i < count && i < 4; ++i)
+                A.MovdToX(true, Xmm(i), ArgRegs[i]);
         if (first) {
             A.CallR(target);
         } else if (in.sym == None && in.imm == SelfCall) {
@@ -2275,6 +2289,8 @@ void Gen::EmitInst(ValueId v) {
         }
         if (in.bci != None)
             m_callSites.push_back({u32(A.Code().size()), in.bci});
+        if (flags & CallFpResult)
+            A.MovdFromX(true, Gpr::Rax, Xmm(0));
         if (in.ty != Ty::Void)
             FromGpr(L(v), Gpr::Rax);
         for (auto [r, off] : saved)

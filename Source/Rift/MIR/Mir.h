@@ -87,6 +87,14 @@ inline bool IsTerminator(Op op) { return op >= Op::Jump; }
 // The imm of a Call to the function being compiled, entered directly.
 constexpr i64 SelfCall = -1;
 
+// Flags in the imm of a CallInd that calls a C function with a native signature (JNI).
+constexpr i64 CallXmmArgs = 1;  // the first four arguments go to xmm0-3 as well, for parameters that are floats
+constexpr i64 CallFpResult = 2; // the result comes back in xmm0
+// Operand 1, not an argument, is the thread's register save area: before the call the callee-saved registers go
+// there and the stack pointer right after them (at +256), then 0 (the safe state) goes to the 32-bit word at the
+// signed offset in bits 32-63 from it. A collector may then run while the callee does.
+constexpr i64 CallEntersSafe = 4;
+
 struct Inst {
     Op op;
     Ty ty;
