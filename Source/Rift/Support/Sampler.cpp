@@ -64,11 +64,23 @@ void Report() {
             it = names.emplace(pc, Name(pc)).first;
         return it->second;
     };
-    std::map<std::string, u64> self, total;
+    std::map<std::string, u64> self, total, callers;
+    // RIFT_SAMPLE_CALLERS=<text>: which non-matching frame is closest above frames whose name holds the text.
+    const char* callersOf = std::getenv("RIFT_SAMPLE_CALLERS");
     for (const Sample& s : *g_samples) {
         if (!s.n)
             continue;
         ++self[name(s.pc[0])];
+        if (callersOf) {
+            int i = 0;
+            while (i < s.n && name(s.pc[i]).find(callersOf) == std::string::npos)
+                ++i;
+            while (i < s.n && name(s.pc[i]).find(callersOf) != std::string::npos)
+                ++i;
+            for (int j = i; j < s.n && j < i + 2; ++j)
+                if (j > 0 && name(s.pc[j - 1]).find(callersOf) != std::string::npos || j == i + 1)
+                    ++callers[(j == i ? "" : "  <- ") + name(s.pc[j])];
+        }
         std::map<std::string, bool> seen;
         for (int i = 0; i < s.n; ++i)
             if (!seen[name(s.pc[i])]) {
@@ -88,6 +100,8 @@ void Report() {
     std::fprintf(stderr, "[sample] %zu samples\n", g_samples->size());
     top(self, "-- self", 30);
     top(total, "-- inclusive", 50);
+    if (callersOf)
+        top(callers, "-- callers", 40);
     std::fflush(stderr);
 }
 
