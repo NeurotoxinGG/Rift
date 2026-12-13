@@ -992,16 +992,19 @@ void Gen::Layout() {
                     m_maxStackArgs = std::max(m_maxStackArgs, args - 4);
             }
         }
+    // Spill slots sit right above the outgoing arguments, the hottest first, so most take a one-byte displacement.
     u32 off = calls ? 32 + 8 * m_maxStackArgs : 0;
+    bool areas = false;
+    m_spillBase = off;
+    off += 8 * m_spillSlots;
     for (BlockId b : m_order)
         for (ValueId v : F.B(b).insts)
             if (F.I(v).op == Op::StackAddr) {
+                areas = true;
                 off = (off + 15) & ~15u;
                 m_areaOffset[v] = i32(off);
                 off += u32((F.I(v).imm + 7) & ~7);
             }
-    m_spillBase = off;
-    off += 8 * m_spillSlots;
     off = (off + 15) & ~15u;
     m_xmmSave = off;
     u32 savedXmm = std::popcount(m_usedXmm & XmmCalleeSaved);
@@ -1009,9 +1012,10 @@ void Gen::Layout() {
     for (Gpr g : GprOrder)
         if ((GprCalleeSaved >> u32(g) & 1) && (m_usedGpr >> u32(g) & 1))
             m_pushed.push_back(g);
-    // On entry rsp is 8 mod 16; after pushes and the subtraction it must be 0 mod 16.
+    // On entry rsp is 8 mod 16; after pushes and the subtraction it must be 0 mod 16, unless nothing is called and
+    // no area is laid out.
     u32 pushed = u32(m_pushed.size()) * 8;
-    while ((8 + pushed + off) % 16)
+    while ((calls || areas) && (8 + pushed + off) % 16)
         off += 8;
     m_frame = off;
     for (ValueId v = 0; v < F.InstCount(); ++v) {
