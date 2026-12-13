@@ -209,15 +209,30 @@ SiteProfile Interpreter::Profile(JMethod* m, u32 bci) const {
         const SiteCache& c = code.caches[in.c];
         out.count += c.count;
         if (in.op == HIR::Op::InvokeVirtual || in.op == HIR::Op::InvokeInterface) {
+            u32 total = c.hits[0] + c.hits[1] + c.hits[2] + c.hits[3];
             if (c.mega)
                 out.classes.clear();
             else
-                for (RClass* k : c.seen)
-                    if (k)
-                        out.classes.push_back(k);
+            {
+                u32 order[4] = {0, 1, 2, 3};
+                std::sort(order, order + 4, [&](u32 x, u32 y) { return c.hits[x] > c.hits[y]; });
+                for (u32 i : order) // hottest first, so its guard is tested first
+                    if (c.seen[i] && u64(c.hits[i]) * 8 >= total)
+                        out.classes.push_back(c.seen[i]);
+            }
         }
     }
     return out;
+}
+
+SiteCache* Interpreter::VirtualSite(JMethod* m, u32 bci) {
+    if (m->id >= m_codes.size() || !m_codes[m->id])
+        return nullptr;
+    MethodCode& code = *m_codes[m->id];
+    for (const Insn& in : code.insns)
+        if (in.bci == bci && (in.op == HIR::Op::InvokeVirtual || in.op == HIR::Op::InvokeInterface))
+            return &code.caches[in.c];
+    return nullptr;
 }
 
 JitEntry Interpreter::Tier(VmThread& t, JMethod* m) {
@@ -902,6 +917,7 @@ u64 Interpreter::Execute(VmThread& t, MethodCode& code, const u64* args, u32 arg
                 JMethod* target;
                 if (cache.klass == recv->klass) {
                     target = cache.target;
+                    ++cache.hits[cache.current];
                 } else {
                     target = m_vm.Dispatch(recv->klass, m);
                     if (!target)
@@ -913,10 +929,13 @@ u64 Interpreter::Execute(VmThread& t, MethodCode& code, const u64* args, u32 arg
                         u32 i = 0;
                         while (i < 4 && cache.seen[i] && cache.seen[i] != recv->klass)
                             ++i;
-                        if (i == 4)
+                        if (i == 4) {
                             cache.mega = true;
-                        else
+                        } else {
                             cache.seen[i] = recv->klass;
+                            cache.current = u8(i);
+                            ++cache.hits[i];
+                        }
                     }
                 }
                 r = Invoke(t, target, av, in.b);

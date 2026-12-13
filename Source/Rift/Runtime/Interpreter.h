@@ -32,14 +32,18 @@ struct SiteCache {
     RClass* klass = nullptr;
     JMethod* target = nullptr;
     RClass* seen[4] = {};
+    u32 hits[4] = {};   // calls per class in seen
     u32 count = 0;
+    u8 current = 0;     // the index of klass in seen
     bool mega = false;
 };
 
 struct SiteProfile {
     bool known = false; // the method was interpreted, so count is meaningful
     u32 count = 0;
-    std::vector<RClass*> classes; // empty when the site saw none or more than four
+    // Empty when the site saw none or more than four; classes taking a small share of the calls are left out, so
+    // what ran only once during startup does not crowd a hot site.
+    std::vector<RClass*> classes;
 };
 
 struct MethodCode {
@@ -71,6 +75,8 @@ public:
     // The receiver classes the virtual call at bci in m has seen while interpreted; empty when it saw none or more
     // than four.
     SiteProfile Profile(JMethod* m, u32 bci) const;
+    // The cache of the virtual or interface call at bci in m, or nullptr when m was never interpreted.
+    SiteCache* VirtualSite(JMethod* m, u32 bci);
     Jit& GetJit() { return *m_jit; }
     usize CodeBytes() const;
     usize CodeCount() const;

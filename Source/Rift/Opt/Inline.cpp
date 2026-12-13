@@ -318,10 +318,23 @@ bool Inliner::GuardedDispatch(ValueId invoke, std::vector<ValueId>& sites) {
     if (!m->owner->IsInterface() && U.IsAssignable(m->owner, bound))
         bound = m->owner;
     auto cands = O.receivers(bound, m, O.maxReceivers);
-    if (cands.empty() && O.profile && O.dispatch) {
-        auto it = m_origin.find(invoke);
-        auto [method, bci] = it != m_origin.end() ? it->second : std::pair{G.Method(), inv.bci};
-        for (JClass* k : O.profile(method, bci)) {
+    auto it = m_origin.find(invoke);
+    auto [method, bci] = it != m_origin.end() ? it->second : std::pair{G.Method(), inv.bci};
+    std::vector<JClass*> seen = O.profile ? O.profile(method, bci) : std::vector<JClass*>{};
+    // The classes the profile saw are tested first, hottest first. The others stay: the profile may predate them.
+    if (!cands.empty() && !seen.empty()) {
+        std::vector<std::pair<JClass*, JMethod*>> ordered;
+        for (JClass* k : seen)
+            for (auto& c : cands)
+                if (c.first == k)
+                    ordered.push_back(c);
+        for (auto& c : cands)
+            if (std::find(seen.begin(), seen.end(), c.first) == seen.end())
+                ordered.push_back(c);
+        cands = std::move(ordered);
+    }
+    if (cands.empty() && O.dispatch) {
+        for (JClass* k : seen) {
             if (!U.IsAssignable(k, bound) || (!m->owner->IsInterface() && !U.IsAssignable(k, m->owner)))
                 return false;
             cands.push_back({k, O.dispatch(k, m)});
