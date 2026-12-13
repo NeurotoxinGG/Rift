@@ -305,9 +305,11 @@ struct PointsTo::State {
 
     void LinkMember(u32 call, JMethod* target) {
         CallSite& cs = calls[call];
-        if (std::find(cs.targets.begin(), cs.targets.end(), target) != cs.targets.end())
+        // A target the call reached with exact receivers before its receiver saturated still takes the whole cone.
+        if (std::find(cs.targets.begin(), cs.targets.end(), target) == cs.targets.end())
+            cs.targets.push_back(target);
+        else if (target->IsNative())
             return;
-        cs.targets.push_back(target);
         std::vector<u32> args = cs.args;
         u32 result = cs.result;
         LinkDirect(target, args, result, false, nullptr);
