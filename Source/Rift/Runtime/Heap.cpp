@@ -69,8 +69,10 @@ void InitThreadStack(VmThread& t) {
 Heap::Heap(Vm& vm) : m_vm(vm) {
     m_limit = std::max<usize>(EnvSize("RIFT_HEAP_MB", 3072), 64) << 20;
     m_nursery = std::max<usize>(EnvSize("RIFT_NURSERY_MB", 32), 1) << 20;
+    m_maxNursery = std::getenv("RIFT_NURSERY_MB") ? m_nursery : std::min(usize(256) << 20, m_limit / 8);
     if (std::getenv("RIFT_GC_MIN_KB"))
-        m_nursery = std::max<usize>(EnvSize("RIFT_GC_MIN_KB", 0), 64) << 10;
+        m_nursery = m_maxNursery = std::max<usize>(EnvSize("RIFT_GC_MIN_KB", 0), 64) << 10;
+    m_minNursery = m_nursery;
     m_growth = u32(std::max<usize>(EnvSize("RIFT_GC_GROWTH", 150), 110));
     m_stress = std::getenv("RIFT_GC_STRESS") != nullptr;
     m_trace = std::getenv("RIFT_GC_TRACE") != nullptr;
@@ -955,10 +957,34 @@ void Heap::CollectYoung() {
         return;
     m_collecting = true;
     ++m_collections;
+    auto start = std::chrono::steady_clock::now();
     Scavenge(false);
+    AdaptNursery(Millis(start));
     m_collecting = false;
     if (m_oldUsed >= m_oldTrigger || (m_stress && m_youngCollections % 4 == 0))
         CollectFull();
+}
+
+void Heap::AdaptNursery(double pauseMs) {
+    auto now = std::chrono::steady_clock::now();
+    double elapsed = std::chrono::duration<double, std::milli>(now - m_lastScavengeEnd).count();
+    m_lastScavengeEnd = now;
+    if (m_stress)
+        return;
+    double share = pauseMs / std::max(elapsed, 0.001);
+    if (share > 0.05 && m_nursery < m_maxNursery) {
+        m_nursery = std::min(m_nursery * 2, m_maxNursery);
+        m_cheapScavenges = 0;
+    } else if (share < 0.01 && m_nursery > m_minNursery) {
+        if (++m_cheapScavenges >= 4) {
+            m_nursery = std::max(m_nursery / 2, m_minNursery);
+            m_cheapScavenges = 0;
+        }
+    } else {
+        m_cheapScavenges = 0;
+    }
+    m_survivorLimit = m_nursery / 2;
+    m_nextCollection = m_nursery;
 }
 
 void Heap::Collect() { CollectFull(); }

@@ -190,6 +190,12 @@ private:
     usize m_used = 0;
     usize m_nextCollection = 0;
     usize m_nursery = 0;
+    // The nursery grows while scavenges take a large share of the time and shrinks back when they are cheap.
+    usize m_minNursery = 0;
+    usize m_maxNursery = 0;
+    u32 m_cheapScavenges = 0;
+    std::chrono::steady_clock::time_point m_lastScavengeEnd = std::chrono::steady_clock::now();
+    void AdaptNursery(double pauseMs);
 
     Region* m_oldRegion = nullptr;
     u8* m_oldTop = nullptr;
