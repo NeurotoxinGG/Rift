@@ -2155,8 +2155,13 @@ std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot,
                 io.receiverProfile = [&](JMethod* method, u32 bci) -> void* {
                     return m_vm.Interp().VirtualSite(method, bci);
                 };
-            io.frequency = [&](JMethod* method, u32 bci) -> i64 {
+            // An OSR compile starts before the code after its loop ever ran: no count there says it is cold.
+            bool osr = build && build->osrBci != NoIndex;
+            io.unknownIsHot = osr;
+            io.frequency = [&, osr](JMethod* method, u32 bci) -> i64 {
                 SiteProfile p = m_vm.Interp().Profile(method, bci);
+                if (osr && method == m && p.count == 0)
+                    return -1;
                 return p.known ? i64(p.count) : -1;
             };
         }

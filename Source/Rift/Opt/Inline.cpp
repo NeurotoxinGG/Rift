@@ -558,7 +558,8 @@ InlineStats Inliner::Run() {
                 continue;
             }
             auto fit = m_frequency.find(v);
-            auto callee = Callee(m, fit != m_frequency.end() && fit->second >= O.hotCount);
+            bool hot = fit != m_frequency.end() && (fit->second >= O.hotCount || (fit->second < 0 && O.unknownIsHot));
+            auto callee = Callee(m, hot);
             if (!callee || callee->B(callee->Entry()).params.size() != G.OperandCount(v))
                 continue;
             static const char* dump = std::getenv("RIFT_VERIFY_DUMP");
