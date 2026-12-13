@@ -90,7 +90,7 @@ bool Parser::ParsePool() {
     if (!count)
         return Fail("empty constant pool");
     auto tags = Array<CpTag>(count);
-    auto values = Array<u64>(count);
+    auto values = Array<u32>(count);
     for (u16 i = 1; i < count; ++i) {
         CpTag tag = CpTag(m_r.U1());
         tags[i] = tag;
@@ -107,10 +107,10 @@ bool Parser::ParsePool() {
             break;
         case CpTag::Long:
         case CpTag::Double: {
-            u64 hi = m_r.U4();
-            values[i] = hi << 32 | m_r.U4();
+            values[i] = m_r.U4();
             if (++i >= count)
                 return Fail("wide constant at end of pool");
+            values[i] = m_r.U4();
             break;
         }
         case CpTag::Class:

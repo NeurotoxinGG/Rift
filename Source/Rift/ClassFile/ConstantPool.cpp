@@ -4,8 +4,8 @@
 
 namespace Rift {
 
-f32 ConstantPool::Float(u16 i) const { return std::bit_cast<f32>(u32(m_values[i])); }
-f64 ConstantPool::Double(u16 i) const { return std::bit_cast<f64>(m_values[i]); }
+f32 ConstantPool::Float(u16 i) const { return std::bit_cast<f32>(m_values[i]); }
+f64 ConstantPool::Double(u16 i) const { return std::bit_cast<f64>(u64(Long(i))); }
 
 bool ConstantPool::NameAndType(u16 i, Symbol& name, Symbol& desc) const {
     if (!Is(i, CpTag::NameAndType))

@@ -54,7 +54,8 @@ public:
 
     Symbol Utf8(u16 i) const { return Is(i, CpTag::Utf8) ? Symbol{u32(m_values[i])} : Symbol{}; }
     i32 Int(u16 i) const { return i32(u32(m_values[i])); }
-    i64 Long(u16 i) const { return i64(m_values[i]); }
+    // A wide constant keeps its high word in its own entry and its low word in the next, which it occupies anyway.
+    i64 Long(u16 i) const { return i64(u64(m_values[i]) << 32 | m_values[i + 1]); }
     f32 Float(u16 i) const;
     f64 Double(u16 i) const;
     Symbol ClassName(u16 i) const { return Is(i, CpTag::Class) ? Utf8(Lo(i)) : Symbol{}; }
@@ -69,7 +70,7 @@ public:
     u16 Hi(u16 i) const { return u16(m_values[i] >> 16); }
 
     std::span<CpTag> m_tags;
-    std::span<u64> m_values;
+    std::span<u32> m_values;
 };
 
 } // namespace Rift
