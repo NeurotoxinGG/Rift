@@ -1,5 +1,6 @@
 #include "Rift/Driver/Bundle.h"
 
+#include "Rift/Archive/Deflate.h"
 #include "Rift/Archive/ZipArchive.h"
 #include "Rift/Cli/Diagnostics.h"
 #include "Rift/ClassFile/ClassPath.h"
@@ -137,37 +138,53 @@ bool Bundle::Deserialize(std::span<const u8> bytes, std::string& error) {
 
 std::vector<u8> JarOfDirectory(const std::string& dir) {
     namespace fs = std::filesystem;
-    std::vector<u8> out, central;
-    u16 count = 0;
+    std::vector<std::pair<std::string, std::vector<u8>>> files;
     std::error_code ec;
     for (auto it = fs::recursive_directory_iterator(dir, ec); !ec && it != fs::recursive_directory_iterator(); ++it) {
         if (!it->is_regular_file())
             continue;
-        std::string name = fs::relative(it->path(), dir).generic_string();
         std::ifstream in(it->path(), std::ios::binary);
-        std::vector<u8> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        files.emplace_back(fs::relative(it->path(), dir).generic_string(),
+                           std::vector<u8>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
+    }
+    return JarOf(files);
+}
+
+std::vector<u8> JarOf(const std::vector<std::pair<std::string, std::vector<u8>>>& files) {
+    std::vector<u8> out, central;
+    u16 count = 0;
+    DeflateEncoder encoder(9);
+    std::vector<u8> packed;
+    for (const auto& [name, data] : files) {
         u32 crc = Crc32(data.data(), data.size());
         u32 offset = u32(out.size());
+        packed.clear();
+        encoder.Reset();
+        encoder.Write(data, packed);
+        encoder.Finish(packed);
+        bool deflated = packed.size() < data.size();
+        const std::vector<u8>& body = deflated ? packed : data;
+        u16 method = deflated ? 8 : 0;
         Put32(out, 0x04034b50);
-        Put16(out, 10);
+        Put16(out, 20);
         Put16(out, 0);
-        Put16(out, 0); // stored
+        Put16(out, method);
         Put32(out, 0);
         Put32(out, crc);
-        Put32(out, u32(data.size()));
+        Put32(out, u32(body.size()));
         Put32(out, u32(data.size()));
         Put16(out, u16(name.size()));
         Put16(out, 0);
         out.insert(out.end(), name.begin(), name.end());
-        out.insert(out.end(), data.begin(), data.end());
+        out.insert(out.end(), body.begin(), body.end());
         Put32(central, 0x02014b50);
         Put16(central, 20);
-        Put16(central, 10);
+        Put16(central, 20);
         Put16(central, 0);
-        Put16(central, 0);
+        Put16(central, method);
         Put32(central, 0);
         Put32(central, crc);
-        Put32(central, u32(data.size()));
+        Put32(central, u32(body.size()));
         Put32(central, u32(data.size()));
         Put16(central, u16(name.size()));
         Put16(central, 0);
@@ -321,8 +338,12 @@ int RunBundle(std::span<const u8> payload, int argc, char** argv) {
     }
     SymbolTable symbols;
     ClassPath cp(symbols);
-    std::string lib = AutoDetectJdk();
-    if (lib.empty() || !AddEntry(cp, lib, true)) {
+    // The class library classes come with the executable; an installed JDK only supplies what the build never
+    // saw, such as classes named by reflection alone.
+    bool bundledLibrary = std::any_of(b.jarViews.begin(), b.jarViews.end(),
+                                      [](const auto& j) { return j.first == LibraryJarName; });
+    std::string lib = std::getenv("RIFT_NO_JDK") ? std::string() : AutoDetectJdk();
+    if (!bundledLibrary && (lib.empty() || !AddEntry(cp, lib, true))) {
         std::fprintf(stderr, "no Java class library found; set JAVA_HOME\n");
         return 1;
     }
@@ -347,12 +368,15 @@ int RunBundle(std::span<const u8> payload, int argc, char** argv) {
             fs::rename(part, file, ec);
         }
         std::string path = file.string();
-        if (!cp.AddJar(path, err)) {
+        if (!cp.AddJar(path, err, name == LibraryJarName)) {
             std::fprintf(stderr, "%s: %s\n", name.c_str(), err.c_str());
             return 1;
         }
-        entries.push_back(path);
+        if (name != LibraryJarName)
+            entries.push_back(path);
     }
+    if (bundledLibrary && !lib.empty())
+        AddEntry(cp, lib, true);
     BootMark("jars");
     Universe universe(cp, symbols);
     JClass* mainClass = universe.Lookup(b.mainClass);

@@ -31,6 +31,28 @@ namespace Rift::Runtime {
 
 std::string_view RClass::Name() const { return CurrentThread ? CurrentThread->vm->Sym().Str(jc->name) : "?"; }
 
+u32 FrameBci(const Frame* f) {
+    const FrameInfo* c = f->code;
+    u32 site = f->pc;
+    if (c->callCount) {
+        // The frame record lies in its method's fixed stack frame, and the return address of the call the frame is
+        // suspended in is the first word below it that points into the method's code.
+        auto* p = reinterpret_cast<const u64*>(f);
+        u64 lo = u64(c->code), hi = lo + c->codeSize;
+        for (u32 i = 1; i <= 8192; ++i) {
+            u64 v = p[-i32(i)];
+            if (v <= lo || v > hi)
+                continue;
+            const u32* end = c->callReturns + c->callCount;
+            const u32* at = std::lower_bound(c->callReturns, end, u32(v - lo));
+            if (at != end && *at == u32(v - lo) && c->callSites[at - c->callReturns] != FrameInfo::ExplicitSite)
+                site = c->callSites[at - c->callReturns];
+            break;
+        }
+    }
+    return site < c->siteCount ? c->siteBcis[site] : 0;
+}
+
 namespace {
 
 u32 FieldSize(BasicType t) { return IsReference(t) ? 8 : BasicTypeSize(t); }
@@ -233,7 +255,7 @@ void Vm::SetDisplay(RClass* rc) {
 }
 
 namespace {
-RClass::ItableEntry g_emptyItable{nullptr, nullptr};
+RClass::ItableEntry g_emptyItable{nullptr, nullptr, nullptr};
 
 void SetSlot(std::vector<u32>& slots, u32 id, u32 slot) {
     if (slots.size() <= id)
@@ -246,10 +268,13 @@ void Vm::BuildDispatch(RClass* rc) {
     rc->itable = &g_emptyItable;
     JClass* c = rc->jc;
     if (c->IsArray() || !c->file) {
-        if (rc->super)
+        if (rc->super) {
             rc->dyn->vtable = rc->super->dyn->vtable;
+            rc->dyn->vcalls = rc->super->dyn->vcalls;
+        }
         rc->vtableData = rc->dyn->vtable.data();
         rc->vtableSize = u32(rc->dyn->vtable.size());
+        rc->vcalls = rc->dyn->vcalls.data();
         return;
     }
     if (c->IsInterface()) {
@@ -296,9 +321,11 @@ void Vm::BuildDispatch(RClass* rc) {
     }
     rc->vtableData = vtable.data();
     rc->vtableSize = u32(vtable.size());
-    // Compiled virtual calls go through the call slot of whatever the vtable holds, so each has one.
+    std::vector<void*>& vcalls = rc->dyn->vcalls;
+    vcalls.clear();
     for (JMethod* m : vtable)
-        m_interp->GetJit().CallSlot(m);
+        vcalls.push_back(reinterpret_cast<void*>(m_interp->GetJit().CallSlot(m)));
+    rc->vcalls = vcalls.data();
 }
 
 void Vm::EnsureItable(RClass* k, RClass* iface) {
@@ -307,18 +334,19 @@ void Vm::EnsureItable(RClass* k, RClass* iface) {
         if (e.iface == iface)
             return;
     std::vector<JMethod*> methods;
+    std::vector<void*> calls;
     methods.reserve(iface->dyn->imethods.size());
     for (JMethod* im : iface->dyn->imethods) {
         JMethod* m = Dispatch(k, im);
         methods.push_back(m && !m->IsAbstract() ? m : nullptr);
-        if (methods.back())
-            m_interp->GetJit().CallSlot(methods.back());
+        calls.push_back(methods.back() ? reinterpret_cast<void*>(m_interp->GetJit().CallSlot(methods.back())) : nullptr);
     }
     d.itableMethods.push_back(std::move(methods));
+    d.itableCalls.push_back(std::move(calls));
     if (!d.itableStore.empty())
         d.itableStore.pop_back();
-    d.itableStore.push_back({iface, d.itableMethods.back().data()});
-    d.itableStore.push_back({nullptr, nullptr});
+    d.itableStore.push_back({iface, d.itableMethods.back().data(), d.itableCalls.back().data()});
+    d.itableStore.push_back({nullptr, nullptr, nullptr});
     k->itable = d.itableStore.data();
 }
 
@@ -1201,7 +1229,7 @@ LONG WINAPI CrashFilter(EXCEPTION_POINTERS* info) {
             JMethod* m = f->code->method;
             std::fprintf(stderr, "  at %s.%s%s bci %u\n", std::string(vm.Sym().Str(m->owner->name)).c_str(),
                          std::string(vm.Sym().Str(m->name)).c_str(), std::string(vm.Sym().Str(m->desc)).c_str(),
-                         f->code->siteBcis[f->pc]);
+                         FrameBci(f));
         }
     }
     std::fflush(stderr);

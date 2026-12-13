@@ -71,12 +71,15 @@ struct RClass {
     // Virtual dispatch. vtable[slot] is what a call of the slot's method runs on this class; slots belong to the
     // public and protected methods classes declare. itable holds, for each interface a call reached this class
     // through, what each of the interface's methods runs here, up to a null interface. Compiled code reads both.
+    // Compiled code calls through vcalls and calls, which hold the call slot of each method instead of the method.
     struct ItableEntry {
         RClass* iface;
         JMethod** methods;
+        void* const* calls;
     };
     JMethod** vtableData = nullptr;
     u32 vtableSize = 0;
+    void* const* vcalls = nullptr;
     ItableEntry* itable = nullptr;
     // What a running VM builds and caches as it links classes; a linked executable's classes have none.
     struct Dynamic {
@@ -85,8 +88,10 @@ struct RClass {
         std::unordered_map<const JMethod*, JMethod*> dispatch;
         std::unordered_map<const RClass*, bool> assignable;
         std::vector<JMethod*> vtable;
+        std::vector<void*> vcalls;
         std::vector<ItableEntry> itableStore;
         std::vector<std::vector<JMethod*>> itableMethods;
+        std::vector<std::vector<void*>> itableCalls;
         std::vector<JMethod*> imethods; // an interface's methods, in itable order
     };
     Dynamic* dyn = nullptr;
@@ -100,6 +105,9 @@ struct Frame {
     u64* slots;
     u32 pc;
 };
+
+// The bytecode index a frame is at: compiled frames find their call by its return address on the stack.
+u32 FrameBci(const Frame* f);
 
 // The interpreter's slot stack. Its pages are committed up front but zero-filled by the OS on first touch, so a
 // thread only costs the memory its deepest call chain used.

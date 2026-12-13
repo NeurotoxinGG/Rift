@@ -97,7 +97,28 @@ const ClassFile* ClassPath::Load(Symbol name) {
     std::string file(m_symbols.Str(name));
     file += ".class";
     std::vector<u8> bytes;
-    bool found = false, library = false;
+    bool library = false;
+    bool found = Read(file, bytes, library);
+    if (found && library)
+        m_libraryClasses.insert(name.id);
+    const ClassFile* cf = nullptr;
+    m_lastError.clear();
+    if (found) {
+        const u8* stored = Store(bytes);
+        ClassFileError err;
+        cf = m_parser.Parse({stored, bytes.size()}, err);
+        if (!cf)
+            m_lastError = file + ": " + err.message;
+        else if (cf->name != name)
+            cf = nullptr, m_lastError = file + ": class name mismatch";
+    }
+    m_loaded.emplace(name.id, cf);
+    return cf;
+}
+
+bool ClassPath::Read(const std::string& file, std::vector<u8>& bytes, bool& library) {
+    bool found = false;
+    library = false;
     for (const auto& image : m_images)
         if ((found = image.value->Read(file, bytes))) {
             library = image.library;
@@ -114,21 +135,7 @@ const ClassFile* ClassPath::Load(Symbol name) {
     for (usize i = 0; !found && i < m_directories.size(); ++i)
         if ((found = ReadFile(m_directories[i].value + "/" + file, bytes)))
             library = m_directories[i].library;
-    if (found && library)
-        m_libraryClasses.insert(name.id);
-    const ClassFile* cf = nullptr;
-    m_lastError.clear();
-    if (found) {
-        const u8* stored = Store(bytes);
-        ClassFileError err;
-        cf = m_parser.Parse({stored, bytes.size()}, err);
-        if (!cf)
-            m_lastError = file + ": " + err.message;
-        else if (cf->name != name)
-            cf = nullptr, m_lastError = file + ": class name mismatch";
-    }
-    m_loaded.emplace(name.id, cf);
-    return cf;
+    return found;
 }
 
 } // namespace Rift

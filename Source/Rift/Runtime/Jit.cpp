@@ -345,6 +345,7 @@ constexpr i64 OffIfaceMask = offsetof(RClass, ifaceMask);
 constexpr i64 OffIfaceWords = offsetof(RClass, ifaceWords);
 constexpr i64 OffIfaceBits = offsetof(RClass, ifaceBits);
 constexpr i64 OffVtable = offsetof(RClass, vtableData);
+constexpr i64 OffVcalls = offsetof(RClass, vcalls);
 constexpr i64 OffItable = offsetof(RClass, itable);
 constexpr i64 OffMethodId = offsetof(JMethod, id);
 
@@ -470,8 +471,12 @@ private:
         F.I(v).mem = mem;
         F.I(v).scale = scale;
     }
+    MV Tagged(MV v) {
+        F.I(v).bci = m_site;
+        return v;
+    }
     MV Call(i64 fn, Ty ty, const std::vector<MV>& args) {
-        MV v = F.EmitN(m_cur, M::Op::Call, ty, args, fn);
+        MV v = Tagged(F.EmitN(m_cur, M::Op::Call, ty, args, fn));
         if (m_aot) {
             if (const char* n = HelperName(fn))
                 F.I(v).sym = F.Symbol(std::string("fn:") + n);
@@ -483,7 +488,7 @@ private:
     MV CallNamed(i64 fn, std::string_view sym, Ty ty, const std::vector<MV>& args) {
         if (m_aot && Generated(sym))
             Unrelocatable(sym);
-        MV v = F.EmitN(m_cur, M::Op::Call, ty, args, fn);
+        MV v = Tagged(F.EmitN(m_cur, M::Op::Call, ty, args, fn));
         if (m_aot)
             F.I(v).sym = F.Symbol(sym);
         return v;
@@ -626,6 +631,7 @@ private:
     MV m_pollAddr = M::None; // the lock's waiter count, which loops poll; defined once so it can stay in a register
     MV m_bump = M::None;     // the heap's bump state, for functions that allocate
     std::unordered_map<u64, MB> m_throwers; // the throwing block by kind and exit
+    u32 m_site = M::None;                   // the site of the calls being lowered
     bool m_leaf = false;
     std::string m_error;
 };
@@ -680,7 +686,8 @@ void Lowering::SetSite(u32 bci) {
     Insn in{};
     in.bci = bci;
     m_frameCode.insns.push_back(in);
-    St(M::Mem::U32, m_frame, OffFramePc, K(i64(m_frameCode.insns.size() - 1), Ty::I32));
+    // The calls that follow name the site by their return addresses.
+    m_site = u32(m_frameCode.insns.size() - 1);
 }
 
 void Lowering::PushFrame() {
@@ -796,7 +803,9 @@ M::BlockId Lowering::ThrowBlock(ThrowKind kind, MV a, MV b, u32 bci) {
         if (m_leaf)
             PushFrame();
         St(M::Mem::U32, m_frame, OffFramePc, pc);
+        u32 site = std::exchange(m_site, FrameInfo::ExplicitSite);
         Call(Fn(&HThrow), Ty::I64, {m_thread, K(i64(kind)), pa, pb});
+        m_site = site;
         F.Jump(m_cur, exit);
         it = m_throwers.emplace(key, shared).first;
     }
@@ -1495,16 +1504,15 @@ bool Lowering::LowerValue(H::ValueId v) {
             Branch(Cmp(M::Cond::Eq, recv, K(0)), ThrowBlock(ThrowKind::Null, M::None, M::None, x.bci), check);
             m_cur = check;
             MV k = Ld(M::Mem::U64, Ty::I64, recv, OffKlass);
-            MV calls = KS(m_vm.Interp().GetJit().Calls(), "vm:jit.calls");
-            auto callTarget = [&](MV target) {
-                MV id = E(M::Op::ZExt32, Ty::I64, {Ld(M::Mem::U32, Ty::I32, target, OffMethodId)});
-                MV e = Ld(M::Mem::U64, Ty::I64, calls, 0, id, 8);
-                F.Jump(m_cur, join, {F.EmitN(m_cur, M::Op::CallInd, Ty::I64, EntryArgs(e, v))});
+            // Both tables hold call slots: the entry is one load away.
+            auto callSlot = [&](MV slot) {
+                MV e = Ld(M::Mem::U64, Ty::I64, slot, 0);
+                F.Jump(m_cur, join, {Tagged(F.EmitN(m_cur, M::Op::CallInd, Ty::I64, EntryArgs(e, v)))});
             };
             if (vslot != Vm::NoSlot) {
                 Check("vslot:" + MethodKey(m), vslot);
-                MV vt = Ld(M::Mem::U64, Ty::I64, k, OffVtable);
-                callTarget(Ld(M::Mem::U64, Ty::I64, vt, i64(vslot) * 8));
+                MV vc = Ld(M::Mem::U64, Ty::I64, k, OffVcalls);
+                callSlot(Ld(M::Mem::U64, Ty::I64, vc, i64(vslot) * 8));
                 m_cur = join;
             } else {
                 InlineCache* cache = &m_caches.emplace_back();
@@ -1523,13 +1531,13 @@ bool Lowering::LowerValue(H::ValueId v) {
                 m_cur = next;
                 F.Jump(m_cur, head, {E(M::Op::Add, Ty::I64, {p, K(i64(sizeof(RClass::ItableEntry)))})});
                 m_cur = hit;
-                MV methods = Ld(M::Mem::U64, Ty::I64, p, offsetof(RClass::ItableEntry, methods));
-                F.Jump(m_cur, found, {Ld(M::Mem::U64, Ty::I64, methods, i64(islot) * 8)});
-                // An abstract target is null: the slow path throws.
+                MV calls = Ld(M::Mem::U64, Ty::I64, p, offsetof(RClass::ItableEntry, calls));
+                F.Jump(m_cur, found, {Ld(M::Mem::U64, Ty::I64, calls, i64(islot) * 8)});
+                // An abstract target has no slot: the slow path throws.
                 m_cur = found;
                 Branch(Cmp(M::Cond::Eq, target, K(0)), slow, have);
                 m_cur = have;
-                callTarget(target);
+                callSlot(target);
                 m_cur = slow;
                 MV c = KS(cache, std::format("self:cache:{}", m_cacheCount++));
                 MV area = StoreArgs(v, 0);
@@ -1557,7 +1565,7 @@ bool Lowering::LowerValue(H::ValueId v) {
             m_cur = found;
             Branch(Cmp(M::Cond::Eq, e, K(0)), slow, fast);
             m_cur = fast;
-            F.Jump(m_cur, join, {F.EmitN(m_cur, M::Op::CallInd, Ty::I64, EntryArgs(e, v))});
+            F.Jump(m_cur, join, {Tagged(F.EmitN(m_cur, M::Op::CallInd, Ty::I64, EntryArgs(e, v)))});
             m_cur = slow;
             MV area = StoreArgs(v, 0);
             F.Jump(m_cur, join, {Call(Fn(&HInvokeVirtual), Ty::I64, {m_thread, KMethod(m), area, n, c})});
@@ -1656,11 +1664,11 @@ bool Lowering::LowerValue(H::ValueId v) {
             // Recursion enters this code directly.
             std::vector<MV> args = EntryArgs(M::None, v);
             args.erase(args.begin());
-            res = F.EmitN(m_cur, M::Op::Call, Ty::I64, args, M::SelfCall);
+            res = Tagged(F.EmitN(m_cur, M::Op::Call, Ty::I64, args, M::SelfCall));
         } else {
             JitEntry* slot = m_vm.Interp().GetJit().CallSlot(m);
             MV e = Ld(M::Mem::U64, Ty::I64, KS(slot, "slot:" + MethodKey(m)), 0);
-            res = F.EmitN(m_cur, M::Op::CallInd, Ty::I64, EntryArgs(e, v));
+            res = Tagged(F.EmitN(m_cur, M::Op::CallInd, Ty::I64, EntryArgs(e, v)));
         }
         CheckException();
         if (x.type != H::Type::Void)
@@ -2287,8 +2295,16 @@ std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot,
     check("optimizing");
     Opt::InlineOptions io;
     if (m_options.inlining) {
-        if (aot)
+        if (aot) {
             io.growthFactor = 2; // no profile says which code is hot, so code size stays proportional
+            auto knob = [](const char* name, u32& v) {
+                if (const char* e = std::getenv(name))
+                    v = u32(std::atoi(e));
+            };
+            knob("RIFT_AOT_GROWTH", io.growthFactor);
+            knob("RIFT_AOT_MIN_GROWTH", io.minGrowth);
+            knob("RIFT_AOT_CALLEE", io.maxCalleeSize);
+        }
         io.allow = [&](JMethod* callee) {
             Opt::BoxMethod box;
             return !m_vm.Native().Find(callee) && !Opt::FindIntrinsic(m_vm.U(), callee) &&
@@ -2482,6 +2498,7 @@ JitEntry Jit::CompileTier(VmThread& t, JMethod* m, bool quick, const H::BuildOpt
     void* entry = m_heap.Install(code);
     if (!entry)
         return nullptr;
+    frameCode->SetCalls(static_cast<const u8*>(entry), code.size(), stats.callSites);
     if (Sampling())
         SamplerNameCode(entry, code.size(), name);
     ++m_compiled;
@@ -2528,6 +2545,7 @@ bool Jit::CompileForImage(VmThread& t, JMethod* m, ImageMethod& out, std::string
     out.relocs = std::move(stats.relocs);
     out.literalBase = stats.literalBase;
     out.literalUses = std::move(stats.literalUses);
+    out.callSites = std::move(stats.callSites);
     for (const Insn& in : frameCode.insns)
         out.siteBcis.push_back(in.bci);
     out.checks = lower.Checks();
@@ -2658,6 +2676,11 @@ bool Jit::InstallLinked(VmThread& t, u32 index, std::string& err) {
     frame->method = m;
     frame->siteCount = lm.siteCount;
     frame->siteBcis = m_linked.sites.data() + lm.sites;
+    frame->code = m_linkedText + lm.code;
+    frame->codeSize = lm.size;
+    frame->callCount = lm.callCount;
+    frame->callReturns = m_linked.callReturns.data() + lm.calls;
+    frame->callSites = m_linked.callSites.data() + lm.calls;
     for (u32 i = 0; i < lm.slotCount; ++i) {
         u32 slot = m_linked.slotRefs[lm.slots + i];
         if (m_slotFilled[slot])
@@ -2785,6 +2808,7 @@ bool Jit::Install(VmThread& t, const ImageMethod& im, std::string& err) {
         err = "code heap full";
         return false;
     }
+    frame->SetCalls(static_cast<const u8*>(entry), code.size(), im.callSites);
     SetEntry(m, reinterpret_cast<JitEntry>(entry));
     if (Sampling())
         SamplerNameCode(entry, code.size(), im.key);
