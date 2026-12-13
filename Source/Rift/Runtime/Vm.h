@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <span>
 #include <vector>
 
 namespace Rift {
@@ -49,11 +50,9 @@ struct RClass {
     InitState init = InitState::Linked;
     VmThread* initThread = nullptr;
     u8* statics = nullptr;
-    std::vector<u32> refOffsets;
-    std::vector<u32> staticRefOffsets;
+    std::span<const u32> refOffsets;
+    std::span<const u32> staticRefOffsets;
     Object* mirror = nullptr;
-    std::unordered_map<const JMethod*, JMethod*> dispatch;
-    std::unordered_map<const RClass*, bool> assignable;
     // Subtype checks: display[d] is the superclass at depth d (Object is at 0) for depths below DisplayDepth, so a
     // class target needs one compare; lastSuper caches the last interface, array or deep class found a supertype.
     static constexpr u32 DisplayDepth = 8;
@@ -75,12 +74,21 @@ struct RClass {
         RClass* iface;
         JMethod** methods;
     };
-    std::vector<JMethod*> vtable;
     JMethod** vtableData = nullptr;
+    u32 vtableSize = 0;
     ItableEntry* itable = nullptr;
-    std::vector<ItableEntry> itableStore;
-    std::vector<std::vector<JMethod*>> itableMethods;
-    std::vector<JMethod*> imethods; // an interface's methods, in itable order
+    // What a running VM builds and caches as it links classes; a linked executable's classes have none.
+    struct Dynamic {
+        std::vector<u32> refOffsets;
+        std::vector<u32> staticRefOffsets;
+        std::unordered_map<const JMethod*, JMethod*> dispatch;
+        std::unordered_map<const RClass*, bool> assignable;
+        std::vector<JMethod*> vtable;
+        std::vector<ItableEntry> itableStore;
+        std::vector<std::vector<JMethod*>> itableMethods;
+        std::vector<JMethod*> imethods; // an interface's methods, in itable order
+    };
+    Dynamic* dyn = nullptr;
 
     std::string_view Name() const;
 };

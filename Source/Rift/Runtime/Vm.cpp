@@ -172,6 +172,7 @@ RClass* Vm::Class(JClass* c) {
     if (RClass* rc = m_classes[c->id])
         return rc;
     auto* rc = new RClass();
+    rc->dyn = new RClass::Dynamic();
     rc->jc = c;
     m_classes[c->id] = rc;
     if (c->IsInterface()) {
@@ -245,20 +246,22 @@ void Vm::BuildDispatch(RClass* rc) {
     JClass* c = rc->jc;
     if (c->IsArray() || !c->file) {
         if (rc->super)
-            rc->vtable = rc->super->vtable;
-        rc->vtableData = rc->vtable.data();
+            rc->dyn->vtable = rc->super->dyn->vtable;
+        rc->vtableData = rc->dyn->vtable.data();
+        rc->vtableSize = u32(rc->dyn->vtable.size());
         return;
     }
     if (c->IsInterface()) {
         for (JMethod& m : c->methods)
             if (!m.IsStatic() && !m.IsPrivate() && m.name != m_u.Names().clinit) {
-                SetSlot(m_islot, m.id, u32(rc->imethods.size()));
-                rc->imethods.push_back(&m);
+                SetSlot(m_islot, m.id, u32(rc->dyn->imethods.size()));
+                rc->dyn->imethods.push_back(&m);
             }
         return;
     }
+    std::vector<JMethod*>& vtable = rc->dyn->vtable;
     if (rc->super)
-        rc->vtable = rc->super->vtable;
+        vtable = rc->super->dyn->vtable;
     auto package = [&](const JMethod* m) {
         std::string_view n = Sym().Str(m->owner->name);
         return n.substr(0, n.rfind('/') == std::string_view::npos ? 0 : n.rfind('/'));
@@ -271,44 +274,46 @@ void Vm::BuildDispatch(RClass* rc) {
         std::vector<u32>& candidates = m_signatureSlots[u64(m.name.id) << 32 | m.desc.id];
         u32 slot = NoSlot;
         for (u32 s : candidates) {
-            if (s >= rc->vtable.size())
+            if (s >= vtable.size())
                 continue;
-            const JMethod* held = rc->vtable[s];
+            const JMethod* held = vtable[s];
             if (held->name != m.name || held->desc != m.desc)
                 continue;
             if (!(held->access & (AccPublic | AccProtected)) && package(held) != package(&m))
                 continue;
-            rc->vtable[s] = &m;
+            vtable[s] = &m;
             if (slot == NoSlot)
                 slot = s;
         }
         if (slot == NoSlot) {
-            slot = u32(rc->vtable.size());
-            rc->vtable.push_back(&m);
+            slot = u32(vtable.size());
+            vtable.push_back(&m);
             if (std::find(candidates.begin(), candidates.end(), slot) == candidates.end())
                 candidates.push_back(slot);
         }
         SetSlot(m_vslot, m.id, slot);
     }
-    rc->vtableData = rc->vtable.data();
+    rc->vtableData = vtable.data();
+    rc->vtableSize = u32(vtable.size());
 }
 
 void Vm::EnsureItable(RClass* k, RClass* iface) {
-    for (const RClass::ItableEntry& e : k->itableStore)
+    RClass::Dynamic& d = *k->dyn;
+    for (const RClass::ItableEntry& e : d.itableStore)
         if (e.iface == iface)
             return;
     std::vector<JMethod*> methods;
-    methods.reserve(iface->imethods.size());
-    for (JMethod* im : iface->imethods) {
+    methods.reserve(iface->dyn->imethods.size());
+    for (JMethod* im : iface->dyn->imethods) {
         JMethod* m = Dispatch(k, im);
         methods.push_back(m && !m->IsAbstract() ? m : nullptr);
     }
-    k->itableMethods.push_back(std::move(methods));
-    if (!k->itableStore.empty())
-        k->itableStore.pop_back();
-    k->itableStore.push_back({iface, k->itableMethods.back().data()});
-    k->itableStore.push_back({nullptr, nullptr});
-    k->itable = k->itableStore.data();
+    d.itableMethods.push_back(std::move(methods));
+    if (!d.itableStore.empty())
+        d.itableStore.pop_back();
+    d.itableStore.push_back({iface, d.itableMethods.back().data()});
+    d.itableStore.push_back({nullptr, nullptr});
+    k->itable = d.itableStore.data();
 }
 
 bool Vm::Link(RClass* rc) {
@@ -335,7 +340,7 @@ bool Vm::Link(RClass* rc) {
     BuildDispatch(rc);
     u32 size = rc->super ? rc->super->fieldEnd : ObjectHeaderSize;
     if (rc->super)
-        rc->refOffsets = rc->super->refOffsets;
+        rc->dyn->refOffsets = rc->super->dyn->refOffsets;
     if (m_fieldOffsets.size() < m_u.FieldCount() + 1)
         m_fieldOffsets.resize(usize(m_u.FieldCount()) + 1024, NoIndex);
     u32 staticSize = 0;
@@ -346,7 +351,7 @@ bool Vm::Link(RClass* rc) {
         cursor = (cursor + width - 1) & ~(width - 1);
         m_fieldOffsets[f.id] = cursor;
         if (IsReference(f.type))
-            (f.IsStatic() ? rc->staticRefOffsets : rc->refOffsets).push_back(cursor);
+            (f.IsStatic() ? rc->dyn->staticRefOffsets : rc->dyn->refOffsets).push_back(cursor);
         cursor += width;
     };
     // Small fields first fill the space up to the next 8 bytes, such as the 4 bytes after the header.
@@ -373,6 +378,8 @@ bool Vm::Link(RClass* rc) {
         m_poolSlot = size;
         size += 8;
     }
+    rc->refOffsets = rc->dyn->refOffsets;
+    rc->staticRefOffsets = rc->dyn->staticRefOffsets;
     rc->instanceSize = size;
     if (size > ((rc->fieldEnd + 7) & ~7u))
         rc->fieldEnd = size;
@@ -501,13 +508,13 @@ bool Vm::IsAssignable(RClass* from, RClass* to) {
         return from->display[to->depth] == to;
     if (to->ifaceIndex != ~0u && from->ifaceBits)
         return to->ifaceWord < from->ifaceWords && (from->ifaceBits[to->ifaceWord] & to->ifaceMask);
-    auto it = from->assignable.find(to);
+    auto it = from->dyn->assignable.find(to);
     bool r;
-    if (it != from->assignable.end()) {
+    if (it != from->dyn->assignable.end()) {
         r = it->second;
     } else {
         r = m_u.IsAssignable(from->jc, to->jc);
-        from->assignable.emplace(to, r);
+        from->dyn->assignable.emplace(to, r);
     }
     if (r)
         from->lastSuper = to;
@@ -549,16 +556,16 @@ JMethod* Vm::Method(std::string_view owner, std::string_view name, std::string_v
 
 JMethod* Vm::Dispatch(RClass* receiver, JMethod* resolved) {
     // A slot holds the same method only in subclasses of the resolved method's class.
-    if (u32 s = VSlot(resolved); s < receiver->vtable.size()) {
-        JMethod* m = receiver->vtable[s];
+    if (u32 s = VSlot(resolved); s < receiver->vtableSize) {
+        JMethod* m = receiver->vtableData[s];
         if (!m->IsAbstract() && m->name == resolved->name && m->desc == resolved->desc)
             return m;
     }
-    auto it = receiver->dispatch.find(resolved);
-    if (it != receiver->dispatch.end())
+    auto it = receiver->dyn->dispatch.find(resolved);
+    if (it != receiver->dyn->dispatch.end())
         return it->second;
     JMethod* m = m_u.LookupVirtual(receiver->jc, resolved);
-    receiver->dispatch.emplace(resolved, m);
+    receiver->dyn->dispatch.emplace(resolved, m);
     return m;
 }
 
