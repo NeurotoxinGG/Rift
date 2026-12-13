@@ -17,8 +17,8 @@ void RegisterStdLib(Runtime::Natives& n) {
     for (const LibIntrinsic& e : LibIntrinsics())
         if (!(e.flags & TableOnly) || mode == "all") {
             n.Register(e.owner, e.name, e.desc, e.native);
-            if ((e.flags & NoSafepoint) && (e.flags & NoAlloc))
-                n.Leaf(e.native);
+            // Library natives allocate and throw through the VM, which takes the lock for what needs it.
+            n.Leaf(e.native);
         }
 }
 
