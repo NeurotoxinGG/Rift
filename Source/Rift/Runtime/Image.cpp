@@ -1,3 +1,7 @@
+#include <cstdio>
+#include <algorithm>
+#include <map>
+#include <cstdlib>
 #include "Rift/Runtime/Image.h"
 
 #include <cstring>
@@ -105,6 +109,37 @@ std::vector<u8> Image::Serialize() const {
         body.Var(m.checks.size());
         for (auto& c : m.checks)
             body.Var(check(c));
+    }
+    if (std::getenv("RIFT_IMAGE_STATS")) {
+        usize code = 0, syms = 0, relocs = 0, sites = 0, chk = 0, strBytes = 0;
+        for (const ImageMethod& m : methods) {
+            code += m.code.size();
+            syms += m.symbols.size();
+            relocs += m.relocs.size();
+            sites += m.siteBcis.size();
+            chk += m.checks.size();
+        }
+        for (std::string_view s : strings)
+            strBytes += s.size();
+        std::map<std::string, usize> kinds;
+        for (const ImageMethod& m : methods)
+            for (const R6::Reloc& r : m.relocs) {
+                std::string_view sym = m.symbols[r.sym];
+                std::string k(sym.substr(0, sym.find(':')));
+                if (k == "fn" || k == "vm")
+                    k = std::string(sym);
+                ++kinds[k];
+            }
+        std::vector<std::pair<usize, std::string>> top;
+        for (auto& [k, n] : kinds)
+            top.push_back({n, k});
+        std::sort(top.rbegin(), top.rend());
+        for (usize i = 0; i < top.size() && i < 25; ++i)
+            std::fprintf(stderr, "  reloc %-28s %zu\n", top[i].second.c_str(), top[i].first);
+        std::fprintf(stderr, "image: %zu methods, code %.1f MiB, body %.1f MiB, strings %zu (%.1f MiB), symbols %zu, "
+                             "relocs %zu, sites %zu, checks %zu\n",
+                     methods.size(), code / 1048576.0, body.out.size() / 1048576.0, strings.size(),
+                     strBytes / 1048576.0, syms, relocs, sites, chk);
     }
     Writer w;
     w.out.insert(w.out.end(), Magic, Magic + 8);
