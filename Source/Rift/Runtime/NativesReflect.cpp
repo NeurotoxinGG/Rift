@@ -529,24 +529,18 @@ u64 Canonical(BasicType bt, u64 raw) {
     }
 }
 
-BasicType BoxedType(Object* o) {
-    std::string_view n = o->klass->Name();
-    if (n == "java/lang/Boolean")
-        return BasicType::Boolean;
-    if (n == "java/lang/Byte")
-        return BasicType::Byte;
-    if (n == "java/lang/Character")
-        return BasicType::Char;
-    if (n == "java/lang/Short")
-        return BasicType::Short;
-    if (n == "java/lang/Integer")
-        return BasicType::Int;
-    if (n == "java/lang/Long")
-        return BasicType::Long;
-    if (n == "java/lang/Float")
-        return BasicType::Float;
-    if (n == "java/lang/Double")
-        return BasicType::Double;
+BasicType BoxedType(VmThread& t, Object* o) {
+    static constexpr BasicType Types[] = {BasicType::Boolean, BasicType::Byte, BasicType::Char, BasicType::Short,
+                                          BasicType::Int,     BasicType::Long, BasicType::Float, BasicType::Double};
+    static RClass* const* boxes = [&] {
+        static RClass* k[8];
+        for (u32 i = 0; i < 8; ++i)
+            k[i] = VM(t).Class(BoxOf(Types[i]).cls);
+        return k;
+    }();
+    for (u32 i = 0; i < 8; ++i)
+        if (o->klass == boxes[i])
+            return Types[i];
     return BasicType::Void;
 }
 
@@ -577,20 +571,33 @@ Object* BoxValue(VmThread& t, BasicType bt, u64 v) {
         return nullptr;
     if (IsReference(bt))
         return reinterpret_cast<Object*>(v);
-    BoxInfo b = BoxOf(bt);
+    // valueOf, so the cached boxes keep their identity; looked up once per type.
+    static std::atomic<JMethod*> valueOf[16];
+    JMethod* m = valueOf[u32(bt) & 15].load(std::memory_order_acquire);
+    if (!m) {
+        BoxInfo b = BoxOf(bt);
+        m = VM(t).Method(b.cls, "valueOf", b.desc);
+        valueOf[u32(bt) & 15].store(m, std::memory_order_release);
+    }
     u64 arg = Canonical(bt, v);
-    return reinterpret_cast<Object*>(VM(t).Call(t, VM(t).Method(b.cls, "valueOf", b.desc), &arg, 1));
+    return reinterpret_cast<Object*>(VM(t).Call(t, m, &arg, 1));
 }
 
 // Unboxes o and applies a widening primitive conversion to want.
 bool UnboxValue(VmThread& t, Object* o, BasicType want, u64& out) {
     if (!o)
         return false;
-    BasicType have = BoxedType(o);
+    BasicType have = BoxedType(t, o);
     if (have == BasicType::Void)
         return false;
+    static std::atomic<u32> offsets[16];
+    u32 off = offsets[u32(have) & 15].load(std::memory_order_relaxed);
+    if (!off) {
+        off = Off(t, o->klass->Name(), "value");
+        offsets[u32(have) & 15].store(off, std::memory_order_relaxed);
+    }
     u64 raw = 0;
-    std::memcpy(&raw, reinterpret_cast<u8*>(o) + Off(t, o->klass->Name(), "value"), BasicTypeSize(have));
+    std::memcpy(&raw, reinterpret_cast<u8*>(o) + off, BasicTypeSize(have));
     raw = Canonical(have, raw);
     if (have == want) {
         out = raw;
@@ -699,8 +706,9 @@ u64 MultiNewArray(VmThread& t, const u64* a) {
 // Reflective member access: Rift substitutes these for the method-handle based accessors.
 
 JField* FieldOf(VmThread& t, Object* field) {
-    RClass* c = Of(t, field->At<Object*>(Off(t, "java/lang/reflect/Field", "clazz")));
-    i32 slot = field->At<i32>(Off(t, "java/lang/reflect/Field", "slot"));
+    static const u32 clazz = Off(t, "java/lang/reflect/Field", "clazz"), slots = Off(t, "java/lang/reflect/Field", "slot");
+    RClass* c = Of(t, field->At<Object*>(clazz));
+    i32 slot = field->At<i32>(slots);
     return &c->jc->fields[slot];
 }
 
@@ -757,7 +765,16 @@ u64 FieldSet(VmThread& t, const u64* a) {
         return 0;
     Object* v = ArgRef(a, 2);
     if (IsReference(f->type)) {
-        RClass* ft = VM(t).Class(ClassFromDesc(t, VM(t).Sym().Str(f->desc)));
+        // The field's type, per thread for the fields set recently.
+        struct Recent {
+            JField* f;
+            RClass* type;
+        };
+        thread_local Recent recent[64];
+        Recent& r = recent[(reinterpret_cast<uintptr_t>(f) >> 4) & 63];
+        if (r.f != f)
+            r = {f, VM(t).Class(ClassFromDesc(t, VM(t).Sym().Str(f->desc)))};
+        RClass* ft = r.type;
         if (v && ft && !VM(t).IsAssignable(v->klass, ft))
             return Throw(t, "java/lang/IllegalArgumentException",
                          "Can not set field to " + std::string(v->klass->Name()));
@@ -779,8 +796,13 @@ template <BasicType Have> u64 FieldSetPrimitive(VmThread& t, const u64* a) {
 }
 
 JMethod* MethodOf(VmThread& t, Object* m, std::string_view cls) {
-    RClass* c = Of(t, m->At<Object*>(Off(t, cls, "clazz")));
-    i32 slot = m->At<i32>(Off(t, cls, "slot"));
+    static const u32 methodClazz = Off(t, "java/lang/reflect/Method", "clazz");
+    static const u32 methodSlot = Off(t, "java/lang/reflect/Method", "slot");
+    static const u32 ctorClazz = Off(t, "java/lang/reflect/Constructor", "clazz");
+    static const u32 ctorSlot = Off(t, "java/lang/reflect/Constructor", "slot");
+    bool ctor = cls == "java/lang/reflect/Constructor";
+    RClass* c = Of(t, m->At<Object*>(ctor ? ctorClazz : methodClazz));
+    i32 slot = m->At<i32>(ctor ? ctorSlot : methodSlot);
     return &c->jc->methods[slot];
 }
 

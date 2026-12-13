@@ -209,6 +209,14 @@ struct PointsTo::State {
 
     u32 Rep(u32 n) const { return n != NoIndex && nodes[n].cone != NoIndex ? nodes[n].cone : n; }
 
+    // The single class a node's values have, unless it saturated, holds class objects or has none or several.
+    JClass* Exact(u32 n) const {
+        n = Rep(n);
+        if (n == NoIndex || nodes[n].isCone || nodes[n].types.size() != 1 || (nodes[n].types[0] & ClassObjectBit))
+            return nullptr;
+        return ClassOf(nodes[n].types[0]);
+    }
+
     bool Assignable(JClass* c, JClass* to) {
         auto& cache = assignable[to->id];
         if (cache.size() <= c->id)
@@ -1468,6 +1476,25 @@ std::span<const std::unique_ptr<ReachableMethod>> PointsTo::Methods() const { re
 std::span<JClass* const> PointsTo::Instantiated() const { return m_s->instantiatedList; }
 std::span<JMethod* const> PointsTo::ReachedNatives() const { return m_s->natives; }
 const std::vector<std::string>& PointsTo::Errors() const { return m_s->errors; }
+
+JClass* PointsTo::ExactField(const JField* f) const {
+    State& s = *m_s;
+    return f->id < s.fieldNodes.size() ? s.Exact(s.fieldNodes[f->id]) : nullptr;
+}
+
+JClass* PointsTo::ExactReturn(const JMethod* m) const {
+    State& s = *m_s;
+    auto it = s.methodIndex.find(const_cast<JMethod*>(m));
+    return it == s.methodIndex.end() ? nullptr : s.Exact(it->second->ret);
+}
+
+JClass* PointsTo::ExactParam(const JMethod* m, u32 i) const {
+    State& s = *m_s;
+    auto it = s.methodIndex.find(const_cast<JMethod*>(m));
+    if (it == s.methodIndex.end() || i >= it->second->params.size())
+        return nullptr;
+    return s.Exact(it->second->params[i]);
+}
 
 std::span<const u32> PointsTo::TypesOf(const ReachableMethod& m, ValueId v) const {
     if (v >= m.nodeOf.size() || m.nodeOf[v] == NoIndex)

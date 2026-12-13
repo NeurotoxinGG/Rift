@@ -108,6 +108,11 @@ public:
     std::function<bool(JClass*)> initialized;
     // Whether a static final field holds the same reference from now on; set by a running VM.
     std::function<bool(const JField*)> stableStatic;
+    // Closed-world facts of the whole-program analysis, set for ahead-of-time compiles: the one exact class of
+    // every non-null value a field, a method's result or a parameter (receiver first) can hold, else null.
+    std::function<JClass*(const JField*)> exactField;
+    std::function<JClass*(const JMethod*)> exactReturn;
+    std::function<JClass*(const JMethod*, u32)> exactParam;
 
     JClass* Lookup(Symbol name);
     usize ArenaBytes() const { return m_arena.BytesAllocated(); }

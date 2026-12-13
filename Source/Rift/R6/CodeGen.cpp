@@ -792,6 +792,9 @@ void Gen::Allocate() {
                         c += u.w;
                 return c;
             };
+            // Costs per position held: a short-lived temporary frees its register soon, while spilling a value
+            // that lives on frees one for its whole remaining range.
+            auto density = [&](ValueId a, float c) { return c / float(m_end[a] - std::max(m_start[a], m_start[v]) + 1); };
             ValueId victim = None;
             float victimCost = 0;
             for (ValueId a : active) {
@@ -800,13 +803,14 @@ void Gen::Allocate() {
                     continue;
                 if (fp && !(XmmAllocatable >> l.reg & 1))
                     continue;
-                float c = cost(a);
+                float c = density(a, cost(a));
                 if (victim == None || c < victimCost || (c == victimCost && m_end[a] > m_end[victim])) {
                     victim = a;
                     victimCost = c;
                 }
             }
-            if (victim != None && (victimCost < weight[v] || (victimCost == weight[v] && m_end[victim] > m_end[v]))) {
+            float own = density(v, weight[v]);
+            if (victim != None && (victimCost < own || (victimCost == own && m_end[victim] > m_end[v]))) {
                 pick = m_loc[victim].reg;
                 std::erase(active, victim);
                 if (Splittable(victim))

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <bit>
 #include <format>
+#include <memory>
 #include <string>
 #include <unordered_map>
 
@@ -20,22 +21,36 @@ inline Vm& V(VmThread& t) { return *t.vm; }
 // A call of a signature polymorphic MethodHandle method: invokeExact, invoke, invokeBasic or a linkTo* entry.
 u64 InvokeMethodHandle(VmThread& t, std::string_view name, Symbol callDesc, const u64* args, u32 argc);
 
-// Cached offset of an instance or static field by class and name.
+// Offset of an instance or static field by class and name, looked up once per thread and name: a lookup hashes
+// the names and compares them, without allocating or locking.
 inline u32 Off(VmThread& t, std::string_view cls, std::string_view field) {
-    static std::unordered_map<std::string, u32> cache;
-    std::string key = std::string(cls) + '.' + std::string(field);
-    auto it = cache.find(key);
-    if (it != cache.end())
-        return it->second;
+    struct Entry {
+        std::string cls, field;
+        u32 off = 0;
+    };
+    constexpr usize Size = 256;
+    thread_local std::unique_ptr<Entry[]> table;
+    if (!table)
+        table = std::make_unique<Entry[]>(Size);
+    u64 h = 1469598103934665603ull;
+    for (char c : cls)
+        h = (h ^ u8(c)) * 1099511628211ull;
+    for (char c : field)
+        h = (h ^ u8(c)) * 1099511628211ull;
+    Entry& e = table[(h ^ h >> 29) & (Size - 1)];
+    if (e.cls == cls && e.field == field)
+        return e.off;
     Vm& vm = V(t);
     JField* f = vm.FindField(vm.U().Lookup(cls), field);
     if (!f) {
-        std::fprintf(stderr, "rift: native support needs missing field %s\n", key.c_str());
+        std::fprintf(stderr, "rift: native support needs missing field %s.%s\n", std::string(cls).c_str(),
+                     std::string(field).c_str());
         std::abort();
     }
-    u32 off = vm.FieldOffset(f);
-    cache.emplace(std::move(key), off);
-    return off;
+    e.cls = cls;
+    e.field = field;
+    e.off = vm.FieldOffset(f);
+    return e.off;
 }
 
 inline Object* Str(VmThread& t, std::string_view utf8) { return V(t).NewStringUtf8(t, utf8); }

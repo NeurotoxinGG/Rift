@@ -868,6 +868,12 @@ int Build(const Args& args) {
         }
     }
 
+    // The compiler trusts what the analysis proved about the whole program.
+    if (!std::getenv("RIFT_NO_CLOSED_TYPES")) {
+        universe.exactField = [&](const JField* f) { return pta.ExactField(f); };
+        universe.exactReturn = [&](const JMethod* m) { return pta.ExactReturn(m); };
+        universe.exactParam = [&](const JMethod* m, u32 i) { return pta.ExactParam(m, i); };
+    }
     Runtime::Vm vm(universe, cp, entries);
     return vm.RunTask([&](Runtime::VmThread& t) {
         // Every class the program can instantiate is loaded first, so class hierarchy facts the compiler uses

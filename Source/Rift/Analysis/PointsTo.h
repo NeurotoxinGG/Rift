@@ -12,6 +12,7 @@ namespace Rift {
 class Universe;
 struct JClass;
 struct JMethod;
+struct JField;
 } // namespace Rift
 
 namespace Rift::Analysis {
@@ -70,6 +71,11 @@ public:
     // The method whose code first reached m, or null for roots and methods reached outside any method's code.
     JMethod* ReachedFrom(JMethod* m) const;
     std::span<const u32> TypesOf(const ReachableMethod& m, HIR::ValueId v) const;
+    // The one exact class of the non-null values a field, a method's result or its parameter i (receiver first)
+    // can hold, or null when there may be several.
+    JClass* ExactField(const JField* f) const;
+    JClass* ExactReturn(const JMethod* m) const;
+    JClass* ExactParam(const JMethod* m, u32 i) const;
     // Rewrites the reachable graphs with the results: direct calls and exact stamps.
     ApplyStats Apply();
     const std::vector<std::string>& Errors() const;

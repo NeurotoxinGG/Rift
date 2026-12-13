@@ -6,6 +6,7 @@
 
 namespace Rift {
 struct JClass;
+struct JField;
 struct JMethod;
 } // namespace Rift
 
@@ -27,6 +28,8 @@ struct InlineOptions {
     // With a factor, the growth budget is also bounded by factor times the caller's size, at least minGrowth.
     u32 growthFactor = 0;
     u32 minGrowth = 300;
+    // When set, the caller never grows past this many values, over all runs of the inliner.
+    u32 sizeLimit = 0;
     // False for callees that must keep their own frame or whose code the runtime replaces.
     std::function<bool(JMethod*)> allow;
     // The method a virtual call on an exact receiver class runs, or nullptr.
@@ -44,6 +47,9 @@ struct InlineOptions {
     bool unknownIsHot = false;
     // Where first-tier code counts the receivers of the virtual call at bci in method, or nullptr.
     std::function<void*(JMethod* method, u32 bci)> receiverProfile;
+    // The class of the VarHandle a static final field holds, or nullptr when unknown. Accesses through it call the
+    // implementation's static method behind a class test.
+    std::function<JClass*(JField* field)> varHandleClass;
     // When set, only calls in blocks it accepts are inlined.
     std::function<bool(u32 block)> sites;
 };
