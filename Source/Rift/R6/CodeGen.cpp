@@ -2648,7 +2648,7 @@ void Gen::Emit() {
     static constexpr Gpr ArgRegs[] = {Gpr::Rdx, Gpr::R8, Gpr::R9};
     for (ValueId v : F.B(0).insts) {
         const Inst& in = F.I(v);
-        if (in.op == Op::Thread) {
+        if (in.op == Op::Thread && m_uses[v]) {
             entry.push_back({L(v), Loc{Loc::Gp, u8(Gpr::Rcx)}});
         } else if (in.op == Op::Args && m_uses[v]) {
             if (in.imm < 3) {
