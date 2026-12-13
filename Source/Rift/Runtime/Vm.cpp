@@ -1661,9 +1661,13 @@ void ExitProcessNow(int code) {
     std::_Exit(code);
 }
 
+void InstallCrashFilter() {
+    SetUnhandledExceptionFilter(CrashFilter);
+}
+
 int Vm::Run(JClass* mainClass, const std::vector<std::string>& args) {
     m_args = args;
-    SetUnhandledExceptionFilter(CrashFilter);
+    InstallCrashFilter();
     int exitCode = 0;
     auto body = [&] {
         StartSampler();

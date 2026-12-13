@@ -196,6 +196,8 @@ private:
 };
 
 void CaptureCurrentThread();
+// Prints the faulting address and a symbolized stack when the process crashes.
+void InstallCrashFilter();
 void CaptureThreadState(VmThread& t);
 
 void WaitForLock(std::atomic<u32>& word, u32 seen);

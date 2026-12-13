@@ -177,6 +177,7 @@ void ModuleInfo(std::span<const u8> b, std::vector<std::string>& required,
 using namespace Cli;
 
 int Build(const Args& args) {
+    Runtime::InstallCrashFilter();
     auto start = std::chrono::steady_clock::now();
     SymbolTable symbols;
     ClassPath cp(symbols);
