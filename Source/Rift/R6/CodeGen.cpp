@@ -12,6 +12,7 @@
 #include <cstring>
 #include <map>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace Rift::R6 {
 
@@ -261,6 +262,29 @@ private:
         bool store;
     };
     std::unordered_map<u64, std::vector<LocalReg>> m_local; // value << 32 | block
+    // Spilled values that held a register up to some position before losing it to another value.
+    struct Segment {
+        ValueId v;
+        u32 lo, hi;
+        u8 reg;
+    };
+    std::vector<Segment> m_segs;
+    bool Splittable(ValueId v) const { return F.I(v).ty == Ty::I32 || F.I(v).ty == Ty::I64; }
+    // Values a block expects in a register on entry, which an edge reloads unless the predecessor ends with it there.
+    std::vector<std::vector<std::pair<ValueId, u8>>> m_entryRegs;
+    bool HeldAtEnd(ValueId v, BlockId b, u8 reg) const {
+        auto it = m_local.find(u64(v) << 32 | b);
+        if (it == m_local.end())
+            return false;
+        u32 end = m_blockEnd[b] + 1;
+        for (const LocalReg& s : it->second)
+            if (s.reg == reg && s.lo <= end && end <= s.hi)
+                return true;
+        return false;
+    }
+    bool EntryReload(BlockId from, BlockId to, ValueId v, u8 reg) const {
+        return m_defBlock[v] == to || !HeldAtEnd(v, from, reg);
+    }
     struct Reload {
         u32 pos;
         ValueId v;
@@ -609,9 +633,11 @@ void Gen::Allocate() {
         for (u32 i = 0; i < m_order.size(); ++i)
             if (!F.B(m_order[i]).cold)
                 for (const Succ& s : F.B(m_order[i]).succs)
-                    if (layout[s.target] <= i && !F.B(s.target).cold)
+                    if (layout[s.target] <= i && !F.B(s.target).cold) {
+                        loops.push_back({m_blockStart[s.target], m_blockEnd[m_order[i]] + 1});
                         for (u32 k = layout[s.target]; k <= i; ++k)
                             ++depth[k];
+                    }
         for (u32 i = 0; i < m_order.size(); ++i) {
             const Block& blk = F.B(m_order[i]);
             float f = blk.cold ? 0.01f : float(std::pow(10.0, std::min(depth[i], 4u)));
@@ -619,14 +645,66 @@ void Gen::Allocate() {
                 weight[v] += f;
             for (ValueId v : blk.insts) {
                 weight[v] += f;
-                for (u32 k = 0; k < F.I(v).operandCount; ++k)
+                // Terminators other than a branch read their operands where they live, not from a register.
+                bool reg = !IsTerminator(F.I(v).op) || F.I(v).op == Op::Branch;
+                for (u32 k = 0; k < F.I(v).operandCount; ++k) {
                     weight[F.Operand(v, k)] += f;
+                    usesOf[F.Operand(v, k)].push_back({m_pos[v], f, reg});
+                }
             }
             for (const Succ& s : blk.succs)
-                for (u32 k = 0; k < s.argCount; ++k)
+                for (u32 k = 0; k < s.argCount; ++k) {
                     weight[F.EdgeArg(s, k)] += f;
+                    usesOf[F.EdgeArg(s, k)].push_back({m_blockEnd[m_order[i]] + 1, f, false});
+                }
         }
     }
+    std::vector<std::vector<BlockId>> preds(F.BlockCount());
+    for (BlockId b : m_order)
+        for (const Succ& sc : F.B(b).succs)
+            preds[sc.target].push_back(b);
+    // Where a value losing its register at s keeps it up to: its last use before s, but not into a loop that runs
+    // past s, whose back edge would reload it on every trip. Zero when the uses kept are not worth the reloads on
+    // the edges entering the segment from outside.
+    auto SegmentEnd = [&](ValueId x, u32 s) -> u32 {
+        u32 start = m_start[x], last = 0;
+        auto lastBefore = [&](u32 limit) {
+            u32 l = 0;
+            for (const UseAt& u : usesOf[x])
+                if (u.reg && u.pos < limit)
+                    l = std::max(l, u.pos);
+            return l;
+        };
+        last = lastBefore(s);
+        for (bool again = true; again && last >= start;) {
+            again = false;
+            for (auto [hlo, hhi] : loops)
+                if (hlo <= last && last <= hhi && hhi >= s && hlo >= start) {
+                    last = lastBefore(hlo);
+                    again = true;
+                    break;
+                }
+        }
+        if (last < start || last == 0)
+            return 0;
+        u32 kept = 0, edges = 0;
+        for (const UseAt& u : usesOf[x])
+            if (u.reg && u.pos >= start && u.pos <= last)
+                ++kept;
+        auto it = std::lower_bound(m_order.begin(), m_order.end(), start,
+                                   [&](BlockId b, u32 p) { return m_blockStart[b] < p; });
+        for (; it != m_order.end() && m_blockStart[*it] <= last; ++it) {
+            BlockId b = *it;
+            bool in = m_defBlock[x] == b ? F.I(x).op == Op::Param
+                                         : std::any_of(m_ranges[x].begin(), m_ranges[x].end(), [&](const auto& r) {
+                                               return r.first <= m_blockStart[b] && m_blockStart[b] <= r.second;
+                                           });
+            if (in)
+                for (BlockId p : preds[b])
+                    edges += m_blockEnd[p] + 1 < start || m_blockEnd[p] + 1 > last;
+        }
+        return kept > 2 * edges ? last : 0;
+    };
     std::vector<ValueId> active;
     auto spill = [&](ValueId v) {
         bool vec = F.I(v).ty == Ty::V256;
@@ -685,8 +763,18 @@ void Gen::Allocate() {
         if (pick < 0) {
             // Spill the cheapest of this value and the overlapping ones that alone hold a register it could take;
             // between equals, the one that ends last.
-            auto cheaper = [&](ValueId a, ValueId b) {
-                return weight[a] < weight[b] || (weight[a] == weight[b] && m_end[a] > m_end[b]);
+            // A victim keeps its register up to its last use before v, so only its later uses count against it.
+            auto cost = [&](ValueId a) {
+                if (a == v || !Splittable(a))
+                    return weight[a];
+                float c = 0;
+                // An earlier use in a loop around v reloads on every trip.
+                for (const UseAt& u : usesOf[a])
+                    if (u.pos >= m_start[v] || std::any_of(loops.begin(), loops.end(), [&](const auto& l) {
+                            return l.first <= u.pos && m_start[v] <= l.second;
+                        }))
+                        c += u.w;
+                return c;
             };
             ValueId victim = None;
             float victimCost = 0;
@@ -696,12 +784,18 @@ void Gen::Allocate() {
                     continue;
                 if (fp && !(XmmAllocatable >> l.reg & 1))
                     continue;
-                if (victim == None || cheaper(a, victim))
+                float c = cost(a);
+                if (victim == None || c < victimCost || (c == victimCost && m_end[a] > m_end[victim])) {
                     victim = a;
+                    victimCost = c;
+                }
             }
-            if (victim != None && cheaper(victim, v)) {
+            if (victim != None && (victimCost < weight[v] || (victimCost == weight[v] && m_end[victim] > m_end[v]))) {
                 pick = m_loc[victim].reg;
                 std::erase(active, victim);
+                if (Splittable(victim))
+                    if (u32 last = SegmentEnd(victim, m_start[v]))
+                        m_segs.push_back({victim, m_start[victim], last, u8(pick)});
                 spill(victim);
             } else {
                 spill(v);
@@ -968,6 +1062,40 @@ void Gen::LocalRegisters() {
     };
     std::vector<u8> done(F.BlockCount(), 0);
     std::unordered_map<u64, u32> lastPoint; // value << 32 | block -> its last use or definition there
+    // Segments from the allocator become pieces per block. One reaching a block start has the edges in reload it;
+    // one in a volatile register reloads after each call in a cold block.
+    std::unordered_set<u64> segmented;
+    for (const Segment& sg : m_segs) {
+        ValueId x = sg.v;
+        if (m_fused[x])
+            continue;
+        bool entry = F.I(x).op == Op::Thread || F.I(x).op == Op::Args || F.I(x).op == Op::Param;
+        for (auto [rlo, rhi] : m_ranges[x]) {
+            u32 lo = std::max(rlo, sg.lo), hi = std::min(rhi, sg.hi);
+            if (lo > hi)
+                continue;
+            auto it = std::upper_bound(m_order.begin(), m_order.end(), lo,
+                                       [&](u32 p, BlockId b) { return p < m_blockStart[b]; });
+            if (it != m_order.begin())
+                --it;
+            for (; it != m_order.end() && m_blockStart[*it] <= hi; ++it) {
+                BlockId b = *it;
+                u32 a = std::max(lo, m_blockStart[b]), c = std::min(hi, m_blockEnd[b] + 1);
+                if (a > c)
+                    continue;
+                mark(sg.reg, a, c);
+                u64 key = u64(x) << 32 | b;
+                bool def = m_defBlock[x] == b && a == m_pos[x] && !entry;
+                m_local[key].push_back(LocalReg{a, c, sg.reg, def});
+                lastPoint[key] = c;
+                segmented.insert(key);
+                if (!(GprCalleeSaved >> sg.reg & 1))
+                    for (u32 call : coldCalls[b])
+                        if (a < call && call < c)
+                            m_reloads[b].push_back({call + 1, x, sg.reg});
+            }
+        }
+    }
     std::unordered_map<ValueId, std::vector<u32>> uses;
     std::vector<ValueId> seen;
     for (BlockId b : m_order) {
@@ -994,9 +1122,19 @@ void Gen::LocalRegisters() {
         for (ValueId o : seen) {
             std::vector<u32>& at = uses[o];
             std::sort(at.begin(), at.end());
+            bool hasSeg = segmented.contains(u64(o) << 32 | b);
+            if (hasSeg) {
+                const auto& pieces = m_local[u64(o) << 32 | b];
+                std::erase_if(at, [&](u32 p) {
+                    return std::any_of(pieces.begin(), pieces.end(),
+                                       [&](const LocalReg& s) { return s.lo <= p && p <= s.hi; });
+                });
+                if (at.empty())
+                    continue;
+            }
             // Params sit at the start; the entry moves write the thread and arguments straight to their slots.
             bool entry = F.I(o).op == Op::Thread || F.I(o).op == Op::Args;
-            bool defHere = m_defBlock[o] == b && m_pos[o] != m_blockStart[b] && !entry;
+            bool defHere = m_defBlock[o] == b && m_pos[o] != m_blockStart[b] && !entry && !hasSeg;
             // From the only predecessor, the register the value ends there in carries on into this block.
             // It may pass through a few blocks that do not use it on the way.
             i32 inherit = -1;
@@ -1004,14 +1142,14 @@ void Gen::LocalRegisters() {
             std::vector<BlockId> through;
             u32 throughMask = ~0u;
             auto single = [&](BlockId x) { return preds[x] == 1 && solePred[x] != None && done[solePred[x]]; };
-            if (!defHere && single(b) && m_defBlock[o] != b)
+            if (!defHere && !hasSeg && single(b) && m_defBlock[o] != b)
                 while (through.size() < 4 && !lastPoint.contains(u64(o) << 32 | p) && m_defBlock[o] != p &&
                        single(p) && !crossesCall(p, m_blockStart[p], m_blockEnd[p] + 2)) {
                     throughMask &= freeMask(m_blockStart[p], m_blockEnd[p] + 1);
                     through.push_back(p);
                     p = solePred[p];
                 }
-            if (!defHere && single(b) && m_defBlock[o] != b && throughMask)
+            if (!defHere && !hasSeg && single(b) && m_defBlock[o] != b && throughMask)
                 if (auto lp = lastPoint.find(u64(o) << 32 | p); lp != lastPoint.end()) {
                     u32 from = lp->second, end = m_blockEnd[p] + 1;
                     bool def = m_defBlock[o] == p && m_pos[o] == from;
@@ -1050,7 +1188,7 @@ void Gen::LocalRegisters() {
             else if (inherit >= 0)
                 points.push_back(m_blockStart[b]);
             points.insert(points.end(), at.begin(), at.end());
-            lastPoint[u64(o) << 32 | b] = points.back();
+            lastPoint[u64(o) << 32 | b] = std::max(lastPoint[u64(o) << 32 | b], points.back());
             for (usize i = 0; i < points.size();) {
                 u32 lo = points[i];
                 bool first = i == 0 && (defHere || inherit >= 0);
@@ -1083,6 +1221,16 @@ void Gen::LocalRegisters() {
     }
     for (auto& r : m_reloads)
         std::sort(r.begin(), r.end(), [](const Reload& x, const Reload& y) { return x.pos < y.pos; });
+    m_entryRegs.assign(F.BlockCount(), {});
+    for (const auto& [key, pieces] : m_local) {
+        ValueId x = ValueId(key >> 32);
+        BlockId b = BlockId(key & 0xffffffffu);
+        for (const LocalReg& s : pieces)
+            if (s.lo == m_blockStart[b] && (m_defBlock[x] != b || F.I(x).op == Op::Param))
+                m_entryRegs[b].push_back({x, s.reg});
+    }
+    for (auto& e : m_entryRegs)
+        std::sort(e.begin(), e.end());
 }
 
 void Gen::Layout() {
@@ -2220,7 +2368,16 @@ void Gen::EmitEdge(BlockId from, u32 succ) {
     const auto& params = F.B(s.target).params;
     for (u32 i = 0; i < s.argCount; ++i)
         moves.push_back({L(params[i]), L(F.EdgeArg(s, i))});
+    // A split parameter starting out in a register gets its argument there as well as in its slot.
+    for (auto [x, reg] : m_entryRegs[s.target])
+        if (m_defBlock[x] == s.target)
+            for (u32 i = 0; i < s.argCount; ++i)
+                if (params[i] == x)
+                    moves.push_back({Loc{Loc::Gp, reg}, L(F.EdgeArg(s, i))});
     ParallelMove(moves);
+    for (auto [x, reg] : m_entryRegs[s.target])
+        if (m_defBlock[x] != s.target && EntryReload(from, s.target, x, reg))
+            ToGpr(Gpr(reg), m_loc[x]);
 }
 
 // Whether taking the edge moves nothing, so a branch can go straight to the target.
@@ -2232,6 +2389,9 @@ bool Gen::EdgeEmpty(BlockId from, u32 succ) const {
         if (d.kind != Loc::None && !(d == m_loc[F.EdgeArg(s, i)]))
             return false;
     }
+    for (auto [x, reg] : m_entryRegs[s.target])
+        if (EntryReload(from, s.target, x, reg))
+            return false;
     return true;
 }
 
@@ -2315,7 +2475,7 @@ void Gen::EmitTerminator(BlockId b, ValueId v, BlockId next) {
         for (usize i = 0; i < blk.switchKeys.size(); ++i) {
             const Succ& s = blk.succs[i + 1];
             A.AluRI(Alu::Cmp, false, key, blk.switchKeys[i]);
-            if (s.argCount) {
+            if (!EdgeEmpty(b, u32(i + 1))) {
                 Label l = A.NewLabel();
                 stubs.push_back({l, u32(i + 1)});
                 A.Jcc(Cc::E, l);
@@ -2417,7 +2577,12 @@ void Gen::Emit() {
                 src.off = i32(m_pushed.size() * 8 + m_frame + 8 + 8 * (in.imm + 1));
                 entry.push_back({L(v), src});
             }
+        } else {
+            continue;
         }
+        // A spilled entry value that starts out in a register goes to both.
+        if (auto it = m_local.find(u64(v) << 32 | 0); it != m_local.end() && it->second[0].lo == m_pos[v])
+            entry.push_back({Loc{Loc::Gp, it->second[0].reg}, entry.back().second});
     }
     ParallelMove(entry);
     m_labels.resize(F.BlockCount());
