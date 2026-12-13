@@ -44,7 +44,7 @@ public:
 
 private:
     JMethod* Target(ValueId invoke);
-    std::unique_ptr<Graph> Callee(JMethod* m);
+    std::unique_ptr<Graph> Callee(JMethod* m, bool hot);
     bool InTryBlock(ValueId v) const {
         ValueId term = G.Terminator(G.V(v).block);
         return term != NoIndex && G.V(term).op == Op::TryJump;
@@ -61,6 +61,8 @@ private:
     u32 m_budget = 0;
     u32 m_round = 0;
     std::unordered_map<JMethod*, bool> m_rejected;
+    std::unordered_map<JMethod*, u32> m_size; // optimized size of callees too big for a cold call
+    std::unordered_map<ValueId, i64> m_frequency;
     std::unordered_set<ValueId> m_fallbacks;
     // The method and bci an invoke copied from a callee came from.
     std::unordered_map<ValueId, std::pair<JMethod*, u32>> m_origin;
@@ -121,12 +123,14 @@ JMethod* Inliner::Target(ValueId invoke) {
 constexpr u32 TinyLeaf = 12;
 constexpr u32 ExtraLeafRounds = 3;
 
-std::unique_ptr<Graph> Inliner::Callee(JMethod* m) {
+std::unique_ptr<Graph> Inliner::Callee(JMethod* m, bool hot) {
     if (m->IsNative() || m->IsAbstract() || !m->info || !m->info->code)
         return nullptr;
     if ((m == G.Method() && m_round > 1) || (O.allow && !O.allow(m)))
         return nullptr;
     if (auto it = m_rejected.find(m); it != m_rejected.end() && it->second)
+        return nullptr;
+    if (auto it = m_size.find(m); it != m_size.end() && !hot)
         return nullptr;
     std::string err;
     auto g = BuildGraph(U, m, {}, err);
@@ -165,10 +169,15 @@ std::unique_ptr<Graph> Inliner::Callee(JMethod* m) {
                 break;
             }
         });
-    if (!ok || size > O.maxCalleeSize) {
+    if (!ok || size > std::max(O.maxCalleeSize, O.maxHotCalleeSize)) {
         Trace(m, ok ? "too big" : "frame-bound", size);
         m_rejected[m] = true;
         return nullptr;
+    }
+    if (size > O.maxCalleeSize) {
+        m_size[m] = size;
+        if (!hot)
+            return Trace(m, "too big for a cold call", size), nullptr;
     }
     // Past the regular depth only tiny leaves go in, such as the empty constructors at the bottom of a chain of
     // constructors, which would otherwise keep every object along the chain from being scalar replaced.
@@ -418,6 +427,7 @@ InlineStats Inliner::Run() {
                     Trace(G.V(v).Ptr<JMethod>(), "throw path", 0);
                 else
                     ranked.push_back({f < 0 ? 1 : f, v});
+                m_frequency[v] = f;
             }
             std::stable_sort(ranked.begin(), ranked.end(), [](auto& a, auto& b) { return a.first > b.first; });
             sites.clear();
@@ -434,7 +444,8 @@ InlineStats Inliner::Run() {
                     Check("guarded dispatch", r);
                 continue;
             }
-            auto callee = Callee(m);
+            auto fit = m_frequency.find(v);
+            auto callee = Callee(m, fit != m_frequency.end() && fit->second >= O.hotCount);
             if (!callee || callee->B(callee->Entry()).params.size() != G.OperandCount(v))
                 continue;
             static const char* dump = std::getenv("RIFT_VERIFY_DUMP");

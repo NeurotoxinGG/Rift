@@ -17,6 +17,9 @@ namespace Rift::Opt {
 
 struct InlineOptions {
     u32 maxCalleeSize = 60; // live values of the optimized callee
+    // Calls that ran at least hotCount times while profiled take callees up to maxHotCalleeSize.
+    u32 maxHotCalleeSize = 200;
+    i64 hotCount = 2000;
     u32 maxGrowth = 3000;   // values the caller may grow by in total
     u32 rounds = 8;         // inlining depth
     // With a factor, the growth budget is also bounded by factor times the caller's size, at least minGrowth.
