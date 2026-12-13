@@ -42,12 +42,22 @@ struct LineNumber {
     u16 line;
 };
 
+// A local variable table entry: the name of slot for pcs [startPc, startPc + length).
+struct LocalVariable {
+    u16 startPc;
+    u16 length;
+    u16 slot;
+    u16 reserved;
+    Symbol name;
+};
+
 struct Code {
     u16 maxStack = 0;
     u16 maxLocals = 0;
     Blob bytecode;
     std::span<const ExceptionHandler> handlers;
     std::span<const LineNumber> lines;
+    std::span<const LocalVariable> locals;
 };
 
 struct MethodParameter {

@@ -220,6 +220,20 @@ bool Parser::ParseCode(ByteReader r, Code& code) {
             code.lines = lines;
             break;
         }
+        case Attr::LocalVariableTable: {
+            u16 n = sub.U2();
+            auto locals = Array<LocalVariable>(n);
+            for (u16 i = 0; i < n; ++i) {
+                locals[i].startPc = sub.U2();
+                locals[i].length = sub.U2();
+                locals[i].name = Utf8At(sub.U2());
+                sub.U2();
+                locals[i].slot = sub.U2();
+                locals[i].reserved = 0;
+            }
+            code.locals = locals;
+            break;
+        }
         default:
             break;
         }

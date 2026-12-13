@@ -362,6 +362,8 @@ const Code* Inliner::Run() {
     auto* ls = m_arena.NewArray<LineNumber>(lines.size());
     std::copy(lines.begin(), lines.end(), ls);
     code->lines = {ls, lines.size()};
+    // Old code with subroutines; its local variable names are not worth remapping.
+    code->locals = {};
     return code;
 }
 

@@ -1,5 +1,6 @@
 #include "Rift/Runtime/HeapArchive.h"
 #include "Rift/Runtime/NativeSupport.h"
+#include "Rift/Runtime/NpeMessage.h"
 
 #include <chrono>
 #include <cmath>
@@ -225,6 +226,21 @@ JMethod* MethodById(Vm& vm, u32 id) {
                     methods[m.id] = &m;
     }
     return id < methods.size() ? methods[id] : nullptr;
+}
+
+// The helpful message of an exception the VM raised, from the bytecode of its innermost frame.
+u64 ExtendedNpeMessage(VmThread& t, const u64* a) {
+    Vm& vm = V(t);
+    Object* self = ArgRef(a, 0);
+    auto* trace = self->At<Array*>(Off(t, "java/lang/Throwable", "backtrace"));
+    if (!trace || !trace->klass->isArray || trace->klass->elemType != BasicType::Long || trace->length == 0)
+        return 0;
+    i64 top = trace->Elements<i64>()[0];
+    JMethod* m = MethodById(vm, u32(top >> 32));
+    if (!m || m->IsNative())
+        return 0;
+    std::optional<std::string> message = NpeMessage(vm.Sym(), m, u32(top));
+    return message ? Ret(Str(t, *message)) : 0;
 }
 
 u32 LineOf(JMethod* m, u32 bci) {
@@ -690,7 +706,7 @@ void RegisterLangNatives(Natives& n) {
     n.Register("java/lang/ref/Reference", "get0", "()Ljava/lang/Object;", Get0);
     n.Register("java/lang/ref/Finalizer", "reportComplete", "(Ljava/lang/Object;)V", Noop);
     n.Register("java/lang/StackTraceElement", "initStackTraceElement", "", InitStackTraceElement);
-    n.Register("java/lang/NullPointerException", "getExtendedNPEMessage", "()Ljava/lang/String;", Null);
+    n.Register("java/lang/NullPointerException", "getExtendedNPEMessage", "()Ljava/lang/String;", ExtendedNpeMessage);
     n.Register("jdk/internal/misc/CDS", "needsClassInitBarrier0", "(Ljava/lang/Class;)Z", False);
     n.Register("jdk/internal/misc/CDS", "isDumpingClassList0", "()Z", False);
     n.Register("jdk/internal/misc/CDS", "isDumpingArchive0", "()Z", False);

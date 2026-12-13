@@ -121,6 +121,7 @@ void WriteClass(Writer& w, const ClassFile& cf) {
             w.Array(m.code->bytecode);
             w.Array(m.code->handlers);
             w.Array(m.code->lines);
+            w.Array(m.code->locals);
         }
         if (m.extras) {
             w.Array(m.extras->exceptions);
@@ -200,6 +201,7 @@ const ClassFile* ReadClass(Reader& r, Arena& arena) {
             code->bytecode = r.Array<u8>();
             code->handlers = r.Array<ExceptionHandler>();
             code->lines = r.Array<LineNumber>();
+            code->locals = r.Array<LocalVariable>();
             m.code = code;
         }
         if (has & 2) {
