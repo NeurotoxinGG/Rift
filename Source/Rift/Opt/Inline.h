@@ -40,6 +40,9 @@ struct InlineOptions {
     u32 maxReceivers = 3;
     // The receiver classes a virtual call at bci in method was seen with, when there is a profile.
     std::function<std::vector<JClass*>(JMethod* method, u32 bci)> profile;
+    // A profile that lists classes without saying which are hot (one from a whole-program analysis) splits a call
+    // more than two ways only when every target is this small in bytecode bytes: each arm is code paid at every site.
+    u32 unrankedWideTarget = ~0u;
     // How often the call at bci in method ran while profiled, or -1 without a profile. Calls that never ran stay
     // calls, and hotter calls are inlined first.
     std::function<i64(JMethod* method, u32 bci)> frequency;

@@ -500,6 +500,10 @@ bool Inliner::GuardedDispatch(ValueId invoke, std::vector<ValueId>& sites) {
         if (std::find(targets.begin(), targets.end(), t) == targets.end())
             targets.push_back(t);
     }
+    if (targets.size() > 2 && !seen.empty() && O.unrankedWideTarget != ~0u)
+        for (JMethod* t : targets)
+            if (!t->info || !t->info->code || t->info->code->bytecode.size() > O.unrankedWideTarget)
+                return false;
     std::vector<ValueId> args;
     for (u32 i = 0; i < inv.operandCount; ++i)
         args.push_back(G.Operand(invoke, i));
@@ -751,6 +755,15 @@ InlineStats Inliner::Run() {
                     Check("var handle access", r);
                 else if (GuardedDispatch(v, sites))
                     Check("guarded dispatch", r);
+                continue;
+            }
+            // A call of a method already on its chain of inlined frames stays a call: each level of recursion would
+            // multiply the code by the number of targets every guarded call in it has.
+            bool recursive = m == G.Method();
+            for (u32 f = G.InlineOf(v); f && !recursive; f = G.inlineFrames[f - 1].parent)
+                recursive = G.inlineFrames[f - 1].method == m;
+            if (recursive) {
+                Trace(m, "recursive", 0);
                 continue;
             }
             auto fit = m_frequency.find(v);
