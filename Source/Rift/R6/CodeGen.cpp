@@ -6,6 +6,7 @@
 #include "Rift/Support/Vector.h"
 
 #include <algorithm>
+#include <cmath>
 #include <bit>
 #include <format>
 
@@ -477,6 +478,34 @@ void Gen::Allocate() {
                 hints[v].push_back(F.Operand(v, 0));
         }
     }
+    // What keeping each value in a register saves: its definition and uses, ten times more per loop around them, with
+    // loops read off the layout's back edges and cold blocks next to free.
+    std::vector<float> weight(n, 0.0f);
+    {
+        std::vector<u32> layout(F.BlockCount(), ~0u), depth(m_order.size(), 0);
+        for (u32 i = 0; i < m_order.size(); ++i)
+            layout[m_order[i]] = i;
+        for (u32 i = 0; i < m_order.size(); ++i)
+            if (!F.B(m_order[i]).cold)
+                for (const Succ& s : F.B(m_order[i]).succs)
+                    if (layout[s.target] <= i && !F.B(s.target).cold)
+                        for (u32 k = layout[s.target]; k <= i; ++k)
+                            ++depth[k];
+        for (u32 i = 0; i < m_order.size(); ++i) {
+            const Block& blk = F.B(m_order[i]);
+            float f = blk.cold ? 0.01f : float(std::pow(10.0, std::min(depth[i], 4u)));
+            for (ValueId v : blk.params)
+                weight[v] += f;
+            for (ValueId v : blk.insts) {
+                weight[v] += f;
+                for (u32 k = 0; k < F.I(v).operandCount; ++k)
+                    weight[F.Operand(v, k)] += f;
+            }
+            for (const Succ& s : blk.succs)
+                for (u32 k = 0; k < s.argCount; ++k)
+                    weight[F.EdgeArg(s, k)] += f;
+        }
+    }
     std::vector<ValueId> active;
     auto spill = [&](ValueId v) {
         bool vec = F.I(v).ty == Ty::V256;
@@ -528,16 +557,22 @@ void Gen::Allocate() {
             }
         }
         if (pick < 0) {
-            // Steal from the overlapping value that ends last, if it outlives this one and alone holds its register.
+            // Spill the cheapest of this value and the overlapping ones that alone hold a register it could take;
+            // between equals, the one that ends last.
+            auto cheaper = [&](ValueId a, ValueId b) {
+                return weight[a] < weight[b] || (weight[a] == weight[b] && m_end[a] > m_end[b]);
+            };
             ValueId victim = None;
             for (ValueId a : active) {
                 const Loc& l = m_loc[a];
                 if ((l.kind == Loc::Fp) != fp || (badMask >> l.reg & 1) || holders[l.reg] != 1 || !Overlaps(a, v))
                     continue;
-                if (victim == None || m_end[a] > m_end[victim])
+                if (fp && !(XmmAllocatable >> l.reg & 1))
+                    continue;
+                if (victim == None || cheaper(a, victim))
                     victim = a;
             }
-            if (victim != None && m_end[victim] > m_end[v]) {
+            if (victim != None && cheaper(victim, v)) {
                 pick = m_loc[victim].reg;
                 std::erase(active, victim);
                 spill(victim);
