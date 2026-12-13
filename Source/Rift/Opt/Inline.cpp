@@ -590,7 +590,7 @@ bool Inliner::GuardedDispatch(ValueId invoke, std::vector<ValueId>& sites) {
 // method of the same name (what the runtime would run), with the generic access kept for any other handle.
 bool Inliner::VarHandleAccess(ValueId invoke, std::vector<ValueId>& sites) {
     const Value inv = G.V(invoke);
-    if (inv.op != Op::InvokeHandle || !O.varHandleClass || m_handles.count(invoke))
+    if (inv.op != Op::InvokeHandle || m_handles.count(invoke))
         return false;
     auto* m = inv.Ptr<JMethod>();
     const SymbolTable& sym = U.Symbols();
@@ -600,29 +600,41 @@ bool Inliner::VarHandleAccess(ValueId invoke, std::vector<ValueId>& sites) {
     while (G.V(from).op == Op::NullCheck || G.V(from).op == Op::Pi)
         from = G.Operand(from, 0);
     const Value& src = G.V(from);
-    if (src.op != Op::GetStatic || !src.Ptr<JField>()->IsFinal())
-        return false;
-    JClass* k = O.varHandleClass(src.Ptr<JField>());
-    if (!k)
-        return false;
-    JMethod* target = nullptr;
-    for (JClass* c = k; c && !target; c = c->super)
-        for (JMethod& cand : c->methods)
-            if (cand.name == m->name && cand.IsStatic() && cand.info && cand.info->code &&
-                sym.Str(cand.desc).starts_with("(Ljava/lang/invoke/VarHandle;")) {
-                target = &cand;
-                break;
-            }
-    if (!target)
-        return false;
+    // The handle's class when a static final names it, else every handle class that implements the access.
+    std::vector<JClass*> classes;
+    if (src.op == Op::GetStatic && src.Ptr<JField>()->IsFinal() && O.varHandleClass)
+        if (JClass* k = O.varHandleClass(src.Ptr<JField>()))
+            classes.push_back(k);
+    if (classes.empty() && O.receivers)
+        for (auto& [k, unused] : O.receivers(m->owner, m, 64))
+            classes.push_back(k);
     // Only signatures that match without boxing: references pass as they are.
-    MethodDescIterator want(sym.Str(target->desc));
-    TypeDesc wt;
-    want.Next(wt);
-    for (u32 i = 1; i < inv.operandCount; ++i)
-        if (!want.Next(wt) || FromBasicType(wt.type) != G.V(G.Operand(invoke, i)).type)
-            return false;
-    if (want.Next(wt) || FromBasicType(want.Return().type) != inv.type)
+    auto implementation = [&](JClass* k) -> JMethod* {
+        JMethod* target = nullptr;
+        for (JClass* c = k; c && !target; c = c->super)
+            for (JMethod& cand : c->methods)
+                if (cand.name == m->name && cand.IsStatic() && cand.info && cand.info->code &&
+                    sym.Str(cand.desc).starts_with("(Ljava/lang/invoke/VarHandle;")) {
+                    target = &cand;
+                    break;
+                }
+        if (!target)
+            return nullptr;
+        MethodDescIterator want(sym.Str(target->desc));
+        TypeDesc wt;
+        want.Next(wt);
+        for (u32 i = 1; i < inv.operandCount; ++i)
+            if (!want.Next(wt) || FromBasicType(wt.type) != G.V(G.Operand(invoke, i)).type)
+                return nullptr;
+        if (want.Next(wt) || FromBasicType(want.Return().type) != inv.type)
+            return nullptr;
+        return target;
+    };
+    std::vector<std::pair<JClass*, JMethod*>> arms;
+    for (JClass* k : classes)
+        if (JMethod* t = implementation(k))
+            arms.push_back({k, t});
+    if (arms.empty() || arms.size() > 4)
         return false;
     std::vector<ValueId> args;
     for (u32 i = 0; i < inv.operandCount; ++i)
@@ -652,32 +664,38 @@ bool Inliner::VarHandleAccess(ValueId invoke, std::vector<ValueId>& sites) {
         G.V(j).bci = inv.bci;
         return c;
     };
-    BlockId arm = G.NewBlock(), fallback = G.NewBlock();
-    G.B(arm).bci = G.B(fallback).bci = inv.bci;
-    {
+    // A chain of class tests, each leading to its implementation; the generic call takes what is left.
+    BlockId test = b;
+    for (auto [k, target] : arms) {
+        BlockId arm = G.NewBlock(), next = G.NewBlock();
+        G.B(arm).bci = G.B(next).bci = inv.bci;
         ValueId pi = G.Append(arm, Op::Pi, Type::Ref, {recv});
         G.V(pi).bci = inv.bci;
         G.StampOf(pi) = Stamp{k, Stamp::NonNull | Stamp::Exact};
         args[0] = pi;
+        sites.push_back(call(arm, Op::InvokeStatic, target));
+        ValueId is = G.Append(test, Op::ClassIs, Type::Bool, {recv}, reinterpret_cast<u64>(k));
+        G.V(is).bci = inv.bci;
+        ValueId br = G.Terminate(test, Op::Branch, std::span<const ValueId>(&is, 1), {{arm, {}}, {next, {}}});
+        G.V(br).bci = inv.bci;
+        test = next;
     }
-    sites.push_back(call(arm, Op::InvokeStatic, target));
     args[0] = recv;
-    m_handles.insert(call(fallback, Op::InvokeHandle, m));
-    ValueId test = G.Append(b, Op::ClassIs, Type::Bool, {recv}, reinterpret_cast<u64>(k));
-    G.V(test).bci = inv.bci;
-    ValueId br = G.Terminate(b, Op::Branch, std::span<const ValueId>(&test, 1), {{arm, {}}, {fallback, {}}});
-    G.V(br).bci = inv.bci;
+    m_handles.insert(call(test, Op::InvokeHandle, m));
     ++m_stats.guarded;
     return true;
 }
 
 InlineStats Inliner::Run() {
     m_budget = O.maxGrowth;
-    if (O.growthFactor) {
+    if (O.growthFactor || O.sizeLimit) {
         u32 size = 0;
         for (BlockId b : G.ReversePostOrder())
             G.ForEachValue(b, [&](ValueId) { ++size; });
-        m_budget = std::min(O.maxGrowth, std::max(O.minGrowth, size * O.growthFactor));
+        if (O.growthFactor)
+            m_budget = std::min(O.maxGrowth, std::max(O.minGrowth, size * O.growthFactor));
+        if (O.sizeLimit)
+            m_budget = std::min(m_budget, O.sizeLimit > size ? O.sizeLimit - size : 0);
     }
     Check("entering the inliner", G.Method());
     for (u32 round = 0; round < O.rounds + ExtraLeafRounds; ++round) {
