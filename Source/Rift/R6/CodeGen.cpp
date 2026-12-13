@@ -10,6 +10,7 @@
 #include <bit>
 #include <format>
 #include <cstring>
+#include <map>
 #include <unordered_map>
 
 namespace Rift::R6 {
@@ -100,6 +101,7 @@ private:
     void Number();
     void Liveness();
     void Allocate();
+    void Fuse();
     void LocalRegisters();
     void Layout();
     void Emit();
@@ -109,19 +111,15 @@ private:
     void EmitEdge(BlockId from, u32 succ);
     void EmitReturn();
 
-    // Constants are rebuilt at each use, except a 64-bit one used more than once, which keeps a register.
-    bool Remat(ValueId v) const {
-        const Inst& in = F.I(v);
-        if (in.op == Op::StackAddr)
-            return true;
-        return in.op == Op::Const && (in.ty != Ty::I64 || FitsI32(in.imm) || m_uses[v] <= 1);
-    }
+    // Constants are rebuilt at each use, a wide one from the literals.
+    bool Remat(ValueId v) const { return F.I(v).op == Op::StackAddr || F.I(v).op == Op::Const; }
     bool Needed(ValueId v) const { return F.I(v).ty != Ty::Void && !Remat(v); }
     Loc L(ValueId v) const {
         if (m_inInst && !m_local.empty())
             if (auto it = m_local.find(u64(v) << 32 | m_emitBlock); it != m_local.end())
-                if (it->second.lo <= m_emitPos && m_emitPos <= it->second.hi)
-                    return Loc{Loc::Gp, it->second.reg};
+                for (const LocalReg& s : it->second)
+                    if (s.lo <= m_emitPos && m_emitPos <= s.hi)
+                        return Loc{Loc::Gp, s.reg};
         return m_loc[v];
     }
     Mem StackMem(i32 off) const { return At(Gpr::Rsp, off); }
@@ -171,13 +169,31 @@ private:
     std::vector<std::pair<u32, u32>> m_literalUses;
     u32 m_literalBase = 0;
     std::vector<std::pair<u32, u32>> m_callSites;
-    void CallLiteral(i64 target, u32 sym) {
-        u32 index = 0;
-        while (index < m_literals.size() && m_literals[index] != std::pair{target, sym})
-            ++index;
-        if (index == m_literals.size())
-            m_literals.push_back({target, sym});
-        m_literalUses.push_back({A.CallRip(), index});
+    std::map<std::pair<i64, u32>, u32> m_literalIndex;
+    u32 Literal(i64 value, u32 sym) {
+        auto [it, fresh] = m_literalIndex.try_emplace({value, sym}, u32(m_literals.size()));
+        if (fresh)
+            m_literals.push_back({value, sym});
+        return it->second;
+    }
+    void CallLiteral(i64 target, u32 sym) { m_literalUses.push_back({A.CallRip(), Literal(target, sym)}); }
+    // Points the [rip] operand of the instruction just emitted, which ends in its displacement, at a literal.
+    void UseLiteral(i64 value, u32 sym = None) { m_literalUses.push_back({A.Offset() - 4, Literal(value, sym)}); }
+    // A 64-bit constant or symbol the function needs more than once comes from the literals: a literal used once
+    // would cost more than a movabs.
+    std::map<std::pair<i64, u32>, u32> m_constCount;
+    bool Pooled(i64 value, u32 sym = None) const {
+        auto it = m_constCount.find({value, sym});
+        return it != m_constCount.end() && it->second >= 2;
+    }
+    static bool Wide(i64 v) { return v < INT32_MIN || v > i64(0xffffffff); }
+    void MovImm(Gpr dst, i64 imm) {
+        if (Wide(imm) && Pooled(imm)) {
+            A.Load64(dst, Rip());
+            UseLiteral(imm);
+        } else {
+            A.MovRI(dst, imm);
+        }
     }
     Assembler A;
     std::vector<BlockId> m_order;
@@ -219,13 +235,20 @@ private:
         u8 reg;
         bool store;
     };
-    std::unordered_map<u64, LocalReg> m_local; // value << 32 | block
-    std::vector<std::vector<std::pair<u32, ValueId>>> m_reloads; // per block: position, value
+    std::unordered_map<u64, std::vector<LocalReg>> m_local; // value << 32 | block
+    struct Reload {
+        u32 pos;
+        ValueId v;
+        u8 reg;
+    };
+    std::vector<std::vector<Reload>> m_reloads; // per block
     bool m_inInst = false;
     BlockId m_emitBlock = None;
     u32 m_emitPos = 0;
     ValueId m_skip = None;       // a compare fused into the following branch
     ValueId m_foldedLoad = None; // a load the following compare reads from memory itself
+    std::vector<u8> m_fused;
+    std::vector<u32> m_emitAt; // where a fused instruction is emitted
 };
 
 void Gen::Order() {
@@ -471,8 +494,8 @@ void Gen::Allocate() {
             else if (in.op == Op::SDiv || in.op == Op::SRem || in.op == Op::UDiv || in.op == Op::URem ||
                      in.op == Op::MulHigh || in.op == Op::UMulHigh)
                 mask = 1u << u32(Gpr::Rax) | 1u << u32(Gpr::Rdx);
-            else if ((in.op == Op::Shl || in.op == Op::Sar || in.op == Op::Shr || in.op == Op::Rotl ||
-                      in.op == Op::Rotr) &&
+            else if ((in.op == Op::Rotl || in.op == Op::Rotr ||
+                      (!Target().bmi2 && (in.op == Op::Shl || in.op == Op::Sar || in.op == Op::Shr))) &&
                      F.I(F.Operand(v, 1)).op != Op::Const)
                 mask = 1u << u32(Gpr::Rcx);
             if (mask)
@@ -627,6 +650,39 @@ void Gen::Allocate() {
         else
             m_usedGpr |= 1u << pick;
     }
+    // Spilled values that are never live together share a slot; the heaviest take the slots nearest rsp, which
+    // short displacements reach.
+    {
+        std::vector<ValueId> spilled;
+        for (ValueId v : order)
+            if (m_loc[v].kind == Loc::Stack && !m_loc[v].vec)
+                spilled.push_back(v);
+        std::stable_sort(spilled.begin(), spilled.end(), [&](ValueId a, ValueId b) { return weight[a] > weight[b]; });
+        std::vector<std::vector<ValueId>> slots;
+        for (ValueId v : spilled) {
+            // The entry moves write the thread and arguments before their positions: they share with nothing.
+            bool entry = F.I(v).op == Op::Thread || F.I(v).op == Op::Args;
+            usize k = entry ? slots.size() : 0;
+            if (spilled.size() <= 4096)
+                for (; k < slots.size(); ++k)
+                    if (std::none_of(slots[k].begin(), slots[k].end(), [&](ValueId a) {
+                            return Overlaps(a, v) || Overlaps(v, a) || F.I(a).op == Op::Thread || F.I(a).op == Op::Args;
+                        }))
+                        break;
+            if (spilled.size() > 4096 || k == slots.size()) {
+                k = slots.size();
+                slots.emplace_back();
+            }
+            slots[k].push_back(v);
+            m_loc[v].off = i32(k * 8);
+        }
+        m_spillSlots = u32(slots.size());
+        for (ValueId v : order)
+            if (m_loc[v].kind == Loc::Stack && m_loc[v].vec) {
+                m_loc[v].off = i32(m_spillSlots * 8);
+                m_spillSlots += 4;
+            }
+    }
     std::vector<u32> calls;
     for (BlockId b : m_order)
         for (ValueId v : F.B(b).insts)
@@ -664,6 +720,75 @@ void Gen::Allocate() {
     }
 }
 
+// Marks the loads read by the compare after them (1) and the compares whose flags feed the select or branch after
+// them (2): both are emitted later, by their user.
+void Gen::Fuse() {
+    m_fused.assign(F.InstCount(), 0);
+    m_emitAt.assign(F.InstCount(), 0);
+    std::vector<ValueId> user(F.InstCount(), None);
+    for (BlockId b : m_order) {
+        const Block& blk = F.B(b);
+        for (usize i = 0; i < blk.insts.size(); ++i) {
+            ValueId v = blk.insts[i];
+            const Inst& in = F.I(v);
+            if (IsTerminator(in.op))
+                break;
+            usize after = i + 1;
+            while (in.op == Op::Load && after < blk.insts.size() && Remat(blk.insts[after]) &&
+                   F.I(blk.insts[after]).op == Op::Const)
+                ++after;
+            if (in.op == Op::Load && m_uses[v] == 1 && after < blk.insts.size()) {
+                ValueId c = blk.insts[after];
+                const Inst& ci = F.I(c);
+                bool size = in.mem == MIR::Mem::U32 || in.mem == MIR::Mem::I32 || in.mem == MIR::Mem::U64;
+                if (size && ci.op == Op::Cmp && F.Operand(c, 0) == v && F.Operand(c, 1) != v &&
+                    F.I(F.Operand(c, 1)).op == Op::Const && Remat(F.Operand(c, 1)) &&
+                    FitsI32(m_loc[F.Operand(c, 1)].imm)) {
+                    m_fused[v] = 1;
+                    user[v] = c;
+                    continue;
+                }
+            }
+            if (in.op == Op::Cmp && m_uses[v] == 1) {
+                usize k = i + 1;
+                while (k < blk.insts.size() && Remat(blk.insts[k]) && F.I(blk.insts[k]).op == Op::Const)
+                    ++k;
+                if (k < blk.insts.size()) {
+                    ValueId t = blk.insts[k];
+                    const Inst& ti = F.I(t);
+                    const Loc& d = m_loc[t];
+                    auto holds = [&](ValueId x) { return m_loc[x].kind == Loc::Gp && m_loc[x].reg == d.reg; };
+                    // The destination is loaded with the else value first, which must not overwrite a compare
+                    // operand, unless it already holds that value.
+                    auto keeps = [&] {
+                        return holds(F.Operand(t, 2)) || (!holds(F.Operand(v, 0)) && !holds(F.Operand(v, 1)));
+                    };
+                    if (ti.op == Op::Select && F.Operand(t, 0) == v && !IsFloat(ti.ty) && d.kind == Loc::Gp &&
+                        Gpr(d.reg) != Scratch0 && Gpr(d.reg) != Scratch1 && keeps() && !holds(F.Operand(t, 1))) {
+                        m_fused[v] = 2;
+                        user[v] = t;
+                    }
+                }
+            }
+            if ((in.op == Op::Cmp || in.op == Op::FCmp) && m_uses[v] == 1 && i + 1 < blk.insts.size()) {
+                ValueId t = blk.insts[i + 1];
+                if (F.I(t).op == Op::Branch && F.Operand(t, 0) == v) {
+                    m_fused[v] = 2;
+                    user[v] = t;
+                }
+            }
+        }
+    }
+    for (BlockId b : m_order) {
+        const auto& insts = F.B(b).insts;
+        for (usize i = insts.size(); i-- > 0;) {
+            ValueId v = insts[i];
+            if (m_fused[v])
+                m_emitAt[v] = m_fused[user[v]] ? m_emitAt[user[v]] : m_pos[user[v]];
+        }
+    }
+}
+
 void Gen::LocalRegisters() {
     u32 positions = 0;
     for (BlockId b : m_order)
@@ -694,69 +819,164 @@ void Gen::LocalRegisters() {
                 return false;
         return true;
     };
-    // Instructions that may read their operands while another one is emitted: fused compares and folded loads.
-    auto deferred = [&](ValueId v) {
-        Op op = F.I(v).op;
-        return (op == Op::Cmp || op == Op::FCmp || op == Op::Load) && m_uses[v] == 1;
-    };
     auto spilledInt = [&](ValueId v) {
-        return m_loc[v].kind == Loc::Stack && (F.I(v).ty == Ty::I32 || F.I(v).ty == Ty::I64);
+        return m_loc[v].kind == Loc::Stack && (F.I(v).ty == Ty::I32 || F.I(v).ty == Ty::I64) && !m_fused[v];
     };
     m_reloads.assign(F.BlockCount(), {});
-    struct Uses {
-        u32 first, last, count;
+    auto freeMask = [&](u32 lo, u32 hi) {
+        u32 mask = 0;
+        for (Gpr g : GprOrder)
+            if (isFree(u32(g), lo, hi))
+                mask |= 1u << u32(g);
+        return mask;
     };
-    std::unordered_map<ValueId, Uses> uses;
+    // A callee-saved register not pushed yet costs a push and a pop.
+    auto pick = [&](u32 mask) {
+        i32 fallback = -1;
+        for (Gpr g : GprOrder) {
+            u32 r = u32(g);
+            if (!(mask >> r & 1))
+                continue;
+            if (!(GprCalleeSaved >> r & 1) || (m_usedGpr >> r & 1))
+                return u32(r);
+            if (fallback < 0)
+                fallback = i32(r);
+        }
+        return u32(fallback);
+    };
+    // A call in a cold block clobbers volatile registers without marking them, so no stretch spans one there.
+    std::vector<std::vector<u32>> coldCalls(F.BlockCount());
+    std::vector<u32> preds(F.BlockCount(), 0), solePred(F.BlockCount(), None);
+    for (BlockId b : m_order) {
+        const Block& blk = F.B(b);
+        for (ValueId v : blk.insts)
+            if ((F.I(v).op == Op::Call || F.I(v).op == Op::CallInd) && blk.cold)
+                coldCalls[b].push_back(m_pos[v]);
+        for (const Succ& sc : blk.succs) {
+            ++preds[sc.target];
+            solePred[sc.target] = b;
+        }
+    }
+    auto crossesCall = [&](BlockId b, u32 from, u32 to) {
+        return std::any_of(coldCalls[b].begin(), coldCalls[b].end(), [&](u32 c) { return from <= c && c < to; });
+    };
+    std::vector<u8> done(F.BlockCount(), 0);
+    std::unordered_map<u64, u32> lastPoint; // value << 32 | block -> its last use or definition there
+    std::unordered_map<ValueId, std::vector<u32>> uses;
     std::vector<ValueId> seen;
     for (BlockId b : m_order) {
         const Block& blk = F.B(b);
         uses.clear();
         seen.clear();
-        std::vector<u32> calls;
+        auto use = [&](ValueId o, u32 at) {
+            if (!spilledInt(o))
+                return;
+            auto [it, fresh] = uses.try_emplace(o);
+            if (fresh)
+                seen.push_back(o);
+            it->second.push_back(at);
+        };
         for (ValueId v : blk.insts) {
             const Inst& in = F.I(v);
-            if (in.op == Op::Call || in.op == Op::CallInd)
-                calls.push_back(m_pos[v]);
-            // Of a terminator, only a branch's condition: edge moves read the slots.
-            if ((IsTerminator(in.op) && in.op != Op::Branch) || deferred(v))
+            // Of a terminator, only a branch's condition: edge moves read the slots. A fused instruction reads its
+            // operands where its user is emitted.
+            if (IsTerminator(in.op) && in.op != Op::Branch)
                 continue;
-            for (u32 i = 0; i < (in.op == Op::Branch ? 1u : in.operandCount); ++i) {
-                ValueId o = F.Operand(v, i);
-                if (!spilledInt(o))
-                    continue;
-                auto [it, fresh] = uses.try_emplace(o, Uses{m_pos[v], m_pos[v], 0});
-                if (fresh)
-                    seen.push_back(o);
-                it->second.last = m_pos[v];
-                ++it->second.count;
-            }
+            for (u32 i = 0; i < (in.op == Op::Branch ? 1u : in.operandCount); ++i)
+                use(F.Operand(v, i), m_fused[v] ? m_emitAt[v] : m_pos[v]);
         }
         for (ValueId o : seen) {
-            const Uses& u = uses[o];
-            bool defHere = m_defBlock[o] == b && m_pos[o] != m_blockStart[b] && !deferred(o); // params sit at the start
-            if (m_defBlock[o] == b && !defHere)
-                continue;
-            u32 lo = defHere ? m_pos[o] : u.first, hi = u.last;
-            if ((defHere ? u.count : u.count - 1) < 1)
-                continue;
-            if (std::any_of(calls.begin(), calls.end(), [&](u32 c) { return lo <= c && c <= hi; }))
-                continue;
-            i32 pick = -1;
-            for (Gpr g : GprOrder)
-                if (isFree(u32(g), lo, hi)) {
-                    pick = i32(g);
-                    break;
+            std::vector<u32>& at = uses[o];
+            std::sort(at.begin(), at.end());
+            // Params sit at the start; the entry moves write the thread and arguments straight to their slots.
+            bool entry = F.I(o).op == Op::Thread || F.I(o).op == Op::Args;
+            bool defHere = m_defBlock[o] == b && m_pos[o] != m_blockStart[b] && !entry;
+            // From the only predecessor, the register the value ends there in carries on into this block.
+            // It may pass through a few blocks that do not use it on the way.
+            i32 inherit = -1;
+            BlockId p = solePred[b];
+            std::vector<BlockId> through;
+            u32 throughMask = ~0u;
+            auto single = [&](BlockId x) { return preds[x] == 1 && solePred[x] != None && done[solePred[x]]; };
+            if (!defHere && single(b) && m_defBlock[o] != b)
+                while (through.size() < 4 && !lastPoint.contains(u64(o) << 32 | p) && m_defBlock[o] != p &&
+                       single(p) && !crossesCall(p, m_blockStart[p], m_blockEnd[p] + 2)) {
+                    throughMask &= freeMask(m_blockStart[p], m_blockEnd[p] + 1);
+                    through.push_back(p);
+                    p = solePred[p];
                 }
-            if (pick < 0)
-                continue;
-            mark(u32(pick), lo, hi);
-            m_usedGpr |= 1u << pick;
-            m_local[u64(o) << 32 | b] = LocalReg{lo, hi, u8(pick), defHere && u.count < m_uses[o]};
-            if (!defHere)
-                m_reloads[b].push_back({lo, o});
+            if (!defHere && single(b) && m_defBlock[o] != b && throughMask)
+                if (auto lp = lastPoint.find(u64(o) << 32 | p); lp != lastPoint.end()) {
+                    u32 from = lp->second, end = m_blockEnd[p] + 1;
+                    bool def = m_defBlock[o] == p && m_pos[o] == from;
+                    auto found = m_local.find(u64(o) << 32 | p);
+                    LocalReg* last = found == m_local.end() ? nullptr : &found->second.back();
+                    // Another successor may have carried it to the end already.
+                    bool carried = last && last->hi == end;
+                    bool open = last && (last->hi == from || carried);
+                    u32 mask = (open ? 1u << last->reg : ~0u) & freeMask(m_blockStart[b], at.front()) &
+                               (carried ? ~0u : freeMask(open ? from + 1 : from, end)) & throughMask;
+                    if (mask && !crossesCall(p, from, end + 1)) {
+                        u32 r = open ? last->reg : pick(mask);
+                        mark(r, from, end);
+                        m_usedGpr |= 1u << r;
+                        for (BlockId t : through) {
+                            mark(r, m_blockStart[t], m_blockEnd[t] + 1);
+                            m_local[u64(o) << 32 | t].push_back(LocalReg{m_blockStart[t], m_blockEnd[t] + 1, u8(r), false});
+                            lastPoint[u64(o) << 32 | t] = m_blockStart[t];
+                        }
+                        if (open) {
+                            last->hi = end;
+                        } else {
+                            // A definition with no use in its block stores for the other paths; a use reloads.
+                            m_local[u64(o) << 32 | p].push_back(LocalReg{from, end, u8(r), def});
+                            if (!def)
+                                m_reloads[p].push_back({from, o, u8(r)});
+                        }
+                        inherit = i32(r);
+                    }
+                }
+            // Stretches from the definition, the block start or a use through the following uses, as long as one
+            // register stays free over them all; each ends where none does.
+            std::vector<u32> points;
+            if (defHere)
+                points.push_back(m_pos[o]);
+            else if (inherit >= 0)
+                points.push_back(m_blockStart[b]);
+            points.insert(points.end(), at.begin(), at.end());
+            lastPoint[u64(o) << 32 | b] = points.back();
+            for (usize i = 0; i < points.size();) {
+                u32 lo = points[i];
+                bool first = i == 0 && (defHere || inherit >= 0);
+                u32 mask = first && inherit >= 0 ? 1u << inherit : freeMask(lo, lo);
+                usize j = i;
+                while (j + 1 < points.size()) {
+                    u32 from = points[j], to = points[j + 1];
+                    if (crossesCall(b, from, to))
+                        break;
+                    u32 m = mask & freeMask(from, to);
+                    if (!m)
+                        break;
+                    mask = m;
+                    ++j;
+                }
+                usize count = j - i + 1 - (first ? 1 : 0);
+                u32 hi = points[j];
+                i = j + 1;
+                if (!mask || count < (first ? 1u : 2u) || (hi == lo && !first))
+                    continue;
+                u32 r = pick(mask);
+                mark(r, lo, hi);
+                m_usedGpr |= 1u << r;
+                m_local[u64(o) << 32 | b].push_back(LocalReg{lo, hi, u8(r), first && defHere && count < m_uses[o]});
+                if (!first)
+                    m_reloads[b].push_back({lo, o, u8(r)});
+            }
         }
-        std::sort(m_reloads[b].begin(), m_reloads[b].end());
+        done[b] = 1;
     }
+    for (auto& r : m_reloads)
+        std::sort(r.begin(), r.end(), [](const Reload& x, const Reload& y) { return x.pos < y.pos; });
 }
 
 void Gen::Layout() {
@@ -814,7 +1034,7 @@ void Gen::ToGpr(Gpr dst, const Loc& src) {
         A.Load64(dst, StackMem(src.off));
         break;
     case Loc::Imm:
-        A.MovRI(dst, src.imm);
+        MovImm(dst, src.imm);
         break;
     case Loc::Area:
         A.Lea(dst, StackMem(src.off));
@@ -845,8 +1065,15 @@ void Gen::ToXmm(Xmm dst, const Loc& src, bool dbl) {
         A.MovdToX(true, dst, Gpr(src.reg));
         break;
     default:
-        A.MovRI(Scratch1, src.imm);
-        A.MovdToX(true, dst, Scratch1);
+        if (src.imm == 0) {
+            A.Xorps(dst, dst);
+        } else if (Pooled(src.imm)) {
+            A.LoadX(true, dst, Rip());
+            UseLiteral(src.imm);
+        } else {
+            A.MovRI(Scratch1, src.imm);
+            A.MovdToX(true, dst, Scratch1);
+        }
         break;
     }
 }
@@ -988,10 +1215,22 @@ Cc Gen::Compare(ValueId c, bool& floatEq, bool& floatNe) {
             A.AluMI(Alu::Cmp, w64 ? 8 : 4, Address(a), i32(lb.imm));
             return IntCc(in.cond);
         }
+        // A spilled operand is compared in its slot.
+        if (L(a).kind == Loc::Stack && lb.kind == Loc::Imm && ImmFits(lb.imm, w64)) {
+            A.AluMI(Alu::Cmp, w64 ? 8 : 4, StackMem(L(a).off), i32(lb.imm));
+            return IntCc(in.cond);
+        }
         Gpr ra = GprOf(a, Scratch0);
-        if (lb.kind == Loc::Imm && ImmFits(lb.imm, w64))
+        if (lb.kind == Loc::Imm && lb.imm == 0)
+            A.TestRR(w64, ra, ra);
+        else if (lb.kind == Loc::Imm && ImmFits(lb.imm, w64))
             A.AluRI(Alu::Cmp, w64, ra, i32(lb.imm));
-        else
+        else if (lb.kind == Loc::Stack)
+            A.AluRM(Alu::Cmp, w64, ra, StackMem(lb.off));
+        else if (lb.kind == Loc::Imm && Pooled(lb.imm)) {
+            A.AluRM(Alu::Cmp, w64, ra, Rip());
+            UseLiteral(lb.imm);
+        } else
             A.AluRR(Alu::Cmp, w64, ra, GprOf(b, Scratch1));
         return IntCc(in.cond);
     }
@@ -1032,7 +1271,7 @@ void Gen::EmitInst(ValueId v) {
     case Op::Const:
         if (!Remat(v)) {
             Gpr d = DestGpr(v);
-            A.MovRI64(d, in.imm);
+            MovImm(d, in.imm);
             FinishGpr(v, d);
         }
         break;
@@ -1043,7 +1282,12 @@ void Gen::EmitInst(ValueId v) {
         break;
     case Op::Sym: {
         Gpr d = DestGpr(v);
-        m_relocs.push_back({A.MovRI64(d, in.imm), in.sym});
+        if (Pooled(in.imm, in.sym)) {
+            A.Load64(d, Rip());
+            UseLiteral(in.imm, in.sym);
+        } else {
+            m_relocs.push_back({A.MovRI64(d, in.imm), in.sym});
+        }
         FinishGpr(v, d);
         break;
     }
@@ -1059,11 +1303,47 @@ void Gen::EmitInst(ValueId v) {
         if (in.op != Op::Sub && L(b).kind == Loc::Gp && Gpr(L(b).reg) == d &&
             !(L(a).kind == Loc::Gp && Gpr(L(a).reg) == d))
             std::swap(a, b);
+        const Loc& la = L(a);
         const Loc& lb = L(b);
+        bool aInD = la.kind == Loc::Gp && Gpr(la.reg) == d;
         bool bInD = lb.kind == Loc::Gp && Gpr(lb.reg) == d;
+        auto lea = [&](Mem m) {
+            if (w64)
+                A.Lea(d, m);
+            else
+                A.Lea32(d, m);
+            FinishGpr(v, d);
+        };
+        // Into a register apart from the operands: lea adds without a copy first.
+        if (!aInD && !bInD && la.kind == Loc::Gp) {
+            Gpr ra = Gpr(la.reg);
+            if (in.op == Op::Add && lb.kind == Loc::Imm && ImmFits(lb.imm, w64))
+                return lea(At(ra, i32(lb.imm)));
+            if (in.op == Op::Sub && lb.kind == Loc::Imm && (w64 ? FitsI32(-lb.imm) : true))
+                return lea(At(ra, i32(-lb.imm)));
+            if (in.op == Op::Add && lb.kind == Loc::Gp)
+                return lea(At(ra, Gpr(lb.reg), 1));
+        }
+        if (in.op == Op::Mul && lb.kind == Loc::Imm && ImmFits(lb.imm, w64)) {
+            A.ImulRRI(w64, d, GprOf(a, d), i32(lb.imm));
+            FinishGpr(v, d);
+            break;
+        }
+        // a - b with b already in the destination: negate it in place and add a.
+        if (in.op == Op::Sub && bInD && !aInD) {
+            A.Neg(w64, d);
+            if (la.kind == Loc::Imm && ImmFits(la.imm, w64))
+                A.AluRI(Alu::Add, w64, d, i32(la.imm));
+            else if (la.kind == Loc::Stack)
+                A.AluRM(Alu::Add, w64, d, StackMem(la.off));
+            else
+                A.AluRR(Alu::Add, w64, d, GprOf(a, Scratch1));
+            FinishGpr(v, d);
+            break;
+        }
         if (bInD)
             d = Scratch0;
-        ToGpr(d, L(a));
+        ToGpr(d, la);
         if (in.op == Op::Mul) {
             if (lb.kind == Loc::Imm && ImmFits(lb.imm, w64))
                 A.ImulRRI(w64, d, d, i32(lb.imm));
@@ -1079,7 +1359,10 @@ void Gen::EmitInst(ValueId v) {
                 A.AluRI(alu, w64, d, i32(lb.imm));
             else if (lb.kind == Loc::Stack)
                 A.AluRM(alu, w64, d, StackMem(lb.off));
-            else
+            else if (lb.kind == Loc::Imm && Pooled(lb.imm)) {
+                A.AluRM(alu, w64, d, Rip());
+                UseLiteral(lb.imm);
+            } else
                 A.AluRR(alu, w64, d, GprOf(b, Scratch1));
         }
         FinishGpr(v, d);
@@ -1096,11 +1379,31 @@ void Gen::EmitInst(ValueId v) {
                    : in.op == Op::Rotl ? Shift::Rol
                                        : Shift::Ror;
         ValueId a = op0(), b = op1();
+        const Loc& lv = L(v);
         if (L(b).kind == Loc::Imm) {
             Gpr d = DestGpr(v);
-            ToGpr(d, L(a));
-            A.ShiftI(sh, w64, d, u8(L(b).imm & (w64 ? 63 : 31)));
+            u8 count = u8(L(b).imm & (w64 ? 63 : 31));
+            if (sh == Shift::Shl && count == 1 && L(a).kind == Loc::Gp && Gpr(L(a).reg) != d) {
+                Gpr ra = Gpr(L(a).reg);
+                if (w64)
+                    A.Lea(d, At(ra, ra, 1));
+                else
+                    A.Lea32(d, At(ra, ra, 1));
+            } else {
+                ToGpr(d, L(a));
+                A.ShiftI(sh, w64, d, count);
+            }
             FinishGpr(v, d);
+        } else if (Target().bmi2 && in.op != Op::Rotl && in.op != Op::Rotr) {
+            Gpr d = DestGpr(v);
+            A.ShiftX(sh, w64, d, GprOf(a, Scratch0), GprOf(b, Scratch1));
+            FinishGpr(v, d);
+        } else if (lv.kind == Loc::Gp && Gpr(lv.reg) != Gpr::Rcx &&
+                   !(L(b).kind == Loc::Gp && L(b).reg == lv.reg)) {
+            Gpr d = Gpr(lv.reg);
+            ToGpr(d, L(a));
+            ToGpr(Gpr::Rcx, L(b));
+            A.ShiftCl(sh, w64, d);
         } else {
             ToGpr(Scratch0, L(a));
             ToGpr(Gpr::Rcx, L(b));
@@ -1285,20 +1588,35 @@ void Gen::EmitInst(ValueId v) {
     case Op::FCmp: {
         if (v == m_skip)
             break;
+        // setcc writes only the low byte; clearing the register first keeps it from depending on whatever last wrote
+        // it, which can chain loop iterations together. The clear goes before the compare when the compare leaves
+        // the register alone, as a short xor.
+        ValueId a = op0(), b = op1();
+        const Loc& lv = L(v);
+        auto holds = [&](ValueId x) { return L(x).kind == Loc::Gp && L(x).reg == lv.reg; };
+        Gpr z = Scratch0;
+        bool early = false;
+        if (a != m_foldedLoad && lv.kind == Loc::Gp && !holds(a) && !holds(b)) {
+            z = Gpr(lv.reg);
+            early = true;
+        } else if (in.op == Op::FCmp || (L(a).kind == Loc::Gp && a != m_foldedLoad)) {
+            early = true;
+        }
+        if (early)
+            A.AluRR(Alu::Xor, false, z, z);
         bool feq, fne;
         Cc cc = Compare(v, feq, fne);
-        // setcc writes only the low byte; clearing the register first (without touching the flags) keeps it from
-        // depending on whatever last wrote it, which can chain loop iterations together.
-        A.MovRIKeepFlags(Scratch0, 0);
+        if (!early)
+            A.MovRIKeepFlags(z, 0);
         if (feq || fne) {
             A.MovRIKeepFlags(Scratch1, 0);
-            A.Setcc(feq ? Cc::NP : Cc::P, Scratch0);
+            A.Setcc(feq ? Cc::NP : Cc::P, z);
             A.Setcc(cc, Scratch1);
-            A.AluRR(feq ? Alu::And : Alu::Or, false, Scratch0, Scratch1);
+            A.AluRR(feq ? Alu::And : Alu::Or, false, z, Scratch1);
         } else {
-            A.Setcc(cc, Scratch0);
+            A.Setcc(cc, z);
         }
-        FromGpr(L(v), Scratch0);
+        FinishGpr(v, z);
         break;
     }
     case Op::Select: {
@@ -1321,10 +1639,18 @@ void Gen::EmitInst(ValueId v) {
                 A.MovRI(d, L(b).imm);
             else
                 ToGpr(d, L(b));
+            // The compare needs r11 only for an operand neither in a register nor an immediate.
+            ValueId cb = F.Operand(c, 1);
+            bool early = L(a).kind == Loc::Imm && F.Operand(c, 0) != m_foldedLoad &&
+                         (L(cb).kind == Loc::Gp || (L(cb).kind == Loc::Imm && ImmFits(L(cb).imm, IsWide(F.I(cb).ty))));
+            if (early)
+                A.MovRI(Scratch1, L(a).imm);
             bool feq, fne;
             Cc cc = Compare(c, feq, fne);
             Gpr ra;
-            if (L(a).kind == Loc::Imm) {
+            if (early) {
+                ra = Scratch1;
+            } else if (L(a).kind == Loc::Imm) {
                 A.MovRIKeepFlags(Scratch1, L(a).imm);
                 ra = Scratch1;
             } else {
@@ -1724,10 +2050,15 @@ void Gen::EmitTerminator(BlockId b, ValueId v, BlockId next) {
         Cc cc;
         bool feq = false, fne = false;
         if (c == m_skip) {
+            m_inInst = true;
             cc = Compare(c, feq, fne);
+            m_inInst = false;
         } else {
             m_inInst = true;
-            A.TestRI(false, GprOf(c, Scratch0), 1);
+            if (L(c).kind == Loc::Stack)
+                A.TestMI8(StackMem(L(c).off), 1);
+            else
+                A.TestRI(false, GprOf(c, Scratch0), 1);
             m_inInst = false;
             cc = Cc::NE;
         }
@@ -1822,69 +2153,43 @@ void Gen::EmitBlock(BlockId b, BlockId next) {
     const Block& blk = F.B(b);
     m_emitBlock = b;
     usize reload = 0;
-    const auto& reloads = m_reloads.empty() ? std::vector<std::pair<u32, ValueId>>{} : m_reloads[b];
+    const auto& reloads = m_reloads.empty() ? std::vector<Reload>{} : m_reloads[b];
     for (usize i = 0; i < blk.insts.size(); ++i) {
         ValueId v = blk.insts[i];
         const Inst& in = F.I(v);
-        for (; reload < reloads.size() && reloads[reload].first <= m_pos[v]; ++reload) {
-            ValueId r = reloads[reload].second;
-            ToGpr(Gpr(m_local.at(u64(r) << 32 | b).reg), m_loc[r]);
-        }
+        for (; reload < reloads.size() && reloads[reload].pos <= m_pos[v]; ++reload)
+            ToGpr(Gpr(reloads[reload].reg), m_loc[reloads[reload].v]);
         m_emitPos = m_pos[v];
         if (IsTerminator(in.op)) {
             m_inInst = false;
             EmitTerminator(b, v, next);
             break;
         }
-        usize after = i + 1;
-        while (in.op == Op::Load && after < blk.insts.size() && Remat(blk.insts[after]) &&
-               F.I(blk.insts[after]).op == Op::Const)
-            ++after;
-        if (in.op == Op::Load && m_uses[v] == 1 && after < blk.insts.size()) {
-            ValueId c = blk.insts[after];
-            const Inst& ci = F.I(c);
-            bool size = in.mem == MIR::Mem::U32 || in.mem == MIR::Mem::I32 || in.mem == MIR::Mem::U64;
-            if (size && ci.op == Op::Cmp && F.Operand(c, 0) == v && F.Operand(c, 1) != v &&
-                F.I(F.Operand(c, 1)).op == Op::Const && Remat(F.Operand(c, 1)) &&
-                FitsI32(L(F.Operand(c, 1)).imm)) {
-                m_foldedLoad = v;
-                continue;
-            }
+        if (m_fused[v] == 1) {
+            m_foldedLoad = v;
+            continue;
         }
-        if (in.op == Op::Cmp && m_uses[v] == 1) {
-            usize k = i + 1;
-            while (k < blk.insts.size() && Remat(blk.insts[k]) && F.I(blk.insts[k]).op == Op::Const)
-                ++k;
-            if (k < blk.insts.size()) {
-                ValueId t = blk.insts[k];
-                const Inst& ti = F.I(t);
-                const Loc& d = L(t);
-                auto holds = [&](ValueId x) { return L(x).kind == Loc::Gp && L(x).reg == d.reg; };
-                // The destination is loaded with the else value first, which must not overwrite a compare operand,
-                // unless it already holds that value.
-                auto keeps = [&] { return holds(F.Operand(t, 2)) || (!holds(F.Operand(v, 0)) && !holds(F.Operand(v, 1))); };
-                if (ti.op == Op::Select && F.Operand(t, 0) == v && !IsFloat(ti.ty) && d.kind == Loc::Gp &&
-                    Gpr(d.reg) != Scratch0 && Gpr(d.reg) != Scratch1 && keeps() && !holds(F.Operand(t, 1)))
-                    m_skip = v;
-            }
-        }
-        if ((in.op == Op::Cmp || in.op == Op::FCmp) && m_uses[v] == 1 && i + 1 < blk.insts.size()) {
-            ValueId t = blk.insts[i + 1];
-            if (F.I(t).op == Op::Branch && F.Operand(t, 0) == v)
-                m_skip = v;
-        }
+        if (m_fused[v] == 2)
+            m_skip = v;
         m_inInst = true;
         EmitInst(v);
         m_inInst = false;
         if (!m_error.empty())
             return;
         if (!m_local.empty())
-            if (auto it = m_local.find(u64(v) << 32 | b); it != m_local.end() && it->second.store)
-                FromGpr(m_loc[v], Gpr(it->second.reg));
+            if (auto it = m_local.find(u64(v) << 32 | b); it != m_local.end() && it->second[0].lo == m_pos[v] &&
+                                                           it->second[0].store)
+                FromGpr(m_loc[v], Gpr(it->second[0].reg));
     }
 }
 
 void Gen::Emit() {
+    for (BlockId b : m_order)
+        for (ValueId v : F.B(b).insts)
+            if (F.I(v).op == Op::Const)
+                m_constCount[{m_loc[v].imm, None}] += m_uses[v];
+            else if (F.I(v).op == Op::Sym)
+                ++m_constCount[{F.I(v).imm, F.I(v).sym}];
     m_entry = A.NewLabel();
     A.Bind(m_entry);
     for (Gpr g : m_pushed)
@@ -1928,7 +2233,13 @@ void Gen::Emit() {
                     m_loopHead[s.target] = 1;
     for (usize i = 0; i < m_order.size() && m_error.empty(); ++i)
         EmitBlock(m_order[i], i + 1 < m_order.size() ? m_order[i + 1] : None);
-    A.Finish();
+    A.FinishShort();
+    for (Reloc& r : m_relocs)
+        r.offset = A.Moved(r.offset);
+    for (auto& use : m_literalUses)
+        use.first = A.Moved(use.first);
+    for (auto& call : m_callSites)
+        call.first = A.Moved(call.first);
     if (m_literals.empty())
         return;
     std::vector<u8>& code = A.Code();
@@ -1952,6 +2263,7 @@ bool Gen::Run(std::vector<u8>& out, CodeStats* stats) {
     Number();
     Liveness();
     Allocate();
+    Fuse();
     LocalRegisters();
     Layout();
     Emit();
