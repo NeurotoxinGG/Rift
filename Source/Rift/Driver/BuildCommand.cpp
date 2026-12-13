@@ -32,7 +32,30 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+
 namespace Rift::Driver {
+
+namespace {
+
+// Runs a program with this process's environment and waits for it; its exit code, or -1.
+int RunAndWait(const std::wstring& path) {
+    std::wstring line = L"\"" + path + L"\"";
+    STARTUPINFOW si{sizeof si};
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(path.c_str(), line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
+        return -1;
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return int(code);
+}
+
+} // namespace
 
 namespace {
 
@@ -918,9 +941,38 @@ int Build(const Args& args) {
             image.methods.clear();
             b.image = std::move(linker.metadata);
             bytes = b.Serialize();
+            // Writing takes the code; the final write after the heap archive needs it again.
+            bool dumpHeap = !std::getenv("RIFT_NO_HEAP_DUMP");
+            std::vector<u8> text;
+            if (dumpHeap)
+                text = linker.text;
             if (!WriteLinkedExecutable(output, linker, bytes, why)) {
                 Diagnostics::Get().Error(why);
                 return 1;
+            }
+            // The executable boots the class library once and saves what it built; the copy that ships carries it.
+            if (dumpHeap) {
+                std::string heapPath = std::filesystem::absolute(output).string() + ".heap";
+                std::filesystem::remove(heapPath);
+                SetEnvironmentVariableA("RIFT_DUMP_HEAP", heapPath.c_str());
+                int rc = RunAndWait(std::filesystem::absolute(output).wstring());
+                SetEnvironmentVariableA("RIFT_DUMP_HEAP", nullptr);
+                std::ifstream in(heapPath, std::ios::binary);
+                if (rc == 0 && in) {
+                    b.heap.assign(std::istreambuf_iterator<char>(in), {});
+                    in.close();
+                    std::filesystem::remove(heapPath);
+                    bytes = b.Serialize();
+                    linker.text = std::move(text);
+                    if (!WriteLinkedExecutable(output, linker, bytes, why)) {
+                        Diagnostics::Get().Error(why);
+                        return 1;
+                    }
+                    if (std::getenv("RIFT_IMAGE_STATS"))
+                        std::fprintf(stderr, "heap archive: %zu KiB\n", b.heap.size() / 1024);
+                } else {
+                    std::fprintf(stderr, "warning: no heap archive; the executable boots the class library itself\n");
+                }
             }
         } else {
             std::ofstream out(output, std::ios::binary);

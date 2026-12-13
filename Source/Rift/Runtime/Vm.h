@@ -28,6 +28,7 @@ class Vm;
 class Interpreter;
 class Natives;
 class Heap;
+class HeapArchive;
 struct MethodCode;
 struct FrameInfo;
 struct VmThread;
@@ -328,6 +329,12 @@ public:
     int RunTask(const std::function<int(VmThread&)>& task);
     // Called after boot, before the main class initializes; false aborts the run.
     void SetBootHook(std::function<bool(VmThread&)> hook) { m_bootHook = std::move(hook); }
+    // The heap archive an executable carries, restored when the class library first asks for it.
+    void SetHeapArchive(std::span<const u8> bytes) { m_heapBytes = bytes; }
+    // Boots the class library as for an archive, saves it to path and exits.
+    void SetDumpHeap(std::string path) { m_dumpHeap = std::move(path); }
+    bool DumpingHeap() const { return !m_dumpHeap.empty(); }
+    HeapArchive* Archive(VmThread& t);
 
     Universe& U() { return m_u; }
     SymbolTable& Sym() { return m_u.Symbols(); }
@@ -370,6 +377,7 @@ public:
     Object* NewString(VmThread& t, std::u16string_view chars);
     Object* NewStringUtf8(VmThread& t, std::string_view utf8);
     Object* Intern(VmThread& t, Object* s);
+    bool IsInterned(Object* s);
     Object* ConstantString(VmThread& t, Symbol s);
     std::u16string StringChars(Object* s);
     std::string StringUtf8(Object* s);
@@ -490,6 +498,10 @@ private:
     // Interned strings by contents, as indexes into a dense table the collector walks quickly.
     std::unordered_map<std::u16string, u32> m_interned;
     std::vector<Object*> m_internedStrings;
+    std::span<const u8> m_heapBytes;
+    std::string m_dumpHeap;
+    std::unique_ptr<HeapArchive> m_archive;
+    bool m_archiveFailed = false;
     std::vector<Object*> m_constantStrings;
     std::vector<std::unique_ptr<VmThread>> m_threads;
     VmLock m_lock;

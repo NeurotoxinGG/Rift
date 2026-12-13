@@ -1334,6 +1334,11 @@ void PointsTo::AddRuntimeRoots() {
     // Methods the runtime itself calls.
     static constexpr std::string_view Upcalls[][3] = {
         {"java/lang/ClassLoader", "getSystemClassLoader", "()Ljava/lang/ClassLoader;"},
+        {"java/lang/Class", "resetArchivedStates", "()V"},
+        {"java/lang/ClassLoader", "resetArchivedStates", "()V"},
+        {"java/security/SecureClassLoader", "resetArchivedStates", "()V"},
+        {"jdk/internal/loader/BuiltinClassLoader", "resetArchivedStates", "()V"},
+        {"java/util/ArrayList", "<init>", "()V"},
         {"java/lang/Thread", "<init>", "(Ljava/lang/ThreadGroup;Ljava/lang/String;)V"},
         {"java/lang/Thread", "run", "()V"},
         {"java/lang/ThreadGroup", "<init>", "()V"},

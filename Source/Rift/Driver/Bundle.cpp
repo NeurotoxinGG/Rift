@@ -111,6 +111,8 @@ std::vector<u8> Bundle::Serialize() const {
         PutBytes(out, data);
     }
     PutBytes(out, image);
+    if (!heap.empty())
+        PutBytes(out, heap);
     return out;
 }
 
@@ -131,6 +133,8 @@ bool Bundle::Deserialize(std::span<const u8> bytes, std::string& error) {
         jarViews.push_back({name, r.Bytes()});
     }
     imageView = r.Bytes();
+    if (r.ok && r.pos < bytes.size())
+        heapView = r.Bytes();
     if (!r.ok)
         error = "corrupt bundle";
     return r.ok;
@@ -427,6 +431,11 @@ int RunBundle(std::span<const u8> payload, int argc, char** argv) {
         vm.SetProperty(d.substr(0, eq), eq == std::string::npos ? "" : d.substr(eq + 1));
     }
     std::span<const u8> imageBytes = b.imageView;
+    // rift build runs the executable once with this set, to save the heap archive it then embeds.
+    if (const char* dump = std::getenv("RIFT_DUMP_HEAP"))
+        vm.SetDumpHeap(dump);
+    else if (!b.heapView.empty() && !std::getenv("RIFT_NO_HEAP_ARCHIVE"))
+        vm.SetHeapArchive(b.heapView);
     vm.SetBootHook([&vm, imageBytes, payload](Runtime::VmThread& t) {
         Runtime::Image image;
         std::string why;

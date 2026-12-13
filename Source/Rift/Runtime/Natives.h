@@ -45,6 +45,9 @@ public:
     // Module membership of classes, as the class library defines modules.
     void DefineModule(VmThread& t, Object* module, Array* packages);
     void SetBootUnnamedModule(Object* m) { m_bootUnnamed = m; }
+    const std::unordered_map<std::string, Object*>& PackageModules() const { return m_packageModules; }
+    // The modules of an archived boot layer, by package, as DefineModule would have recorded them.
+    void DefineArchivedModules(VmThread& t, const std::vector<std::pair<std::string, Object*>>& modules);
     Object* ModuleOf(VmThread& t, RClass* c);
     void SystemLoaderReady(VmThread& t);
 

@@ -157,6 +157,20 @@ void Natives::DefineModule(VmThread& t, Object* module, Array* packages) {
     });
 }
 
+void Natives::DefineArchivedModules(VmThread& t, const std::vector<std::pair<std::string, Object*>>& modules) {
+    u32 nameOff = Off(t, "java/lang/Module", "name");
+    for (auto& [pkg, module] : modules) {
+        m_packageModules[pkg] = module;
+        if (Object* n = module->At<Object*>(nameOff); n && m_vm.StringUtf8(n) == "java.base")
+            m_javaBase = module;
+    }
+    u32 moduleOff = Off(t, "java/lang/Class", "module");
+    m_vm.ForEachClass([&](RClass& c) {
+        if (c.mirror && !c.mirror->At<Object*>(moduleOff))
+            c.mirror->At<Object*>(moduleOff) = ModuleOf(t, &c);
+    });
+}
+
 void Natives::SystemLoaderReady(VmThread& t) {
     u32 moduleOff = Off(t, "java/lang/Class", "module");
     u32 loaderOff = Off(t, "java/lang/Class", "classLoader");

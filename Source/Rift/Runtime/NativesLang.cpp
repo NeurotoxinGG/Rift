@@ -1,3 +1,4 @@
+#include "Rift/Runtime/HeapArchive.h"
 #include "Rift/Runtime/NativeSupport.h"
 
 #include <chrono>
@@ -19,6 +20,30 @@ namespace {
 u64 Noop(VmThread&, const u64*) { return 0; }
 u64 False(VmThread&, const u64*) { return 0; }
 u64 Null(VmThread&, const u64*) { return 0; }
+
+// While an executable saves its heap archive the library takes its dump paths, which record what it builds.
+u64 CdsConfigStatus(VmThread& t, const u64*) {
+    constexpr u64 DumpingStaticArchive = 1 << 3;
+    return V(t).DumpingHeap() ? DumpingStaticArchive : 0;
+}
+
+u64 RandomSeedForDumping(VmThread& t, const u64*) { return V(t).DumpingHeap() ? 0x5269667448656170ull : 0; }
+
+u64 InitializeFromArchive(VmThread& t, const u64* a) {
+    Vm& vm = V(t);
+    RClass* c = vm.FromMirror(ArgRef(a, 0));
+    if (std::getenv("RIFT_ARCHIVE_TRACE"))
+        std::fprintf(stderr, "[archive] %s asks (booted %d)\n", c ? std::string(c->Name()).c_str() : "?", vm.Booted());
+    if (HeapArchive* archive = c ? vm.Archive(t) : nullptr)
+        archive->InitializeFrom(vm, t, c);
+    return 0;
+}
+
+u64 DefineArchivedModules(VmThread& t, const u64*) {
+    if (HeapArchive* archive = V(t).Archive(t))
+        archive->DefineModules(V(t), t);
+    return 0;
+}
 
 // java.lang.Object
 
@@ -648,12 +673,13 @@ void RegisterLangNatives(Natives& n) {
     n.Register("jdk/internal/misc/VM", "geteuid", "()J", Null);
     n.Register("jdk/internal/misc/VM", "getgid", "()J", Null);
     n.Register("jdk/internal/misc/VM", "getegid", "()J", Null);
-    n.Register("jdk/internal/misc/CDS", "getCDSConfigStatus", "()I", Null);
+    n.Register("jdk/internal/misc/CDS", "getCDSConfigStatus", "()I", CdsConfigStatus);
     // sun.misc.Unsafe memory-access warnings walk the stack on first use; Rift prints no such warnings.
     n.Register("sun/misc/Unsafe", "beforeMemoryAccess", "()V", Null);
-    n.Register("jdk/internal/misc/CDS", "initializeFromArchive", "(Ljava/lang/Class;)V", Noop);
-    n.Register("jdk/internal/misc/CDS", "defineArchivedModules", "(Ljava/lang/ClassLoader;Ljava/lang/ClassLoader;)V", Noop);
-    n.Register("jdk/internal/misc/CDS", "getRandomSeedForDumping", "()J", Null);
+    n.Register("jdk/internal/misc/CDS", "initializeFromArchive", "(Ljava/lang/Class;)V", InitializeFromArchive);
+    n.Register("jdk/internal/misc/CDS", "defineArchivedModules", "(Ljava/lang/ClassLoader;Ljava/lang/ClassLoader;)V",
+               DefineArchivedModules);
+    n.Register("jdk/internal/misc/CDS", "getRandomSeedForDumping", "()J", RandomSeedForDumping);
     n.Register("jdk/internal/misc/CDS", "logLambdaFormInvoker", "(Ljava/lang/String;)V", Noop);
     n.Register("jdk/internal/misc/Signal", "findSignal0", "(Ljava/lang/String;)I", FindSignal0);
     n.Register("jdk/internal/misc/Signal", "handle0", "(IJ)J", Handle0);

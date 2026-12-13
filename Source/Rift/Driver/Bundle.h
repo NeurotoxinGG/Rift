@@ -21,8 +21,10 @@ struct Bundle {
     // Built bundles own their contents; loaded ones view them inside the executable.
     std::vector<std::pair<std::string, std::vector<u8>>> jars;
     std::vector<u8> image;
+    std::vector<u8> heap; // the class library's booted objects, saved by the executable itself
     std::vector<std::pair<std::string, std::span<const u8>>> jarViews;
     std::span<const u8> imageView;
+    std::span<const u8> heapView;
     u64 jarHash = 0; // of the jars, computed when built, so loading need not read them
 
     std::vector<u8> Serialize() const;

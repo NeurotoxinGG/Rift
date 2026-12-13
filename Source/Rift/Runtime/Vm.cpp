@@ -6,6 +6,7 @@
 
 #include "Rift/ClassFile/ClassPath.h"
 #include "Rift/Runtime/Heap.h"
+#include "Rift/Runtime/HeapArchive.h"
 #include "Rift/Runtime/Interpreter.h"
 #include "Rift/Runtime/Natives.h"
 #include "Rift/Support/BootTrace.h"
@@ -735,6 +736,29 @@ std::u16string Vm::StringChars(Object* s) {
 
 std::string Vm::StringUtf8(Object* s) { return EncodeUtf8(StringChars(s)); }
 
+bool Vm::IsInterned(Object* s) {
+    auto it = m_interned.find(StringChars(s));
+    return it != m_interned.end() && m_internedStrings[it->second] == s;
+}
+
+HeapArchive* Vm::Archive(VmThread& t) {
+    if (m_archive)
+        return m_archive->Ready() ? m_archive.get() : nullptr;
+    if (m_heapBytes.empty() || m_archiveFailed)
+        return nullptr;
+    m_archive = std::make_unique<HeapArchive>();
+    std::string why;
+    if (!m_archive->Restore(*this, t, m_heapBytes, why)) {
+        // The library builds what the archive would have held, as it does without one.
+        std::fprintf(stderr, "rift: heap archive not used: %s\n", why.c_str());
+        m_archive.reset();
+        m_archiveFailed = true;
+        return nullptr;
+    }
+    BootMark("heap archive");
+    return m_archive.get();
+}
+
 Object* Vm::Intern(VmThread&, Object* s) {
     std::u16string key = StringChars(s);
     auto it = m_interned.find(key);
@@ -1383,6 +1407,8 @@ void Vm::ForEachRoot(const std::function<void(Object*&)>& f) {
     }
     if (m_pendingRefs)
         f(m_pendingRefs);
+    if (m_archive)
+        m_archive->ForEachRoot(f);
     for (Object*& s : m_internedStrings)
         f(s);
     for (Object*& s : m_constantStrings)
@@ -1457,6 +1483,9 @@ bool Vm::Boot(VmThread& t) {
          {Ret(thread), Ret(mainGroup), Ret(NewStringUtf8(t, "main"))});
     if (t.exception)
         return false;
+    // The archive goes in before the library's own code runs, so no class it holds objects of is initializing.
+    if (!m_heapBytes.empty() && Initialize(t, Class("java/lang/Boolean")) && Initialize(t, Class("java/lang/Enum")))
+        Archive(t);
     Trace("initPhase1");
     BootMark("initPhase1");
     Call(t, Method("java/lang/System", "initPhase1", "()V"), nullptr, 0);
@@ -1652,6 +1681,24 @@ int Vm::Run(JClass* mainClass, const std::vector<std::string>& args) {
             return;
         }
         BootMark("class library booted");
+        if (DumpingHeap()) {
+            std::vector<u8> bytes;
+            std::string why;
+            bool ok = HeapArchive::Dump(*this, t, bytes, why);
+            if (ok) {
+                std::FILE* f = std::fopen(m_dumpHeap.c_str(), "wb");
+                ok = f && std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+                if (f)
+                    std::fclose(f);
+                if (!ok)
+                    why = "cannot write " + m_dumpHeap;
+            }
+            if (!ok)
+                std::fprintf(stderr, "rift: heap archive: %s\n", why.c_str());
+            exitCode = ok ? 0 : 1;
+            m_lock.unlock();
+            return;
+        }
         RClass* mc = Class(mainClass);
         JMethod* main = mainClass->DeclaredMethod(Sym().Intern("main"), Sym().Intern("([Ljava/lang/String;)V"));
         if (!main || !Initialize(t, mc)) {
