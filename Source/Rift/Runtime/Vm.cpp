@@ -902,8 +902,12 @@ void Vm::MonitorEnter(VmThread& t, Object* o) {
     if (!slot)
         slot = std::make_unique<Monitor>();
     Monitor* m = slot.get();
-    while (m->owner && m->owner != &t)
-        m->entry.wait(m_lock);
+    if (m->owner && m->owner != &t) {
+        ++m->users;
+        while (m->owner)
+            m->entry.wait(m_lock);
+        --m->users;
+    }
     m->owner = &t;
     ++m->count;
 }
@@ -933,6 +937,7 @@ bool Vm::Wait(VmThread& t, Object* o, i64 millis) {
     m->owner = nullptr;
     m->count = 0;
     m->entry.notify_one();
+    ++m->users;
     t.blockedOn = &m->waiters;
     if (millis > 0)
         m->waiters.wait_for(m_lock, std::chrono::milliseconds(millis));
@@ -941,6 +946,7 @@ bool Vm::Wait(VmThread& t, Object* o, i64 millis) {
     t.blockedOn = nullptr;
     while (m->owner)
         m->entry.wait(m_lock);
+    --m->users;
     m->owner = &t;
     m->count = count;
     if (t.interrupted) {
@@ -1094,10 +1100,15 @@ void Vm::ProcessWeak(const std::function<Object*(Object*)>& forward) {
     std::vector<std::pair<Object*, std::unique_ptr<Monitor>>> moved;
     for (auto it = m_monitors.begin(); it != m_monitors.end();) {
         Object* n = forward(it->first);
-        if (n == it->first || (!n && it->second->owner)) {
+        Monitor& m = *it->second;
+        // A monitor nobody holds or waits on is dropped; the next enter makes a new one.
+        bool idle = !m.owner && !m.users;
+        if ((n == it->first || (!n && m.owner)) && !idle) {
             ++it;
             continue;
         }
+        if (idle)
+            n = nullptr;
         if (n)
             moved.emplace_back(n, std::move(it->second));
         it = m_monitors.erase(it);

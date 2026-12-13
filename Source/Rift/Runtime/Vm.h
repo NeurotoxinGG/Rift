@@ -237,6 +237,7 @@ private:
 struct Monitor {
     VmThread* owner = nullptr;
     u32 count = 0;
+    u32 users = 0; // threads blocked entering or waiting: while any are, the monitor stays
     std::condition_variable_any entry;
     std::condition_variable_any waiters;
 };

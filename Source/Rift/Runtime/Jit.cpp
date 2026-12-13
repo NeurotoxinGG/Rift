@@ -2600,7 +2600,7 @@ JField* Jit::FindField(std::string_view key) {
     return c->jc->DeclaredField(m_vm.Sym().Intern(key.substr(dot + 1, colon - dot - 1)), m_vm.Sym().Intern(key.substr(colon + 1)));
 }
 
-bool Jit::Resolve(VmThread& t, std::string_view sym, MethodCode* frame, u64& out, std::string& err) {
+bool Jit::Resolve(VmThread& t, std::string_view sym, FrameInfo* frame, u64& out, std::string& err) {
     usize colon = sym.find(':');
     std::string_view kind = sym.substr(0, colon), name = sym.substr(colon + 1);
     auto fail = [&] {
@@ -2676,10 +2676,7 @@ void Jit::AddLinked(LinkedImage image, const u8* text, u64* table) {
     m_linkedText = text;
     m_linkedTable = table;
     m_slotFilled.assign(m_linked.slotNames.size(), 0);
-    m_imageIndex.clear();
-    m_imageIndex.reserve(m_linked.methods.size());
-    for (u32 i = 0; i < m_linked.methods.size(); ++i)
-        m_imageIndex.emplace(m_linked.Str(m_linked.methods[i].key), i);
+    SortImageIndex(u32(m_linked.methods.size()));
     m_imageTrace = std::getenv("RIFT_IMAGE_TRACE") != nullptr;
 }
 
@@ -2697,7 +2694,7 @@ bool Jit::InstallLinked(VmThread& t, u32 index, std::string& err) {
             return false;
     }
     // The frame names the image's own site table.
-    auto* frame = new MethodCode();
+    auto* frame = m_linkedFrames.New<FrameInfo>();
     frame->method = m;
     frame->siteCount = lm.siteCount;
     frame->siteBcis = m_linked.sites.data() + lm.sites;
@@ -2707,21 +2704,25 @@ bool Jit::InstallLinked(VmThread& t, u32 index, std::string& err) {
     frame->callReturns = m_linked.callReturns.data() + lm.calls;
     frame->callSites = m_linked.callSites.data() + lm.calls;
     if (lm.inlinedSiteCount) {
+        auto* inlined = m_linkedFrames.NewArray<FrameInfo::InlinedFrame>(lm.inlinedCount);
         for (u32 i = 0; i < lm.inlinedCount; ++i) {
             const LinkedInlined& fr = m_linked.inlined[lm.inlined + i];
-            frame->inlinedStore.push_back({FindMethod(m_linked.Str(fr.method)), fr.bci, fr.parent});
+            inlined[i] = {FindMethod(m_linked.Str(fr.method)), fr.bci, fr.parent};
         }
+        auto* sites = m_linkedFrames.NewArray<u32>(lm.inlinedSiteCount);
+        auto* frames = m_linkedFrames.NewArray<u32>(lm.inlinedSiteCount);
+        u32 n = 0;
         for (u32 i = 0; i < lm.inlinedSiteCount; ++i) {
             u32 id = m_linked.inlinedFrames[lm.inlinedSites + i];
-            if (id && id <= frame->inlinedStore.size() && frame->inlinedStore[id - 1].method) {
-                frame->inlinedSiteStore.push_back(m_linked.inlinedSites[lm.inlinedSites + i]);
-                frame->inlinedFrameStore.push_back(id);
+            if (id && id <= lm.inlinedCount && inlined[id - 1].method) {
+                sites[n] = m_linked.inlinedSites[lm.inlinedSites + i];
+                frames[n++] = id;
             }
         }
-        frame->inlined = frame->inlinedStore.data();
-        frame->inlinedSiteCount = u32(frame->inlinedSiteStore.size());
-        frame->inlinedSites = frame->inlinedSiteStore.data();
-        frame->inlinedFrameOf = frame->inlinedFrameStore.data();
+        frame->inlined = inlined;
+        frame->inlinedSiteCount = n;
+        frame->inlinedSites = sites;
+        frame->inlinedFrameOf = frames;
     }
     for (u32 i = 0; i < lm.slotCount; ++i) {
         u32 slot = m_linked.slotRefs[lm.slots + i];
@@ -2730,7 +2731,6 @@ bool Jit::InstallLinked(VmThread& t, u32 index, std::string& err) {
         std::string_view name = m_linked.Str(m_linked.slotNames[slot]);
         u64 value = 0;
         if (!Resolve(t, name, frame, value, err)) {
-            delete frame;
             t.exception = nullptr;
             return false;
         }
@@ -2745,11 +2745,26 @@ bool Jit::InstallLinked(VmThread& t, u32 index, std::string& err) {
 void Jit::AddImage(Image image, std::vector<u8> bytes) {
     m_image = std::move(image);
     m_imageBytes = std::move(bytes);
-    m_imageIndex.clear();
-    m_imageIndex.reserve(m_image.Indexed());
-    for (u32 i = 0; i < m_image.Indexed(); ++i)
-        m_imageIndex.emplace(m_image.IndexedKey(i), i);
+    SortImageIndex(m_image.Indexed());
     m_imageTrace = std::getenv("RIFT_IMAGE_TRACE") != nullptr;
+}
+
+std::string_view Jit::ImageKey(u32 i) {
+    return m_linkedText ? m_linked.Str(m_linked.methods[i].key) : m_image.IndexedKey(i);
+}
+
+void Jit::SortImageIndex(u32 count) {
+    m_imageIndex.resize(count);
+    for (u32 i = 0; i < count; ++i)
+        m_imageIndex[i] = i;
+    std::sort(m_imageIndex.begin(), m_imageIndex.end(), [&](u32 a, u32 b) { return ImageKey(a) < ImageKey(b); });
+    m_imageIndex.shrink_to_fit();
+}
+
+i64 Jit::FindImageMethod(std::string_view key) {
+    auto it = std::lower_bound(m_imageIndex.begin(), m_imageIndex.end(), key,
+                               [&](u32 i, std::string_view k) { return ImageKey(i) < k; });
+    return it != m_imageIndex.end() && ImageKey(*it) == key ? i64(*it) : -1;
 }
 
 JitEntry Jit::FromImage(VmThread& t, JMethod* m) {
@@ -2761,8 +2776,8 @@ JitEntry Jit::FromImage(VmThread& t, JMethod* m) {
         return nullptr;
     m_imageTried[m->id] = 1;
     std::string name = MethodName(m_vm, m);
-    auto it = m_imageIndex.find(name);
-    if (it == m_imageIndex.end()) {
+    i64 index = FindImageMethod(name);
+    if (index < 0) {
         if (m_record) {
             std::fprintf(m_record, "%s\n", name.c_str());
             std::fflush(m_record);
@@ -2774,10 +2789,10 @@ JitEntry Jit::FromImage(VmThread& t, JMethod* m) {
     t.exception = nullptr;
     bool ok;
     if (m_linkedText) {
-        ok = InstallLinked(t, it->second, err);
+        ok = InstallLinked(t, u32(index), err);
     } else {
         ImageMethod im;
-        ok = m_image.LoadMethod(it->second, im) ? Install(t, im, err) : (err = "corrupt image method", false);
+        ok = m_image.LoadMethod(u32(index), im) ? Install(t, im, err) : (err = "corrupt image method", false);
     }
     if (!ok && m_imageTrace)
         std::fprintf(stderr, "[image] %s\n", err.c_str());

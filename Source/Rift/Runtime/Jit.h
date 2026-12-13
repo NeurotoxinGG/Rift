@@ -6,6 +6,7 @@
 #include "Rift/Runtime/LinkedImage.h"
 #include "Rift/Runtime/Interpreter.h"
 #include "Rift/Runtime/Vm.h"
+#include "Rift/Support/Arena.h"
 
 #include <cstdio>
 #include <deque>
@@ -97,7 +98,7 @@ private:
     std::vector<u8> m_tier;    // 1 or 2 once compiled, by method id
     JMethod* FindMethod(std::string_view key);
     JField* FindField(std::string_view key);
-    bool Resolve(VmThread& t, std::string_view sym, MethodCode* frame, u64& out, std::string& err);
+    bool Resolve(VmThread& t, std::string_view sym, FrameInfo* frame, u64& out, std::string& err);
     R6::CodeHeap m_heap;
     JitEntry* m_table = nullptr;
     JitEntry* m_calls = nullptr;
@@ -108,7 +109,12 @@ private:
     usize m_codeBytes = 0;
     Image m_image;
     std::vector<u8> m_imageBytes;
-    std::unordered_map<std::string_view, u32> m_imageIndex;
+    // The image's methods in key order, found by binary search.
+    std::vector<u32> m_imageIndex;
+    Arena m_linkedFrames{usize(64) << 10}; // frame infos of installed image methods
+    std::string_view ImageKey(u32 i);
+    void SortImageIndex(u32 count);
+    i64 FindImageMethod(std::string_view key);
     std::vector<u8> m_imageTried; // by method id
     bool m_imageTrace = false;
     LinkedImage m_linked;

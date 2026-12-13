@@ -1156,21 +1156,19 @@ template <usize N> u64 CallN(void* fn, const u64* a, bool fp) {
     return fp ? CallFp(fn, a, std::make_index_sequence<N>{}) : CallInt(fn, a, std::make_index_sequence<N>{});
 }
 
-u64 CallNative(void* fn, std::vector<u64>& a, bool fp) {
-    usize n = a.size();
-    usize bucket = n <= 4 ? 4 : n <= 8 ? 8 : n <= 16 ? 16 : n <= 32 ? 32 : 64;
-    a.resize(bucket, 0);
-    switch (bucket) {
+// a holds 64 arguments, the unused ones zero.
+u64 CallNative(void* fn, const u64* a, usize n, bool fp) {
+    switch (n <= 4 ? 4 : n <= 8 ? 8 : n <= 16 ? 16 : n <= 32 ? 32 : 64) {
     case 4:
-        return CallN<4>(fn, a.data(), fp);
+        return CallN<4>(fn, a, fp);
     case 8:
-        return CallN<8>(fn, a.data(), fp);
+        return CallN<8>(fn, a, fp);
     case 16:
-        return CallN<16>(fn, a.data(), fp);
+        return CallN<16>(fn, a, fp);
     case 32:
-        return CallN<32>(fn, a.data(), fp);
+        return CallN<32>(fn, a, fp);
     default:
-        return CallN<64>(fn, a.data(), fp);
+        return CallN<64>(fn, a, fp);
     }
 }
 
@@ -1209,14 +1207,15 @@ bool Natives::CallJni(VmThread& t, JMethod* m, const u64* args, u32 argc, u64& r
     void* fn = FindJniEntry(m);
     if (!fn)
         return false;
-    std::vector<u64> a;
-    a.reserve(argc + 2);
-    a.push_back(reinterpret_cast<u64>(EnvOf(t)));
-    if (m->access & AccStatic) {
-        Object* mirror = m_vm.Mirror(t, m_vm.Class(m->owner));
-        a.push_back(reinterpret_cast<u64>(mirror));
-    }
-    a.insert(a.end(), args, args + argc);
+    u64 a[64] = {};
+    usize n = 0;
+    a[n++] = reinterpret_cast<u64>(EnvOf(t));
+    if (m->access & AccStatic)
+        a[n++] = reinterpret_cast<u64>(m_vm.Mirror(t, m_vm.Class(m->owner)));
+    if (n + argc > std::size(a))
+        return Throw(t, "java/lang/InternalError", "too many native arguments"), result = 0, true;
+    std::copy(args, args + argc, a + n);
+    n += argc;
     usize localMark = t.jniLocals.size(), frameMark = t.jniFrames.size();
     Heap& heap = m_vm.GetHeap();
     for (u32 i = 0; i < argc; ++i)
@@ -1228,7 +1227,7 @@ bool Natives::CallJni(VmThread& t, JMethod* m, const u64* args, u32 argc, u64& r
     {
         t.inNative = true;
         Blocking b(m_vm.Lock());
-        r = CallNative(fn, a, fp);
+        r = CallNative(fn, a, n, fp);
     }
     t.inNative = false;
     switch (rt) {
