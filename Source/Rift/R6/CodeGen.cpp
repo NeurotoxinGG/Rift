@@ -9,6 +9,7 @@
 #include <cmath>
 #include <bit>
 #include <format>
+#include <unordered_map>
 
 namespace Rift::R6 {
 
@@ -98,6 +99,7 @@ private:
     void Number();
     void Liveness();
     void Allocate();
+    void LocalRegisters();
     void Layout();
     void Emit();
     void EmitBlock(BlockId b, BlockId next);
@@ -114,7 +116,13 @@ private:
         return in.op == Op::Const && (in.ty != Ty::I64 || FitsI32(in.imm) || m_uses[v] <= 1);
     }
     bool Needed(ValueId v) const { return F.I(v).ty != Ty::Void && !Remat(v); }
-    Loc L(ValueId v) const { return m_loc[v]; }
+    Loc L(ValueId v) const {
+        if (m_inInst && !m_local.empty())
+            if (auto it = m_local.find(u64(v) << 32 | m_emitBlock); it != m_local.end())
+                if (it->second.lo <= m_emitPos && m_emitPos <= it->second.hi)
+                    return Loc{Loc::Gp, it->second.reg};
+        return m_loc[v];
+    }
     Mem StackMem(i32 off) const { return At(Gpr::Rsp, off); }
 
     void ToGpr(Gpr dst, const Loc& src);
@@ -189,6 +197,18 @@ private:
     std::vector<Gpr> m_pushed;
     std::vector<u32> m_layoutPos;
     std::vector<u8> m_loopHead; // targets of back edges in the layout, aligned for the front end
+    // A spilled value can hold a register over a stretch of one block where one is free: from its definition, then
+    // stored to its slot when used elsewhere too, or reloaded before its first use there.
+    struct LocalReg {
+        u32 lo, hi;
+        u8 reg;
+        bool store;
+    };
+    std::unordered_map<u64, LocalReg> m_local; // value << 32 | block
+    std::vector<std::vector<std::pair<u32, ValueId>>> m_reloads; // per block: position, value
+    bool m_inInst = false;
+    BlockId m_emitBlock = None;
+    u32 m_emitPos = 0;
     ValueId m_skip = None;       // a compare fused into the following branch
     ValueId m_foldedLoad = None; // a load the following compare reads from memory itself
 };
@@ -626,6 +646,101 @@ void Gen::Allocate() {
             m_vecSaves.push_back({v, i32(m_spillSlots * 8)});
             m_spillSlots += 4;
         }
+    }
+}
+
+void Gen::LocalRegisters() {
+    u32 positions = 0;
+    for (BlockId b : m_order)
+        positions = std::max(positions, m_blockEnd[b] + 4);
+    // Which positions each register is taken at, by values or clobbers.
+    std::vector<std::vector<u8>> taken(16);
+    auto mark = [&](u32 r, u32 lo, u32 hi) {
+        auto& t = taken[r];
+        if (t.empty())
+            t.assign(positions, 0);
+        for (u32 p = lo; p <= hi && p < positions; ++p)
+            t[p] = 1;
+    };
+    for (ValueId v = 0; v < F.InstCount(); ++v)
+        if (m_loc[v].kind == Loc::Gp)
+            for (auto [lo, hi] : m_ranges[v])
+                mark(m_loc[v].reg, lo, hi);
+    for (auto [p, mask] : m_clobbers)
+        for (u32 r = 0; r < 16; ++r)
+            if (mask >> r & 1)
+                mark(r, p, p);
+    auto isFree = [&](u32 r, u32 lo, u32 hi) {
+        const auto& t = taken[r];
+        if (t.empty())
+            return true;
+        for (u32 p = lo; p <= hi && p < positions; ++p)
+            if (t[p])
+                return false;
+        return true;
+    };
+    // Instructions that may read their operands while another one is emitted: fused compares and folded loads.
+    auto deferred = [&](ValueId v) {
+        Op op = F.I(v).op;
+        return (op == Op::Cmp || op == Op::FCmp || op == Op::Load) && m_uses[v] == 1;
+    };
+    auto spilledInt = [&](ValueId v) {
+        return m_loc[v].kind == Loc::Stack && (F.I(v).ty == Ty::I32 || F.I(v).ty == Ty::I64);
+    };
+    m_reloads.assign(F.BlockCount(), {});
+    struct Uses {
+        u32 first, last, count;
+    };
+    std::unordered_map<ValueId, Uses> uses;
+    std::vector<ValueId> seen;
+    for (BlockId b : m_order) {
+        const Block& blk = F.B(b);
+        uses.clear();
+        seen.clear();
+        std::vector<u32> calls;
+        for (ValueId v : blk.insts) {
+            const Inst& in = F.I(v);
+            if (in.op == Op::Call || in.op == Op::CallInd)
+                calls.push_back(m_pos[v]);
+            // Of a terminator, only a branch's condition: edge moves read the slots.
+            if ((IsTerminator(in.op) && in.op != Op::Branch) || deferred(v))
+                continue;
+            for (u32 i = 0; i < (in.op == Op::Branch ? 1u : in.operandCount); ++i) {
+                ValueId o = F.Operand(v, i);
+                if (!spilledInt(o))
+                    continue;
+                auto [it, fresh] = uses.try_emplace(o, Uses{m_pos[v], m_pos[v], 0});
+                if (fresh)
+                    seen.push_back(o);
+                it->second.last = m_pos[v];
+                ++it->second.count;
+            }
+        }
+        for (ValueId o : seen) {
+            const Uses& u = uses[o];
+            bool defHere = m_defBlock[o] == b && m_pos[o] != m_blockStart[b] && !deferred(o); // params sit at the start
+            if (m_defBlock[o] == b && !defHere)
+                continue;
+            u32 lo = defHere ? m_pos[o] : u.first, hi = u.last;
+            if ((defHere ? u.count : u.count - 1) < 1)
+                continue;
+            if (std::any_of(calls.begin(), calls.end(), [&](u32 c) { return lo <= c && c <= hi; }))
+                continue;
+            i32 pick = -1;
+            for (Gpr g : GprOrder)
+                if (isFree(u32(g), lo, hi)) {
+                    pick = i32(g);
+                    break;
+                }
+            if (pick < 0)
+                continue;
+            mark(u32(pick), lo, hi);
+            m_usedGpr |= 1u << pick;
+            m_local[u64(o) << 32 | b] = LocalReg{lo, hi, u8(pick), defHere && u.count < m_uses[o]};
+            if (!defHere)
+                m_reloads[b].push_back({lo, o});
+        }
+        std::sort(m_reloads[b].begin(), m_reloads[b].end());
     }
 }
 
@@ -1597,7 +1712,9 @@ void Gen::EmitTerminator(BlockId b, ValueId v, BlockId next) {
         if (c == m_skip) {
             cc = Compare(c, feq, fne);
         } else {
+            m_inInst = true;
             A.TestRI(false, GprOf(c, Scratch0), 1);
+            m_inInst = false;
             cc = Cc::NE;
         }
         // Jump on the condition to one successor and fall into the other, preferring to fall into the next block.
@@ -1689,10 +1806,19 @@ void Gen::EmitBlock(BlockId b, BlockId next) {
         A.Align(16);
     A.Bind(m_labels[b]);
     const Block& blk = F.B(b);
+    m_emitBlock = b;
+    usize reload = 0;
+    const auto& reloads = m_reloads.empty() ? std::vector<std::pair<u32, ValueId>>{} : m_reloads[b];
     for (usize i = 0; i < blk.insts.size(); ++i) {
         ValueId v = blk.insts[i];
         const Inst& in = F.I(v);
+        for (; reload < reloads.size() && reloads[reload].first <= m_pos[v]; ++reload) {
+            ValueId r = reloads[reload].second;
+            ToGpr(Gpr(m_local.at(u64(r) << 32 | b).reg), m_loc[r]);
+        }
+        m_emitPos = m_pos[v];
         if (IsTerminator(in.op)) {
+            m_inInst = false;
             EmitTerminator(b, v, next);
             break;
         }
@@ -1733,9 +1859,14 @@ void Gen::EmitBlock(BlockId b, BlockId next) {
             if (F.I(t).op == Op::Branch && F.Operand(t, 0) == v)
                 m_skip = v;
         }
+        m_inInst = true;
         EmitInst(v);
+        m_inInst = false;
         if (!m_error.empty())
             return;
+        if (!m_local.empty())
+            if (auto it = m_local.find(u64(v) << 32 | b); it != m_local.end() && it->second.store)
+                FromGpr(m_loc[v], Gpr(it->second.reg));
     }
 }
 
@@ -1791,6 +1922,7 @@ bool Gen::Run(std::vector<u8>& out, CodeStats* stats) {
     Number();
     Liveness();
     Allocate();
+    LocalRegisters();
     Layout();
     Emit();
     if (!m_error.empty())
