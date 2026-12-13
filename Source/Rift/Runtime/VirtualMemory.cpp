@@ -41,7 +41,7 @@ void WrittenPages(u8* p, usize bytes, bool watched, std::vector<u8*>& out) {
     while (p < end) {
         ULONG_PTR count = Batch;
         DWORD granularity = 0;
-        if (GetWriteWatch(0, p, usize(end - p), pages, &count, &granularity) != 0) {
+        if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, p, usize(end - p), pages, &count, &granularity) != 0) {
             for (; p < end; p += PageSize)
                 out.push_back(p);
             return;

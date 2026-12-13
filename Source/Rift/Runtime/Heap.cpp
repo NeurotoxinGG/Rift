@@ -937,7 +937,6 @@ void Heap::Scavenge(bool promoteAll) {
     std::sort(m_rememberedNext.begin(), m_rememberedNext.end());
     m_rememberedNext.erase(std::unique(m_rememberedNext.begin(), m_rememberedNext.end()), m_rememberedNext.end());
     m_remembered.swap(m_rememberedNext);
-    VM::ResetWritten(m_base, usize(m_highWater) << RegionShift, m_watched);
     if (m_verify)
         Verify("young");
     if (m_trace)
@@ -1292,7 +1291,10 @@ void Heap::CollectFull() {
         r.pinned = false;
     m_oldTrigger = std::max(m_stress ? m_nursery * 4 : MinOldTrigger, m_oldUsed / 100 * m_growth);
     TrimFreeRegions(m_nursery + (usize(8) << RegionShift));
-    VM::ResetWritten(m_base, usize(m_highWater) << RegionShift, m_watched);
+    // Only old regions are watched; nursery pages stay marked written so rewriting them takes no write-watch fault.
+    for (u32 i = 0; i < m_highWater; ++i)
+        if (Kind k = m_regions[i].kind; k == Kind::Old || k == Kind::Large || k == Kind::LargeTail)
+            VM::ResetWritten(m_regions[i].base, RegionSize, m_watched);
     if (m_verify)
         Verify("full");
     if (m_trace || m_vm.Tracing())

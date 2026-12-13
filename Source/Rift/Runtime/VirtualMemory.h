@@ -14,6 +14,7 @@ bool Commit(u8* p, usize bytes);
 void Decommit(u8* p, usize bytes);
 
 // Appends the pages in [p, p + bytes) written since the last reset; everything when the range is not watched.
+// Pages written since the last reset, which this also does.
 void WrittenPages(u8* p, usize bytes, bool watched, std::vector<u8*>& out);
 void ResetWritten(u8* p, usize bytes, bool watched);
 
