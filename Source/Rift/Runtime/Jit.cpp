@@ -2187,8 +2187,12 @@ std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot,
             Opt::Optimize(*g, st);
         check("inlining versioned loops");
     }
-    if (Opt::LicmStats ls = Opt::OptimizeLoops(*g); ls.hoisted || ls.promoted)
+    if (Opt::LicmStats ls = Opt::OptimizeLoops(*g); ls.hoisted || ls.promoted) {
         Opt::Optimize(*g, st);
+        // Fields kept in registers leave diamonds that only compute values.
+        if (ls.promoted && Opt::IfConvert(*g).converted)
+            Opt::Optimize(*g, st);
+    }
     check("OptimizeLoops");
     if (Opt::ModuloInductions(*g))
         Opt::Optimize(*g, st);
