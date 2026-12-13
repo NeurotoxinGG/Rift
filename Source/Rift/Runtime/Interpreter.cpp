@@ -492,6 +492,8 @@ u64 Interpreter::Invoke(VmThread& t, JMethod* m, const u64* args, u32 argc) {
         JavaScope java(t);
         return e(&t, argc > 0 ? args[0] : 0, argc > 1 ? args[1] : 0, argc > 2 ? args[2] : 0, args + 3);
     }
+    if (u64 r; Natives::CallSpun(t, m, args, argc, r))
+        return r;
     MethodCode* code = Code(t, m);
     if (!code) {
         if (!t.exception)

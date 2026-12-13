@@ -170,8 +170,8 @@ JClass* Universe::ArrayOf(JClass* component) {
     return a;
 }
 
-JClass* Universe::DefineClass(std::vector<u8> bytes, std::string& error) {
-    const ClassFile* cf = m_classPath.Define(std::move(bytes), error);
+JClass* Universe::DefineClass(std::vector<u8> bytes, std::string& error, bool library) {
+    const ClassFile* cf = m_classPath.Define(std::move(bytes), error, library);
     if (!cf)
         return nullptr;
     usize errors = m_errors.size();

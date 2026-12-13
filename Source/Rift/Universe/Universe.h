@@ -120,7 +120,7 @@ public:
     JClass* Primitive(BasicType t) { return m_primitives[u32(t)]; }
     JClass* FromDescriptor(std::string_view desc);
     // Loads and links a compiler-generated class.
-    JClass* DefineClass(std::vector<u8> bytes, std::string& error);
+    JClass* DefineClass(std::vector<u8> bytes, std::string& error, bool library = false);
     // Lowers an invokedynamic site once; later calls return the cached target.
     JMethod* InvokeDynamicTarget(JClass* caller, u16 cpIndex, std::string& error);
     u32 NextSyntheticId() { return m_syntheticId++; }

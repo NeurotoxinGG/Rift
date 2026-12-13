@@ -69,6 +69,12 @@ package sun/text/resources/cldr/ext
 package sun/util/resources/ext
 package sun/text/resources/ext
 
+# Method handles run by interpreting lambda forms, whose names call the invoke package's methods by member name.
+if java/lang/invoke/LambdaForm
+named java/lang/invoke
+# Array element accessors are named by concatenation.
+statics java/lang/invoke/MethodHandleImpl$ArrayAccessor
+
 # Charsets by name: StandardCharsets prefixes the package to short names.
 if java/nio/charset/Charset
 package sun/nio/cs

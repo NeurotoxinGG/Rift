@@ -125,7 +125,7 @@ const u8* ClassPath::Store(std::vector<u8>& bytes) {
     return p;
 }
 
-const ClassFile* ClassPath::Define(std::vector<u8> bytes, std::string& error) {
+const ClassFile* ClassPath::Define(std::vector<u8> bytes, std::string& error, bool library) {
     const u8* stored = Store(bytes);
     ClassFileError err;
     const ClassFile* cf = m_parser.Parse({stored, bytes.size()}, err);
@@ -140,6 +140,8 @@ const ClassFile* ClassPath::Define(std::vector<u8> bytes, std::string& error) {
         return nullptr;
     }
     it->second = cf;
+    if (library)
+        m_libraryClasses.insert(cf->name.id);
     return cf;
 }
 

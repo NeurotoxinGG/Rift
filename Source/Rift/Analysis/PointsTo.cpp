@@ -1006,7 +1006,6 @@ bool NeverRuns(std::string_view owner, std::string_view name) {
            owner == "java/lang/invoke/InvokerBytecodeGenerator" ||
            owner == "jdk/internal/foreign/abi/BindingSpecializer" ||
            (owner == "java/lang/reflect/ProxyGenerator" && name == "<clinit>") ||
-           (owner == "java/lang/invoke/ClassSpecializer$Factory" && name == "generateConcreteSpeciesCodeFile") ||
            (owner == "java/lang/invoke/MethodHandleImpl$BindCaller" && name == "generateInvokerTemplate") ||
            (owner == "java/lang/invoke/InnerClassLambdaMetafactory" && name == "spinInnerClass") ||
            (owner == "java/lang/invoke/MethodHandles$Lookup" &&

@@ -20,6 +20,7 @@
 #include "Rift/Runtime/Jit.h"
 #include "Rift/Runtime/Vm.h"
 #include "Rift/Universe/ProxyGenerator.h"
+#include "Rift/Universe/SpeciesGenerator.h"
 #include "Rift/Universe/Universe.h"
 
 #include <algorithm>
@@ -204,7 +205,7 @@ int Build(const Args& args) {
     }
     pta.AddRuntimeRoots();
     pta.Run();
-    std::vector<std::pair<std::string, std::vector<u8>>> proxyFiles;
+    std::vector<std::pair<std::string, std::vector<u8>>> proxyFiles, speciesFiles;
     // Service providers are found by name: those of a service the program loaded become roots, from the
     // application's service files and from the class library's module descriptors, within the modules it uses.
     {
@@ -249,9 +250,9 @@ int Build(const Args& args) {
         std::vector<bool> applied(rules.size());
         std::set<std::vector<JClass*>> proxies;
         std::unordered_set<const JMethod*> proxyScanned;
-        std::unordered_set<const JClass*> annotationScanned, enumsRooted;
+        std::unordered_set<const JClass*> annotationScanned, enumsRooted, recordsRooted;
         std::unordered_set<std::string> accessModes;
-        std::unordered_set<const JMethod*> varHandleRooted;
+        std::unordered_set<const JMethod*> varHandleRooted, namedRooted;
         // A proxy class for each interface list the program can ask for; its methods are roots.
         auto addProxy = [&](std::vector<JClass*> interfaces) -> bool {
             if (interfaces.empty() || !proxies.insert(interfaces).second)
@@ -275,8 +276,32 @@ int Build(const Args& args) {
         for (const std::string& n : classNames)
             if (usize slash = n.rfind('/'); slash != std::string::npos)
                 classesIn[n.substr(0, slash)].push_back(n);
+        bool speciesDefined = false;
         for (bool more = !std::getenv("RIFT_NO_NAMED_ROOTS"); more;) {
             more = false;
+            // Bound method handles find their species classes by name; the build defines them, since the class
+            // library would spin them at run time.
+            if (!speciesDefined)
+                for (const auto& m : pta.Methods())
+                    if (symbols.Str(m->method->owner->name) == "java/lang/invoke/BoundMethodHandle") {
+                        speciesDefined = more = true;
+                        for (const std::string& types : PregeneratedSpecies()) {
+                            std::string name = SpeciesName(types);
+                            if (universe.Lookup(name))
+                                continue;
+                            std::string error;
+                            std::vector<u8> bytes = SpeciesBytes(types);
+                            JClass* c = universe.DefineClass(bytes, error, true);
+                            if (!c) {
+                                Diagnostics::Get().Warning("species class: " + error);
+                                continue;
+                            }
+                            speciesFiles.emplace_back(name + ".class", std::move(bytes));
+                            for (JMethod& sm : c->methods)
+                                pta.AddRoot(&sm);
+                        }
+                        break;
+                    }
             std::unordered_set<std::string> modules{"java.base", "jdk.management", "jdk.zipfs", "jdk.crypto.mscapi",
                                                     "jdk.crypto.ec"};
             std::vector<JClass*> loaded(universe.Classes().begin(), universe.Classes().end());
@@ -502,6 +527,70 @@ int Build(const Args& args) {
                         DottedNames(bytes, named), more = true;
                     if (std::getenv("RIFT_ROOT_TRACE"))
                         std::fprintf(stderr, "[root] strings %s\n", r.target.c_str());
+                    continue;
+                }
+                if (r.action == "named") {
+                    // Methods of the package that its reachable code names in a string constant, as the method
+                    // handle implementation names the members its lambda forms call. The pregenerated holders of
+                    // compiled forms are left out: forms are interpreted.
+                    applied[i] = false;
+                    // Only once reachable code invokes a method handle: much of the class library reaches the
+                    // package without ever running one.
+                    bool invoked = false;
+                    for (const auto& m : pta.Methods()) {
+                        if (!m->graph)
+                            continue;
+                        const HIR::Graph& G = *m->graph;
+                        for (u32 v = 0; v < G.ValueCount() && !invoked; ++v)
+                            if (G.V(v).op == HIR::Op::InvokeHandle &&
+                                symbols.Str(G.V(v).Ptr<JMethod>()->owner->name) == "java/lang/invoke/MethodHandle")
+                                invoked = true;
+                        if (invoked)
+                            break;
+                    }
+                    if (!invoked)
+                        continue;
+                    // And those the runtime calls while it runs handles.
+                    std::unordered_set<std::string_view> names{"fromMethodDescriptorString", "toMethodDescriptorString",
+                                                               "asType", "newWrongMethodTypeException",
+                                                               "transformHelper", "methodType"};
+                    for (const auto& m : pta.Methods()) {
+                        std::string_view owner = symbols.Str(m->method->owner->name);
+                        usize slash = owner.rfind('/');
+                        if (slash == std::string_view::npos || owner.substr(0, slash) != r.target ||
+                            !m->method->info || !m->method->info->code || !m->method->owner->file)
+                            continue;
+                        std::span<const u8> code(m->method->info->code->bytecode.data(),
+                                                 m->method->info->code->bytecode.size());
+                        const ConstantPool& pool = m->method->owner->file->pool;
+                        for (u32 pc = 0; pc < code.size();) {
+                            u8 op = code[pc];
+                            if (op == 0x12 || op == 0x13) {
+                                u16 index = op == 0x12 ? code[pc + 1] : u16(code[pc + 1] << 8 | code[pc + 2]);
+                                if (Symbol s = pool.String(index); s.id)
+                                    names.insert(symbols.Str(s));
+                            }
+                            u32 len = InstructionLength(code.data(), pc, u32(code.size()));
+                            if (!len)
+                                break;
+                            pc += len;
+                        }
+                    }
+                    for (const std::string& n : classesIn[r.target]) {
+                        // VarHandle classes are rooted by access mode elsewhere; their mode names would match here.
+                        if (n.ends_with("$Holder") || n.starts_with(r.target + "/VarHandle"))
+                            continue;
+                        JClass* c = universe.Lookup(n);
+                        if (!c)
+                            continue;
+                        for (JMethod& m : c->methods)
+                            if (m.info && m.info->code && names.contains(symbols.Str(m.name)) &&
+                                namedRooted.insert(&m).second) {
+                                if (std::getenv("RIFT_ROOT_TRACE"))
+                                    std::fprintf(stderr, "[root] named %s.%s\n", n.c_str(), symbols.Str(m.name).data());
+                                pta.AddRoot(&m), more = true;
+                            }
+                    }
                     continue;
                 }
                 std::vector<std::string> targets;
@@ -962,6 +1051,8 @@ int Build(const Args& args) {
                 }
             }
             for (auto& [file, bytes] : libraryClasses)
+                freezer.Add(std::move(bytes), true);
+            for (auto& [file, bytes] : speciesFiles)
                 freezer.Add(std::move(bytes), true);
             std::vector<u8> classTable = freezer.Finish();
             if (std::getenv("RIFT_IMAGE_STATS"))

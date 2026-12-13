@@ -59,8 +59,10 @@ u64 FindBootstrapClass(VmThread& t, const u64* a) {
     std::replace(name.begin(), name.end(), '.', '/');
     Symbol s = vm.Sym().Intern(name);
     JClass* c = vm.U().Lookup(s);
-    if (!c || !vm.GetClassPath().IsLibraryClass(s))
+    if (!c || !vm.GetClassPath().IsLibraryClass(s)) {
+        vm.Trace(std::format("no bootstrap class {}", name));
         return 0;
+    }
     return Ret(vm.Mirror(t, vm.Class(c)));
 }
 
@@ -240,6 +242,8 @@ u64 Natives::InvokeHandle(VmThread& t, JMethod* m, Symbol callDesc, const u64* a
     SymbolTable& sym = m_vm.Sym();
     Object* handle = reinterpret_cast<Object*>(args[0]);
     std::string_view owner = sym.Str(m->owner->name);
+    if (owner == "java/lang/invoke/MethodHandle")
+        return InvokeMethodHandle(t, sym.Str(m->name), callDesc, args, argc);
     if (owner != "java/lang/invoke/VarHandle") {
         m_vm.Throw(t, "java/lang/UnsupportedOperationException",
                    std::format("{}.{}{} is not supported", owner, sym.Str(m->name), sym.Str(callDesc)));

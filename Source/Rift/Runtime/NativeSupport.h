@@ -17,6 +17,9 @@ std::string Utf16ToUtf8(std::u16string_view s);
 
 inline Vm& V(VmThread& t) { return *t.vm; }
 
+// A call of a signature polymorphic MethodHandle method: invokeExact, invoke, invokeBasic or a linkTo* entry.
+u64 InvokeMethodHandle(VmThread& t, std::string_view name, Symbol callDesc, const u64* args, u32 argc);
+
 // Cached offset of an instance or static field by class and name.
 inline u32 Off(VmThread& t, std::string_view cls, std::string_view field) {
     static std::unordered_map<std::string, u32> cache;

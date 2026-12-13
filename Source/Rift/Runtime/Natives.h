@@ -27,6 +27,9 @@ public:
     // Natives without a Rift implementation: JNI libraries loaded by the program.
     u64 CallUnbound(VmThread& t, JMethod* m, const u64* args, u32 argc);
     u64 InvokeHandle(VmThread& t, JMethod* m, Symbol callDesc, const u64* args, u32 argc);
+    // Methods of classes the class library spins at run time that Rift runs itself, such as bound method handle
+    // species: false when m is not one.
+    static bool CallSpun(VmThread& t, JMethod* m, const u64* args, u32 argc, u64& result);
     u64 ResolveConstant(VmThread& t, JMethod* m, HIR::Op op, u64 aux);
     Object* NewMultiArray(VmThread& t, RClass* c, std::span<const i32> dims);
 
