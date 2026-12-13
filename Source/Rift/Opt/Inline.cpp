@@ -122,6 +122,33 @@ private:
     }
     std::unordered_set<ValueId> m_profiled;
 
+    // Blocks every path from which ends in a throw.
+    std::vector<u8> ColdBlocks(const std::vector<BlockId>& rpo) const {
+        std::vector<u8> cold(G.BlockCount(), 0);
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (usize i = rpo.size(); i-- > 0;) {
+                BlockId b = rpo[i];
+                if (cold[b])
+                    continue;
+                ValueId term = G.Terminator(b);
+                if (term == NoIndex)
+                    continue;
+                bool c = G.V(term).op == Op::Throw;
+                if (!c && G.V(term).op != Op::Return && !G.B(b).succs.empty()) {
+                    c = true;
+                    for (const Edge& e : G.B(b).succs)
+                        c &= cold[e.target] != 0;
+                }
+                if (c) {
+                    cold[b] = 1;
+                    changed = true;
+                }
+            }
+        }
+        return cold;
+    }
+
     void Trace(JMethod* m, const char* why, u32 size) const {
         static const bool on = std::getenv("RIFT_INLINE_TRACE") != nullptr;
         if (!on)
@@ -465,24 +492,37 @@ InlineStats Inliner::Run() {
     for (u32 round = 0; round < O.rounds + ExtraLeafRounds; ++round) {
         m_round = round;
         std::vector<ValueId> sites;
-        for (BlockId b : G.ReversePostOrder())
+        std::vector<BlockId> rpo = G.ReversePostOrder();
+        for (BlockId b : rpo)
             G.ForEachValue(b, [&](ValueId v) {
                 if (IsInvoke(G.V(v).op) && !InTryBlock(v))
                     sites.push_back(v);
             });
+        std::vector<u8> cold = ColdBlocks(rpo);
+        // Calls on the way to a throw, such as building its message, stay calls unless the profile saw them run.
+        auto freq = [&](ValueId v) -> i64 {
+            if (!O.frequency)
+                return -1;
+            auto it = m_origin.find(v);
+            auto [method, bci] = it != m_origin.end() ? it->second : std::pair{G.Method(), G.V(v).bci};
+            return O.frequency(method, bci);
+        };
+        std::erase_if(sites, [&](ValueId v) {
+            if (!cold[G.V(v).block])
+                return false;
+            i64 f = freq(v);
+            m_frequency[v] = f;
+            if (f > 0)
+                return false;
+            Trace(G.V(v).Ptr<JMethod>(), "throw path", 0);
+            return true;
+        });
         if (O.frequency) {
             std::vector<std::pair<i64, ValueId>> ranked;
             for (ValueId v : sites) {
-                auto it = m_origin.find(v);
-                auto [method, bci] = it != m_origin.end() ? it->second : std::pair{G.Method(), G.V(v).bci};
-                // A call that never ran while profiled may just not have been reached yet, so it goes last rather
-                // than nowhere; only calls on the way to a throw stay out.
-                i64 f = O.frequency(method, bci);
-                ValueId term = G.Terminator(G.V(v).block);
-                if (f == 0 && term != NoIndex && G.V(term).op == Op::Throw)
-                    Trace(G.V(v).Ptr<JMethod>(), "throw path", 0);
-                else
-                    ranked.push_back({f < 0 ? 1 : f, v});
+                // A call that never ran while profiled may just not have been reached yet, so it goes last.
+                i64 f = freq(v);
+                ranked.push_back({f < 0 ? 1 : f, v});
                 m_frequency[v] = f;
             }
             std::stable_sort(ranked.begin(), ranked.end(), [](auto& a, auto& b) { return a.first > b.first; });
