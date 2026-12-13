@@ -958,9 +958,10 @@ bool Lowering::LowerValue(H::ValueId v) {
     case H::Op::ConstMethodType:
     case H::Op::ConstMethodHandle:
         SetSite(x.bci);
-        Unrelocatable("method handle constant");
+        // A method type names its descriptor by symbol; a handle by its constant pool index.
         r = Call(Fn(&HResolveConstant), Ty::I64,
-                 {m_thread, KMethod(G.Method()), K(i64(x.op)), K(i64(x.aux))});
+                 {m_thread, KMethod(G.Method()), K(i64(x.op)),
+                  x.op == H::Op::ConstMethodType ? KId(i64(x.aux), "symid:" + Str(Symbol{u32(x.aux)})) : K(i64(x.aux))});
         CheckException();
         break;
     case H::Op::ExceptionObject:
@@ -1563,9 +1564,9 @@ bool Lowering::LowerValue(H::ValueId v) {
             m_cur = join;
         } else if (x.op == H::Op::InvokeHandle) {
             Symbol desc = CallSiteDescriptor(G.Method(), x.bci);
-            Unrelocatable("method handle call");
             MV area = StoreArgs(v, 0);
-            res = Call(Fn(&HInvokeHandle), Ty::I64, {m_thread, K(Ptr(m)), K(desc.id), area, n});
+            res = Call(Fn(&HInvokeHandle), Ty::I64,
+                       {m_thread, KMethod(m), KId(desc.id, "symid:" + Str(desc)), area, n});
         } else if (Opt::Kernel kernel; x.op == H::Op::InvokeStatic && Opt::FindKernel(m_vm.U(), m, kernel)) {
             std::vector<MV> args;
             for (u32 i = 0; i < G.OperandCount(v); ++i)
@@ -2525,6 +2526,8 @@ bool Jit::CompileForImage(VmThread& t, JMethod* m, ImageMethod& out, std::string
     out.key = f.name;
     out.symbols = std::move(f.symbols);
     out.relocs = std::move(stats.relocs);
+    out.literalBase = stats.literalBase;
+    out.literalUses = std::move(stats.literalUses);
     for (const Insn& in : frameCode.insns)
         out.siteBcis.push_back(in.bci);
     out.checks = lower.Checks();
@@ -2625,6 +2628,55 @@ bool Jit::Resolve(VmThread& t, std::string_view sym, MethodCode* frame, u64& out
     return fail();
 }
 
+void Jit::AddLinked(LinkedImage image, const u8* text, u64* table) {
+    m_linked = image;
+    m_linkedText = text;
+    m_linkedTable = table;
+    m_slotFilled.assign(m_linked.slotNames.size(), 0);
+    m_imageIndex.clear();
+    m_imageIndex.reserve(m_linked.methods.size());
+    for (u32 i = 0; i < m_linked.methods.size(); ++i)
+        m_imageIndex.emplace(m_linked.Str(m_linked.methods[i].key), i);
+    m_imageTrace = std::getenv("RIFT_IMAGE_TRACE") != nullptr;
+}
+
+bool Jit::InstallLinked(VmThread& t, u32 index, std::string& err) {
+    const LinkedMethod& lm = m_linked.methods[index];
+    std::string_view key = m_linked.Str(lm.key);
+    JMethod* m = FindMethod(key);
+    if (!m || m->id >= TableSize) {
+        err = std::format("method not found: {}", key);
+        return false;
+    }
+    for (u32 i = 0; i < lm.checkCount; ++i) {
+        const LinkedCheck& c = m_linked.checks[m_linked.checkRefs[lm.checks + i]];
+        if (!CheckFact(m_linked.Str(c.name), c.value, key, err))
+            return false;
+    }
+    // The frame names the image's own site table.
+    auto* frame = new MethodCode();
+    frame->method = m;
+    frame->siteCount = lm.siteCount;
+    frame->siteBcis = m_linked.sites.data() + lm.sites;
+    for (u32 i = 0; i < lm.slotCount; ++i) {
+        u32 slot = m_linked.slotRefs[lm.slots + i];
+        if (m_slotFilled[slot])
+            continue;
+        std::string_view name = m_linked.Str(m_linked.slotNames[slot]);
+        u64 value = 0;
+        if (!Resolve(t, name, frame, value, err)) {
+            delete frame;
+            t.exception = nullptr;
+            return false;
+        }
+        m_linkedTable[slot] = value;
+        m_slotFilled[slot] = !name.starts_with("self:");
+    }
+    SetEntry(m, reinterpret_cast<JitEntry>(const_cast<u8*>(m_linkedText + lm.code)));
+    ++m_compiled;
+    return true;
+}
+
 void Jit::AddImage(Image image, std::vector<u8> bytes) {
     m_image = std::move(image);
     m_imageBytes = std::move(bytes);
@@ -2655,13 +2707,48 @@ JitEntry Jit::FromImage(VmThread& t, JMethod* m) {
     std::string err;
     Object* pending = t.exception;
     t.exception = nullptr;
-    ImageMethod im;
-    if (!m_image.LoadMethod(it->second, im))
-        err = "corrupt image method";
-    if ((err.empty() ? !Install(t, im, err) : true) && m_imageTrace)
+    bool ok;
+    if (m_linkedText) {
+        ok = InstallLinked(t, it->second, err);
+    } else {
+        ImageMethod im;
+        ok = m_image.LoadMethod(it->second, im) ? Install(t, im, err) : (err = "corrupt image method", false);
+    }
+    if (!ok && m_imageTrace)
         std::fprintf(stderr, "[image] %s\n", err.c_str());
     t.exception = pending;
     return m_table[m->id];
+}
+
+bool Jit::CheckFact(std::string_view k, u64 value, std::string_view method, std::string& err) {
+    u64 actual = 0;
+    if (k == "cpu") {
+        if ((value & ~CpuMask(R6::HostCpu())) != 0) {
+            err = "image needs CPU features this machine lacks";
+            return false;
+        }
+        return true;
+    }
+    if (k.starts_with("offset:")) {
+        JField* f = FindField(k.substr(7));
+        actual = f ? m_vm.FieldOffset(f) : ~0ull;
+    } else if (k.starts_with("size:")) {
+        RClass* c = m_vm.Class(k.substr(5));
+        actual = c ? c->instanceSize : ~0ull;
+    } else if (k.starts_with("depth:")) {
+        RClass* c = m_vm.Class(k.substr(6));
+        actual = c ? c->depth : ~0ull;
+    } else if (k.starts_with("vslot:") || k.starts_with("islot:")) {
+        JMethod* target = FindMethod(k.substr(6));
+        if (target)
+            m_vm.Class(target->owner);
+        actual = !target ? ~0ull : k[0] == 'v' ? m_vm.VSlot(target) : m_vm.ISlot(target);
+    }
+    if (actual != value) {
+        err = std::format("{}: layout changed for {}", method, k);
+        return false;
+    }
+    return true;
 }
 
 bool Jit::Install(VmThread& t, const ImageMethod& im, std::string& err) {
@@ -2670,36 +2757,9 @@ bool Jit::Install(VmThread& t, const ImageMethod& im, std::string& err) {
         err = "method not found: " + im.key;
         return false;
     }
-    for (auto& [key, value] : im.checks) {
-        u64 actual = 0;
-        std::string_view k = key;
-        if (k == "cpu") {
-            if ((value & ~CpuMask(R6::HostCpu())) != 0) {
-                err = "image needs CPU features this machine lacks";
-                return false;
-            }
-            continue;
-        }
-        if (k.starts_with("offset:")) {
-            JField* f = FindField(k.substr(7));
-            actual = f ? m_vm.FieldOffset(f) : ~0ull;
-        } else if (k.starts_with("size:")) {
-            RClass* c = m_vm.Class(k.substr(5));
-            actual = c ? c->instanceSize : ~0ull;
-        } else if (k.starts_with("depth:")) {
-            RClass* c = m_vm.Class(k.substr(6));
-            actual = c ? c->depth : ~0ull;
-        } else if (k.starts_with("vslot:") || k.starts_with("islot:")) {
-            JMethod* target = FindMethod(k.substr(6));
-            if (target)
-                m_vm.Class(target->owner);
-            actual = !target ? ~0ull : k[0] == 'v' ? m_vm.VSlot(target) : m_vm.ISlot(target);
-        }
-        if (actual != value) {
-            err = std::format("{}: layout changed for {}", im.key, key);
+    for (auto& [key, value] : im.checks)
+        if (!CheckFact(key, value, im.key, err))
             return false;
-        }
-    }
     auto* frame = new MethodCode();
     frame->method = m;
     for (u32 bci : im.siteBcis) {

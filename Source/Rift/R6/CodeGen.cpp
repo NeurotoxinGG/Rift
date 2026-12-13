@@ -169,6 +169,8 @@ private:
     // displacement to its entry.
     std::vector<std::pair<i64, u32>> m_literals;
     std::vector<std::pair<u32, u32>> m_literalUses;
+    u32 m_literalBase = 0;
+    std::vector<std::pair<u32, u32>> m_callSites;
     void CallLiteral(i64 target, u32 sym) {
         u32 index = 0;
         while (index < m_literals.size() && m_literals[index] != std::pair{target, sym})
@@ -1571,6 +1573,8 @@ void Gen::EmitInst(ValueId v) {
         } else {
             CallLiteral(in.imm, in.sym);
         }
+        if (in.bci != None)
+            m_callSites.push_back({u32(A.Code().size()), in.bci});
         if (in.ty != Ty::Void)
             FromGpr(L(v), Gpr::Rax);
         for (auto [r, off] : saved)
@@ -1930,7 +1934,7 @@ void Gen::Emit() {
     std::vector<u8>& code = A.Code();
     while (code.size() % 8)
         code.push_back(0xcc);
-    u32 base = u32(code.size());
+    u32 base = m_literalBase = u32(code.size());
     for (auto [value, sym] : m_literals) {
         if (sym != None)
             m_relocs.push_back({u32(code.size()), sym});
@@ -1958,6 +1962,9 @@ bool Gen::Run(std::vector<u8>& out, CodeStats* stats) {
         stats->spills = m_spillSlots;
         stats->frameSize = m_frame;
         stats->relocs = std::move(m_relocs);
+        stats->literalBase = m_literals.empty() ? 0 : m_literalBase;
+        stats->literalUses = std::move(m_literalUses);
+        stats->callSites = std::move(m_callSites);
     }
     return true;
 }

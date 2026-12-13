@@ -4,7 +4,12 @@
 
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
+
+namespace Rift::Link {
+class Linker;
+}
 
 namespace Rift::Driver {
 
@@ -28,8 +33,13 @@ struct Bundle {
 std::vector<u8> JarOfDirectory(const std::string& dir);
 // Writes a copy of the running executable with payload as an added .rift section.
 bool WriteExecutable(const std::string& path, std::span<const u8> payload, std::string& error);
+// Writes the runtime with the linker's code and address table as sections of their own, and payload.
+bool WriteLinkedExecutable(const std::string& path, Link::Linker& linker, std::span<const u8> payload,
+                           std::string& error);
 // The .rift section of the running executable, or empty.
 std::span<const u8> EmbeddedPayload();
+// A section of the running executable, by name.
+std::span<const u8> EmbeddedSection(std::string_view name);
 // Runs the bundled program with the command line's arguments.
 int RunBundle(std::span<const u8> payload, int argc, char** argv);
 

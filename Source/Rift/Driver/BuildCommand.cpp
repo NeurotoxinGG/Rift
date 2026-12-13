@@ -7,6 +7,7 @@
 #include "Rift/ClassFile/ClassPath.h"
 #include "Rift/Driver/Bundle.h"
 #include "Rift/Driver/ClassPathOptions.h"
+#include "Rift/Link/Linker.h"
 #include "Rift/Runtime/Image.h"
 #include "Rift/Runtime/Interpreter.h"
 #include "Rift/Runtime/Jit.h"
@@ -111,8 +112,12 @@ int Build(const Args& args) {
         }
         task->Finish(std::format("{} compiled, {} left to the interpreter", image.methods.size(), failed));
         progress.Stop();
-        std::vector<u8> bytes = image.Serialize();
-        if (output.ends_with(".exe")) {
+        std::vector<u8> bytes;
+        usize compiledCount = image.methods.size();
+        bool exe = output.ends_with(".exe");
+        if (!exe || std::getenv("RIFT_IMAGE_STATS"))
+            bytes = image.Serialize();
+        if (exe) {
             Bundle b;
             b.mainClass = mainName;
             b.defines.assign(args.List("define").begin(), args.List("define").end());
@@ -128,10 +133,20 @@ int Build(const Args& args) {
                 }
                 b.jars.push_back({std::filesystem::path(e).filename().string(), std::move(data)});
             }
-            b.image = std::move(bytes);
-            bytes = b.Serialize();
+            Link::Linker linker;
             std::string why;
-            if (!WriteExecutable(output, bytes, why)) {
+            if (!linker.Layout(image, why)) {
+                Diagnostics::Get().Error(why);
+                return 1;
+            }
+            if (std::getenv("RIFT_IMAGE_STATS"))
+                std::fprintf(stderr, "linked: text %.1f MiB, %u table slots, metadata %.1f MiB\n",
+                             linker.text.size() / 1048576.0, linker.slotCount, linker.metadata.size() / 1048576.0);
+            compiledCount = image.methods.size();
+            image.methods.clear();
+            b.image = std::move(linker.metadata);
+            bytes = b.Serialize();
+            if (!WriteLinkedExecutable(output, linker, bytes, why)) {
                 Diagnostics::Get().Error(why);
                 return 1;
             }
@@ -144,7 +159,9 @@ int Build(const Args& args) {
             }
         }
         double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-        std::printf("%s: %zu methods, %zu KiB in %.1f s\n", output.c_str(), image.methods.size(), bytes.size() / 1024,
+        std::error_code sizeError;
+        usize written = usize(std::filesystem::file_size(output, sizeError));
+        std::printf("%s: %zu methods, %zu KiB in %.1f s\n", output.c_str(), compiledCount, written / 1024,
                     secs);
         return 0;
     });

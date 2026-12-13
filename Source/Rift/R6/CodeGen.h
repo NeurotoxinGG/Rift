@@ -17,6 +17,11 @@ struct CodeStats {
     u32 spills = 0;
     u32 frameSize = 0;
     std::vector<Reloc> relocs;
+    // The 8-byte literals after the code start at literalBase; each use is a disp32 ending its instruction.
+    u32 literalBase = 0;
+    std::vector<std::pair<u32, u32>> literalUses; // disp32 offset, literal index
+    // Calls whose MIR instruction names a site (in its bci field): return address offset, site.
+    std::vector<std::pair<u32, u32>> callSites;
 };
 
 // Compiles a MIR function to x64 code with the entry signature u64(void* thread, const u64* args) under the

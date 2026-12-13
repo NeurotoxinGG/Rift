@@ -4,6 +4,9 @@
 #include "Rift/Cli/Diagnostics.h"
 #include "Rift/ClassFile/ClassPath.h"
 #include "Rift/Driver/ClassPathOptions.h"
+#include "Rift/Link/Linker.h"
+#include "Rift/Link/PeImage.h"
+#include "Rift/Runtime/LinkedImage.h"
 #include "Rift/Runtime/Image.h"
 #include "Rift/Runtime/Interpreter.h"
 #include "Rift/Runtime/Jit.h"
@@ -255,7 +258,41 @@ bool WriteExecutable(const std::string& path, std::span<const u8> payload, std::
 #endif
 }
 
-std::span<const u8> EmbeddedPayload() {
+bool WriteLinkedExecutable(const std::string& path, Link::Linker& linker, std::span<const u8> payload,
+                           std::string& error) {
+#ifdef _WIN32
+    wchar_t self[MAX_PATH];
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    std::ifstream in(self, std::ios::binary);
+    std::vector<u8> exe((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    Link::PeImage pe;
+    if (!pe.Load(exe, error))
+        return false;
+    std::vector<Link::PeSection> sections(3);
+    sections[0].name = ".rtext";
+    sections[0].kind = Link::PeSection::Code;
+    sections[0].bytes = std::move(linker.text);
+    sections[1].name = ".rgot";
+    sections[1].kind = Link::PeSection::ReadWrite;
+    sections[1].zeroTail = linker.slotCount * 8;
+    sections[2].name = ".rift";
+    sections[2].bytes.assign(payload.begin(), payload.end());
+    if (!pe.Plan(sections, error))
+        return false;
+    linker.text = std::move(sections[0].bytes);
+    linker.Patch(sections[0].rva, sections[1].rva);
+    sections[0].bytes = std::move(linker.text);
+    return pe.Write(path, sections, error);
+#else
+    (void)path, (void)linker, (void)payload;
+    error = "executables are only written on Windows";
+    return false;
+#endif
+}
+
+std::span<const u8> EmbeddedPayload() { return EmbeddedSection(".rift"); }
+
+std::span<const u8> EmbeddedSection(std::string_view name) {
 #ifdef _WIN32
     auto* base = reinterpret_cast<const u8*>(GetModuleHandleW(nullptr));
     u32 pe = *reinterpret_cast<const u32*>(base + 0x3c);
@@ -265,7 +302,9 @@ std::span<const u8> EmbeddedPayload() {
     const u8* table = fileHeader + 20 + optSize;
     for (u16 i = 0; i < sections; ++i) {
         const u8* h = table + usize(i) * 40;
-        if (std::memcmp(h, ".rift\0\0\0", 8) == 0)
+        char want[8] = {};
+        std::memcpy(want, name.data(), std::min<usize>(name.size(), 8));
+        if (std::memcmp(h, want, 8) == 0)
             return {base + *reinterpret_cast<const u32*>(h + 12), *reinterpret_cast<const u32*>(h + 8)};
     }
 #endif
@@ -335,6 +374,19 @@ int RunBundle(std::span<const u8> payload, int argc, char** argv) {
         std::string why;
         if (imageBytes.empty())
             return true;
+        if (Runtime::LinkedImage::Is(imageBytes)) {
+            Runtime::LinkedImage linked;
+            std::span<const u8> text = EmbeddedSection(".rtext"), table = EmbeddedSection(".rgot");
+            if (!linked.Parse(imageBytes, why) || text.empty() || table.empty()) {
+                std::fprintf(stderr, "image: %s\n", why.empty() ? "missing sections" : why.c_str());
+                return false;
+            }
+            vm.Interp().GetJit().AddLinked(linked, text.data(),
+                                           reinterpret_cast<u64*>(const_cast<u8*>(table.data())));
+            BootMark("image");
+            (void)t;
+            return true;
+        }
         if (!image.Deserialize(imageBytes, why)) {
             std::fprintf(stderr, "image: %s\n", why.c_str());
             return false;

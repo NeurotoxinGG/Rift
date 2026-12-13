@@ -3,6 +3,7 @@
 #include "Rift/HIR/GraphBuilder.h"
 #include "Rift/R6/CodeHeap.h"
 #include "Rift/Runtime/Image.h"
+#include "Rift/Runtime/LinkedImage.h"
 #include "Rift/Runtime/Interpreter.h"
 #include "Rift/Runtime/Vm.h"
 
@@ -69,11 +70,15 @@ public:
     // Ahead-of-time compilation: code with relocations instead of addresses, and installing it in a later run.
     bool CompileForImage(VmThread& t, JMethod* m, ImageMethod& out, std::string& err);
     bool Install(VmThread& t, const ImageMethod& im, std::string& err);
+    bool InstallLinked(VmThread& t, u32 index, std::string& err);
+    bool CheckFact(std::string_view key, u64 value, std::string_view method, std::string& err);
     // Keeps an image whose methods are installed when first called. bytes holds what the methods' code views point
     // into, unless that outlives the VM already.
     void AddImage(Image image, std::vector<u8> bytes = {});
     // The entry of m from the image, installing it on the first call; nullptr when the image lacks it.
     JitEntry FromImage(VmThread& t, JMethod* m);
+    // Code linked into the executable: runs in place, reading addresses from table.
+    void AddLinked(LinkedImage image, const u8* text, u64* table);
     u32 Compiled() const { return m_compiled; }
 
 private:
@@ -106,6 +111,10 @@ private:
     std::unordered_map<std::string_view, u32> m_imageIndex;
     std::vector<u8> m_imageTried; // by method id
     bool m_imageTrace = false;
+    LinkedImage m_linked;
+    const u8* m_linkedText = nullptr;
+    u64* m_linkedTable = nullptr;
+    std::vector<u8> m_slotFilled;
     FILE* m_record = nullptr; // RIFT_RECORD: methods run without image code, for a later build's --methods
 };
 

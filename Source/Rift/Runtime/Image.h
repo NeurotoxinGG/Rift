@@ -19,6 +19,8 @@ struct ImageMethod {
     std::vector<R6::Reloc> relocs;
     std::vector<u32> siteBcis;                       // bytecode index of each call site the frame pc names
     std::vector<std::pair<std::string, u64>> checks; // layout facts the code relies on
+    u32 literalBase = 0;                             // when built: see R6::CodeStats
+    std::vector<std::pair<u32, u32>> literalUses;
 
     std::span<const u8> Code() const { return view.empty() ? std::span<const u8>(code) : view; }
 };

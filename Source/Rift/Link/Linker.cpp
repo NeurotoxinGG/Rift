@@ -1,0 +1,139 @@
+#include "Rift/Link/Linker.h"
+
+#include <format>
+#include <cstring>
+#include <unordered_map>
+
+namespace Rift::Link {
+
+using namespace Runtime;
+
+namespace {
+
+struct PairHash {
+    usize operator()(const std::pair<u32, u64>& p) const { return std::hash<u64>()(p.second * 0x9e3779b97f4a7c15ull ^ p.first); }
+};
+
+template <typename T> void Append(std::vector<u8>& out, const std::vector<T>& v) {
+    out.resize((out.size() + 7) & ~usize(7), 0);
+    usize at = out.size();
+    out.resize(at + v.size() * sizeof(T));
+    if (!v.empty())
+        std::memcpy(out.data() + at, v.data(), v.size() * sizeof(T));
+}
+
+} // namespace
+
+bool Linker::Layout(const Image& image, std::string& err) {
+    std::vector<char> strings;
+    std::unordered_map<std::string, u32> stringIndex;
+    auto str = [&](std::string_view s) {
+        auto [it, fresh] = stringIndex.emplace(std::string(s), u32(strings.size()));
+        if (fresh) {
+            strings.insert(strings.end(), s.begin(), s.end());
+            strings.push_back(0);
+        }
+        return it->second;
+    };
+    std::unordered_map<std::string, u32> slotIndex;
+    std::vector<u32> slotNames;
+    std::unordered_map<std::pair<u32, u64>, u32, PairHash> checkIndex;
+    std::vector<LinkedCheck> checks;
+    std::vector<LinkedMethod> methods;
+    std::vector<u32> slotRefs, sites, checkRefs;
+    methods.reserve(image.methods.size());
+    for (const ImageMethod& im : image.methods) {
+        LinkedMethod lm{};
+        lm.key = str(im.key);
+        text.resize((text.size() + 15) & ~usize(15), 0xcc);
+        lm.code = u32(text.size());
+        std::span<const u8> code = im.Code();
+        // Slots for the method's symbols: shared by name, except a method's own entities.
+        lm.slots = u32(slotRefs.size());
+        lm.slotCount = u32(im.symbols.size());
+        for (const std::string& sym : im.symbols) {
+            u32 slot;
+            if (sym.starts_with("self:")) {
+                slot = u32(slotNames.size());
+                slotNames.push_back(str(sym));
+            } else if (auto it = slotIndex.find(sym); it != slotIndex.end()) {
+                slot = it->second;
+            } else {
+                slot = u32(slotNames.size());
+                slotNames.push_back(str(sym));
+                slotIndex.emplace(sym, slot);
+            }
+            slotRefs.push_back(slot);
+        }
+        u32 base = lm.code;
+        u32 literals = im.literalBase;
+        std::vector<i32> literalSlot;
+        if (literals)
+            literalSlot.assign((code.size() - literals) / 8, -1);
+        std::vector<u8> out(code.begin(), code.end());
+        for (const R6::Reloc& r : im.relocs) {
+            u32 slot = slotRefs[lm.slots + r.sym];
+            if (literals && r.offset >= literals) {
+                literalSlot[(r.offset - literals) / 8] = i32(slot);
+                continue;
+            }
+            u32 o = r.offset;
+            if (o < 2 || (out[o - 2] & 0xfe) != 0x48 || out[o - 1] < 0xb8 || out[o - 1] > 0xbf) {
+                err = std::format("{}: relocation at {} is not a 64-bit move", im.key, o);
+                return false;
+            }
+            u32 reg = u32(out[o - 1] - 0xb8) | u32(out[o - 2] & 1) << 3;
+            out[o - 2] = u8(0x48 | (reg >> 3) << 2);
+            out[o - 1] = 0x8b;
+            out[o] = u8(0x05 | (reg & 7) << 3);
+            out[o + 5] = 0x0f;
+            out[o + 6] = 0x1f;
+            out[o + 7] = 0x00;
+            m_fixups.push_back({base + o + 1, slot});
+        }
+        bool allRelocated = true;
+        for (i32 s : literalSlot)
+            allRelocated &= s >= 0;
+        for (auto [at, index] : im.literalUses)
+            if (literalSlot[index] >= 0)
+                m_fixups.push_back({base + at, u32(literalSlot[index])});
+        if (literals && allRelocated)
+            out.resize(literals);
+        text.insert(text.end(), out.begin(), out.end());
+        lm.sites = u32(sites.size());
+        lm.siteCount = u32(im.siteBcis.size());
+        sites.insert(sites.end(), im.siteBcis.begin(), im.siteBcis.end());
+        lm.checks = u32(checkRefs.size());
+        lm.checkCount = u32(im.checks.size());
+        for (auto& [name, value] : im.checks) {
+            std::pair<u32, u64> key{str(name), value};
+            auto [it, fresh] = checkIndex.emplace(key, u32(checks.size()));
+            if (fresh)
+                checks.push_back({key.first, 0, value});
+            checkRefs.push_back(it->second);
+        }
+        methods.push_back(lm);
+    }
+    slotCount = u32(slotNames.size());
+    LinkedHeader h{LinkedMagic, LinkedVersion, u32(methods.size()), slotCount, u32(slotRefs.size()), u32(sites.size()),
+                   u32(checks.size()), u32(checkRefs.size()), u32(strings.size()), 0};
+    metadata.resize(sizeof h);
+    std::memcpy(metadata.data(), &h, sizeof h);
+    Append(metadata, methods);
+    Append(metadata, slotNames);
+    Append(metadata, slotRefs);
+    Append(metadata, sites);
+    Append(metadata, checks);
+    Append(metadata, checkRefs);
+    Append(metadata, strings);
+    return true;
+}
+
+void Linker::Patch(u32 textRva, u32 tableRva) {
+    for (const Fixup& f : m_fixups) {
+        i32 disp = i32(i64(tableRva) + i64(f.slot) * 8 - (i64(textRva) + f.at + 4));
+        std::memcpy(text.data() + f.at, &disp, 4);
+    }
+}
+
+} // namespace Rift::Link
