@@ -270,6 +270,7 @@ std::unique_ptr<Graph> Inliner::Callee(JMethod* m, bool hot) {
 BlockId Inliner::SplitAfter(ValueId v) {
     BlockId b = G.V(v).block;
     BlockId post = G.NewBlock();
+    G.B(post).speculated = G.B(b).speculated;
     Block& from = G.B(b);
     Block& to = G.B(post);
     ValueId first = G.V(v).next;
@@ -316,6 +317,7 @@ void Inliner::InlineAt(ValueId invoke, Graph& C) {
         bmap[cb] = nb;
         G.B(nb).bci = inv.bci;
         G.B(nb).exceptional = C.B(cb).exceptional;
+        G.B(nb).speculated = G.B(inv.block).speculated;
         for (ValueId p : C.B(cb).params) {
             vmap[p] = G.AddParam(nb, C.V(p).type);
             G.StampOf(vmap[p]) = C.StampOf(p);
@@ -509,7 +511,7 @@ InlineStats Inliner::Run() {
         std::vector<BlockId> rpo = G.ReversePostOrder();
         for (BlockId b : rpo)
             G.ForEachValue(b, [&](ValueId v) {
-                if (IsInvoke(G.V(v).op) && !InTryBlock(v) && !m_unprofiled.count(v))
+                if (IsInvoke(G.V(v).op) && !InTryBlock(v) && !m_unprofiled.count(v) && (!O.sites || O.sites(b)))
                     sites.push_back(v);
             });
         std::vector<u8> cold = ColdBlocks(rpo);

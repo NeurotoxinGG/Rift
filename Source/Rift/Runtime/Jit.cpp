@@ -11,6 +11,7 @@
 #include "Rift/Opt/Intrinsics.h"
 #include "Rift/Opt/Licm.h"
 #include "Rift/Opt/LoopUnroll.h"
+#include "Rift/Opt/LoopVersion.h"
 #include "Rift/Opt/RangeChecks.h"
 #include "Rift/Opt/Reassociate.h"
 #include "Rift/Opt/ScalarReplace.h"
@@ -1036,6 +1037,9 @@ bool Lowering::LowerValue(H::ValueId v) {
     }
     case H::Op::Select:
         r = E(M::Op::Select, ty, {op(0), op(1), op(2)});
+        break;
+    case H::Op::Pi:
+        r = op(0);
         break;
     case H::Op::NullCheck:
         r = op(0);
@@ -2114,8 +2118,8 @@ std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot,
     check("intrinsics");
     Opt::Optimize(*g, st);
     check("optimizing");
+    Opt::InlineOptions io;
     if (m_options.inlining) {
-        Opt::InlineOptions io;
         if (aot)
             io.growthFactor = 2; // no profile says which code is hot, so code size stays proportional
         io.allow = [&](JMethod* callee) {
@@ -2167,6 +2171,22 @@ std::unique_ptr<H::Graph> Jit::Optimized(JMethod* m, std::string& err, bool aot,
     if (Opt::IfConvert(*g).converted)
         Opt::Optimize(*g, st);
     check("IfConvert");
+    u32 versioned = 0;
+    // Second-tier code only: the copies cost compile time that only hot code repays.
+    while (!quick && versioned < 8 && Opt::VersionLoops(*g).loops)
+        ++versioned;
+    if (versioned)
+        Opt::Optimize(*g, st);
+    check("VersionLoops");
+    // Versioning makes the calls in its copies direct: those are worth inlining now.
+    if (versioned && m_options.inlining) {
+        io.sites = [&](u32 b) { return g->B(b).speculated; };
+        io.maxGrowth = std::min(io.maxGrowth, 150u);
+        io.rounds = std::min(io.rounds, 2u);
+        if (Opt::Inline(*g, io).inlined)
+            Opt::Optimize(*g, st);
+        check("inlining versioned loops");
+    }
     if (Opt::LicmStats ls = Opt::OptimizeLoops(*g); ls.hoisted || ls.promoted)
         Opt::Optimize(*g, st);
     check("OptimizeLoops");

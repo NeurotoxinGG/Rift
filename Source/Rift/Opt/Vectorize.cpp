@@ -71,7 +71,7 @@ private:
     static bool IntLane(Type t) { return t == Type::I32 || t == Type::I64; }
 
     ValueId StripNull(ValueId v) const {
-        while (G.V(v).op == Op::NullCheck)
+        while (G.V(v).op == Op::NullCheck || G.V(v).op == Op::Pi)
             v = G.Operand(v, 0);
         return v;
     }

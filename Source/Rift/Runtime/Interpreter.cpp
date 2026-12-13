@@ -783,6 +783,9 @@ u64 Interpreter::Execute(VmThread& t, MethodCode& code, const u64* args, u32 arg
             *d = Canon(in.type, *r);
             break;
         }
+        case Op::Pi:
+            *d = s[in.a];
+            break;
         case Op::NullCheck:
             if (!s[in.a])
                 THROW_NEW("java/lang/NullPointerException", {})

@@ -52,7 +52,7 @@ private:
     };
 
     ValueId Strip(ValueId v) const {
-        while (G.V(v).op == Op::NullCheck)
+        while (G.V(v).op == Op::NullCheck || G.V(v).op == Op::Pi)
             v = G.Operand(v, 0);
         return v;
     }

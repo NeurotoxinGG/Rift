@@ -116,6 +116,7 @@ bool Replacer::Analyze(ValueId n, Candidate& c) {
             }
             switch (u.op) {
             case Op::NullCheck:
+            case Op::Pi:
                 if (!IsAlias(user)) {
                     m_aliasMark[user] = m_stamp;
                     c.aliases.push_back(user);

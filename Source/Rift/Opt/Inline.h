@@ -40,6 +40,8 @@ struct InlineOptions {
     std::function<i64(JMethod* method, u32 bci)> frequency;
     // Where first-tier code counts the receivers of the virtual call at bci in method, or nullptr.
     std::function<void*(JMethod* method, u32 bci)> receiverProfile;
+    // When set, only calls in blocks it accepts are inlined.
+    std::function<bool(u32 block)> sites;
 };
 
 struct InlineStats {

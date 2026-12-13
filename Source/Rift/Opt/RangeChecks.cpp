@@ -23,8 +23,8 @@ public:
 
 private:
     ValueId Strip(ValueId v) const {
-        while (G.V(v).op == Op::NullCheck || G.V(v).op == Op::BoundsCheck)
-            v = G.Operand(v, G.V(v).op == Op::NullCheck ? 0 : 1);
+        while (G.V(v).op == Op::NullCheck || G.V(v).op == Op::Pi || G.V(v).op == Op::BoundsCheck)
+            v = G.Operand(v, G.V(v).op == Op::BoundsCheck ? 1 : 0);
         return v;
     }
     enum class Writes { Nothing, Elements, Anything };

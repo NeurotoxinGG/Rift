@@ -778,7 +778,7 @@ void PointsTo::State::Process(ReachableMethod& rm) {
             const Value& x = G.V(v);
             if (x.type != Type::Ref || x.op == Op::ConstNull)
                 return;
-            if (x.op == Op::NullCheck)
+            if (x.op == Op::NullCheck || x.op == Op::Pi)
                 rm.nodeOf[v] = rm.nodeOf[G.Operand(v, 0)];
             else
                 rm.nodeOf[v] = NewNode(x.op == Op::CheckCast ? x.Ptr<JClass>() : nullptr, G.StampOf(v).klass);
@@ -855,6 +855,7 @@ void PointsTo::State::Process(ReachableMethod& rm) {
                 break;
             }
             case Op::CheckCast:
+            case Op::Pi:
                 AddEdge(nodeOf(G.Operand(v, 0)), n);
                 break;
             case Op::Select:
@@ -946,7 +947,7 @@ void PointsTo::State::Process(ReachableMethod& rm) {
                                 AddEdge(nodeOf(a), rm.nodeOf[params[i]]);
                         }
                     }
-                } else if (x.type == Type::Ref && n != NoIndex && x.op != Op::NullCheck && x.op != Op::Param) {
+                } else if (x.type == Type::Ref && n != NoIndex && x.op != Op::NullCheck && x.op != Op::Pi && x.op != Op::Param) {
                     AddEdge(Declared(G.StampOf(v).klass), n);
                 }
                 break;

@@ -56,6 +56,7 @@ void Verifier::CheckValue(BlockId b, ValueId id) {
         if (v.operandCount != 2 || type(0) != v.type || type(1) != Type::I32)
             Fail(b, id, "shift operand types");
         break;
+    case Op::Pi:
     case Op::NullCheck:
     case Op::CheckCast:
         if (v.type != Type::Ref || type(0) != Type::Ref)

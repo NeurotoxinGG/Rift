@@ -63,6 +63,8 @@ struct Block {
     u32 bci = NoIndex;
     bool dead = false;
     bool exceptional = false;
+    bool versioned = false;   // a loop header loop versioning already split
+    bool speculated = false;  // in the copy of a loop that loop versioning specialized
 };
 
 struct EdgeSpec {
