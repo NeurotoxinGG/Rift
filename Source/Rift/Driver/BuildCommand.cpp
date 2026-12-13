@@ -283,6 +283,13 @@ int Build(const Args& args) {
             for (const auto& m : pta.Methods())
                 if (auto it = moduleOf.find(std::string(symbols.Str(m->method->owner->name))); it != moduleOf.end())
                     modules.insert(it->second);
+            // Modules a rule asks for, with their service providers and the classes rules name in them.
+            for (const ReachabilityRule& r : rules)
+                if (r.action == "module") {
+                    std::string name = r.target;
+                    std::replace(name.begin(), name.end(), '/', '.');
+                    modules.insert(std::move(name));
+                }
             // The modules those require come along in the executable, so the class library can find them by name.
             for (std::vector<std::string> todo(modules.begin(), modules.end()); !todo.empty();) {
                 std::string mod = std::move(todo.back());
@@ -387,7 +394,7 @@ int Build(const Args& args) {
                 reachedOwners.emplace(symbols.Str(m->method->owner->name));
             for (usize i = 0; i < rules.size(); ++i) {
                 const ReachabilityRule& r = rules[i];
-                if (applied[i] || r.action == "proxy" || (!r.trigger.empty() && !reachedOwners.contains(r.trigger)))
+                if (applied[i] || r.action == "proxy" || r.action == "module" || (!r.trigger.empty() && !reachedOwners.contains(r.trigger)))
                     continue;
                 applied[i] = true;
                 if (r.action == "protocols") {

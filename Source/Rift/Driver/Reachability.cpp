@@ -62,6 +62,12 @@ package sun/util/resources
 package sun/util/resources/cldr
 package sun/text/resources
 package sun/text/resources/cldr
+# The other locales' data, in executables built with "module jdk.localedata".
+package sun/util/resources/cldr/provider
+package sun/util/resources/cldr/ext
+package sun/text/resources/cldr/ext
+package sun/util/resources/ext
+package sun/text/resources/ext
 
 # Charsets by name: StandardCharsets prefixes the package to short names.
 if java/nio/charset/Charset
