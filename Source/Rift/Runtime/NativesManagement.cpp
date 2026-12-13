@@ -38,9 +38,25 @@ u64 GenerateSeed(VmThread&, const u64* a) {
                                           BCRYPT_USE_SYSTEM_PREFERRED_RNG));
 }
 
+// SecureRandom.getSeed(n): seed bytes from the system's generator, without the class library's seed generator and
+// the security providers behind it.
+u64 GetSeed(VmThread& t, const u64* a) {
+    i32 n = i32(a[0]);
+    if (n < 0)
+        return Throw(t, "java/lang/IllegalArgumentException", "numBytes cannot be negative");
+    Vm& vm = V(t);
+    auto* bytes = static_cast<Array*>(vm.NewArray(t, vm.wk.byteArray, n));
+    if (!bytes)
+        return 0;
+    if (n && !BCRYPT_SUCCESS(BCryptGenRandom(nullptr, bytes->Elements<u8>(), ULONG(n), BCRYPT_USE_SYSTEM_PREFERRED_RNG)))
+        return Throw(t, "java/lang/InternalError", "no system random generator");
+    return Ret(bytes);
+}
+
 } // namespace
 
 void RegisterManagementNatives(Natives& n) {
+    n.Register("java/security/SecureRandom", "getSeed", "(I)[B", GetSeed);
     n.Register(M, "getVersion0", "", Version);
     n.Register(M, "initOptionalSupportFields", "", Zero);
     for (const char* f : {"isThreadContentionMonitoringEnabled", "isThreadCpuTimeEnabled",

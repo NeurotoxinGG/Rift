@@ -939,6 +939,11 @@ struct PointsTo::State {
 // Class library code that only spins classes at run time, which a closed world cannot run: Rift has its own method
 // handles and lambdas, so the library never needs it. Kept out of the analysis, it keeps the class file API out of
 // every executable.
+bool ReplacedByRuntime(std::string_view owner, std::string_view name) {
+    return (owner == "java/lang/reflect/ProxyGenerator" && name == "generateProxyClass") ||
+           (owner == "java/security/SecureRandom" && name == "getSeed");
+}
+
 bool NeverRuns(std::string_view owner, std::string_view name) {
     return (owner == "java/lang/invoke/LambdaForm" && name == "compileToBytecode") ||
            owner == "java/lang/invoke/InvokerBytecodeGenerator" ||
@@ -957,8 +962,8 @@ void PointsTo::State::Process(ReachableMethod& rm) {
         rm.neverRuns = true;
         return;
     }
-    // Java methods the runtime replaces with its own: their result is any object of the declared type.
-    if (sym.Str(m->owner->name) == "java/lang/reflect/ProxyGenerator" && sym.Str(m->name) == "generateProxyClass") {
+    // Java methods the runtime replaces with its own, all returning a new byte array.
+    if (ReplacedByRuntime(sym.Str(m->owner->name), sym.Str(m->name))) {
         rm.neverRuns = true;
         if (JClass* bytes = u.Lookup("[B")) {
             Instantiate(bytes);
