@@ -6,6 +6,7 @@
 #include "Rift/Cli/Diagnostics.h"
 #include "Rift/Cli/Progress.h"
 #include "Rift/ClassFile/ClassPath.h"
+#include "Rift/ClassFile/ClassStripper.h"
 #include "Rift/ClassFile/Descriptor.h"
 #include "Rift/ClassFile/Opcodes.h"
 #include "Rift/Driver/Bundle.h"
@@ -807,6 +808,7 @@ int Build(const Args& args) {
                     moduleOf.emplace(path.substr(0, path.size() - 6), module);
             });
             std::unordered_set<std::string> usedModules{"java.base"};
+            bool keepBytecode = std::getenv("RIFT_KEEP_BYTECODE") != nullptr;
             for (JClass* c : universe.Classes()) {
                 if (c->IsArray() || c->isPrimitive || !c->file || !cp.IsLibraryClass(c->name))
                     continue;
@@ -817,7 +819,11 @@ int Build(const Args& args) {
                     continue;
                 if (auto it = moduleOf.find(name); it != moduleOf.end())
                     usedModules.insert(it->second);
-                library.emplace_back(name + ".class", std::move(data));
+                // The executable runs only compiled code, so its class files need no bytecode.
+                if (std::vector<u8> stripped; keepBytecode || !StripClassFile(data, stripped))
+                    library.emplace_back(name + ".class", std::move(data));
+                else
+                    library.emplace_back(name + ".class", std::move(stripped));
                 // The package's own files: properties, data tables and the like the classes read as resources.
                 if (usize slash = name.rfind('/'); slash != std::string::npos && packages.insert(name.substr(0, slash)).second)
                     for (const std::string& file : resources[name.substr(0, slash)]) {
