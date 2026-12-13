@@ -10,6 +10,7 @@
 #include "Rift/Support/BootTrace.h"
 #include "Rift/Support/Sampler.h"
 
+#include <atomic>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -293,26 +294,38 @@ bool Vm::Link(RClass* rc) {
     rc->super = c->super ? Class(c->super) : nullptr;
     SetDisplay(rc);
     BuildDispatch(rc);
-    u32 size = rc->super ? rc->super->instanceSize : ObjectHeaderSize;
+    u32 size = rc->super ? rc->super->fieldEnd : ObjectHeaderSize;
     if (rc->super)
         rc->refOffsets = rc->super->refOffsets;
     if (m_fieldOffsets.size() < m_u.FieldCount() + 1)
         m_fieldOffsets.resize(usize(m_u.FieldCount()) + 1024, NoIndex);
     u32 staticSize = 0;
-    for (u32 width : {8u, 4u, 2u, 1u}) {
-        for (JField& f : c->fields) {
-            if (FieldSize(f.type) != width)
-                continue;
-            if (m_fieldOffsets.size() <= f.id)
-                m_fieldOffsets.resize(usize(f.id) + 1024, NoIndex);
-            u32& cursor = f.IsStatic() ? staticSize : size;
-            cursor = (cursor + width - 1) & ~(width - 1);
-            m_fieldOffsets[f.id] = cursor;
-            if (IsReference(f.type))
-                (f.IsStatic() ? rc->staticRefOffsets : rc->refOffsets).push_back(cursor);
-            cursor += width;
+    auto place = [&](JField& f, u32 width) {
+        if (m_fieldOffsets.size() <= f.id)
+            m_fieldOffsets.resize(usize(f.id) + 1024, NoIndex);
+        u32& cursor = f.IsStatic() ? staticSize : size;
+        cursor = (cursor + width - 1) & ~(width - 1);
+        m_fieldOffsets[f.id] = cursor;
+        if (IsReference(f.type))
+            (f.IsStatic() ? rc->staticRefOffsets : rc->refOffsets).push_back(cursor);
+        cursor += width;
+    };
+    // Small fields first fill the space up to the next 8 bytes, such as the 4 bytes after the header.
+    std::vector<bool> placed(c->fields.size());
+    for (u32 width : {4u, 2u, 1u})
+        for (usize i = 0; i < c->fields.size(); ++i) {
+            JField& f = c->fields[i];
+            u32 at = (size + width - 1) & ~(width - 1);
+            if (!f.IsStatic() && FieldSize(f.type) == width && size % 8 && at + width <= ((size + 7) & ~7u)) {
+                place(f, width);
+                placed[i] = true;
+            }
         }
-    }
+    for (u32 width : {8u, 4u, 2u, 1u})
+        for (usize i = 0; i < c->fields.size(); ++i)
+            if (!placed[i] && FieldSize(c->fields[i].type) == width)
+                place(c->fields[i], width);
+    rc->fieldEnd = size;
     size = (size + 7) & ~7u;
     if (c->name == m_u.Names().javaLangClass) {
         m_mirrorSlot = size;
@@ -322,6 +335,8 @@ bool Vm::Link(RClass* rc) {
         size += 8;
     }
     rc->instanceSize = size;
+    if (size > ((rc->fieldEnd + 7) & ~7u))
+        rc->fieldEnd = size;
     rc->statics = static_cast<u8*>(std::calloc(1, std::max(staticSize, 8u)));
     rc->refKind = rc->super ? rc->super->refKind : RefKind::None;
     std::string_view name = Sym().Str(c->name);
@@ -550,7 +565,6 @@ Object* Vm::Clone(VmThread& t, Object* o) {
     }
     std::memcpy(p, o, size);
     auto* c = static_cast<Object*>(p);
-    c->hash = 0;
     c->flags = 0;
     return c;
 }
@@ -758,13 +772,18 @@ u64 Vm::Call(VmThread& t, JMethod* m, const u64* args, u32 count) {
 }
 
 u32 Vm::IdentityHash(Object* o) {
-    if (!o->hash) {
-        m_hashSeed ^= m_hashSeed << 13;
-        m_hashSeed ^= m_hashSeed >> 17;
-        m_hashSeed ^= m_hashSeed << 5;
-        o->hash = (m_hashSeed & 0x7fffffff) | 1;
-    }
-    return o->hash;
+    std::atomic_ref<u32> word(o->flags);
+    u32 f = word.load(std::memory_order_relaxed);
+    if (f & HashMask)
+        return f >> HashShift;
+    m_hashSeed ^= m_hashSeed << 13;
+    m_hashSeed ^= m_hashSeed >> 17;
+    m_hashSeed ^= m_hashSeed << 5;
+    u32 hash = (m_hashSeed >> HashShift) | 1;
+    while (!word.compare_exchange_weak(f, f | (hash << HashShift), std::memory_order_relaxed))
+        if (f & HashMask)
+            return f >> HashShift;
+    return hash;
 }
 
 void Vm::MonitorEnter(VmThread& t, Object* o) {

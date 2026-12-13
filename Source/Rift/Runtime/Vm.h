@@ -40,6 +40,7 @@ struct RClass {
     RClass* super = nullptr;
     RClass* component = nullptr;
     u32 instanceSize = 0;
+    u32 fieldEnd = 0; // where a subclass's fields may start: instanceSize without the padding
     u32 elemShift = 0;
     BasicType elemType = BasicType::Object;
     bool isArray = false;
