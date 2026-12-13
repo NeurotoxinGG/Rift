@@ -68,15 +68,15 @@ struct FrameInfo {
     u32 slotCount = 0;
     u32 siteCount = 0;
     const u8* refSlots = nullptr;
-    const u32* siteBcis = nullptr;
+    const u16* siteBcis = nullptr;
     // Compiled code: the site of each call by its return address offset, ascending, so a frame needs no pc store
     // at its calls. A site of ExplicitSite means the frame's pc names it.
     const u8* code = nullptr;
     u32 codeSize = 0;
     u32 callCount = 0;
     const u32* callReturns = nullptr;
-    const u32* callSites = nullptr;
-    static constexpr u32 ExplicitSite = 0xfffffffe;
+    const u16* callSites = nullptr;
+    static constexpr u32 ExplicitSite = 0xfffe;
     // Sites inside inlined code: the innermost inlined frame of each, by ascending site. A frame runs its method at a
     // bci and is called from its parent, or from this frame's own method at the site's bci when parent is 0.
     struct InlinedFrame {
@@ -100,8 +100,9 @@ struct MethodCode : FrameInfo {
     std::vector<u8> refSlotStore;
     std::vector<SiteCache> caches;
     std::vector<i32> switchKeys;
-    std::vector<u32> bcis;
-    std::vector<u32> returnStore, siteStore;
+    std::vector<u16> bcis;
+    std::vector<u32> returnStore;
+    std::vector<u16> siteStore;
     std::vector<InlinedFrame> inlinedStore;
     std::vector<u32> inlinedSiteStore, inlinedFrameStore;
     void SetCalls(const u8* start, usize size, std::span<const std::pair<u32, u32>> calls) {
@@ -111,7 +112,7 @@ struct MethodCode : FrameInfo {
         siteStore.clear();
         for (auto [ret, site] : calls) {
             returnStore.push_back(ret);
-            siteStore.push_back(site);
+            siteStore.push_back(u16(std::min<u32>(site, ExplicitSite)));
         }
         callCount = u32(returnStore.size());
         callReturns = returnStore.data();
@@ -121,7 +122,7 @@ struct MethodCode : FrameInfo {
     void Publish() {
         bcis.resize(insns.size());
         for (usize i = 0; i < insns.size(); ++i)
-            bcis[i] = insns[i].bci;
+            bcis[i] = u16(insns[i].bci);
         siteCount = u32(bcis.size());
         siteBcis = bcis.data();
         refSlots = refSlotStore.data();

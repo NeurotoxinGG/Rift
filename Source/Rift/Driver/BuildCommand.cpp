@@ -678,7 +678,7 @@ int Build(const Args& args) {
                 std::fprintf(stderr, "[pta] %s.%s -> %s.%s receivers=%zu:", owner.c_str(),
                              symbols.Str(rm->method->name).data(), symbols.Str(x.Ptr<JMethod>()->owner->name).data(),
                              symbols.Str(x.Ptr<JMethod>()->name).data(), types.size());
-                for (usize i = 0; i < types.size() && i < 6; ++i)
+                for (usize i = 0; i < types.size() && i < 64; ++i)
                     std::fprintf(stderr, " %s", (types[i] & 0x80000000u) ? "<class>"
                                                  : symbols.Str(universe.Classes()[types[i]]->name).data());
                 std::fprintf(stderr, "\n");

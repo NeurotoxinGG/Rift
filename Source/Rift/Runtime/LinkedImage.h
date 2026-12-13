@@ -26,8 +26,8 @@ struct LinkedMethod {
 
 struct LinkedInlined {
     u32 method; // string offset of its key
-    u32 bci;
-    u32 parent;
+    u16 bci;
+    u16 parent;
 };
 
 struct LinkedCheck {
@@ -42,7 +42,7 @@ struct LinkedHeader {
 };
 
 constexpr u32 LinkedMagic = 0x4b4e4c52; // RLNK
-constexpr u32 LinkedVersion = 4;
+constexpr u32 LinkedVersion = 6;
 
 class LinkedImage {
 public:
@@ -99,12 +99,14 @@ public:
     std::span<const LinkedMethod> methods;
     std::span<const u32> slotNames; // string of each slot's symbol
     std::span<const u32> slotRefs;
-    std::span<const u32> sites;
+    std::span<const u16> sites;
     std::span<const LinkedCheck> checks;
     std::span<const u32> checkRefs;
-    std::span<const u32> callReturns, callSites;
+    std::span<const u32> callReturns;
+    std::span<const u16> callSites;
     std::span<const LinkedInlined> inlined;
-    std::span<const u32> inlinedSites, inlinedFrames;
+    std::span<const u32> inlinedSites;
+    std::span<const u16> inlinedFrames;
 
 private:
     const char* m_strings = nullptr;
