@@ -209,13 +209,17 @@ SiteProfile Interpreter::Profile(JMethod* m, u32 bci) const {
         const SiteCache& c = code.caches[in.c];
         out.count += c.count;
         if (in.op == HIR::Op::InvokeVirtual || in.op == HIR::Op::InvokeInterface) {
-            u32 total = c.hits[0] + c.hits[1] + c.hits[2] + c.hits[3];
+            u32 total = 0;
+            for (u32 h : c.hits)
+                total += h;
             if (c.mega)
                 out.classes.clear();
             else
             {
-                u32 order[4] = {0, 1, 2, 3};
-                std::sort(order, order + 4, [&](u32 x, u32 y) { return c.hits[x] > c.hits[y]; });
+                u32 order[SiteClasses];
+                for (u32 i = 0; i < SiteClasses; ++i)
+                    order[i] = i;
+                std::sort(order, order + SiteClasses, [&](u32 x, u32 y) { return c.hits[x] > c.hits[y]; });
                 for (u32 i : order) // hottest first, so its guard is tested first
                     if (c.seen[i] && u64(c.hits[i]) * 8 >= total)
                         out.classes.push_back(c.seen[i]);
@@ -960,9 +964,9 @@ u64 Interpreter::Execute(VmThread& t, MethodCode& code, const u64* args, u32 arg
                     cache.target = target;
                     if (!cache.mega) {
                         u32 i = 0;
-                        while (i < 4 && cache.seen[i] && cache.seen[i] != recv->klass)
+                        while (i < SiteClasses && cache.seen[i] && cache.seen[i] != recv->klass)
                             ++i;
-                        if (i == 4) {
+                        if (i == SiteClasses) {
                             cache.mega = true;
                         } else {
                             cache.seen[i] = recv->klass;

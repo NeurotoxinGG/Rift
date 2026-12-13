@@ -118,9 +118,11 @@ private:
         auto it = m_origin.find(v);
         auto [method, bci] = it != m_origin.end() ? it->second : std::pair{G.Method(), x.bci};
         if (void* cache = O.receiverProfile(method, bci)) {
+            // Inserting may move the values, x among them.
+            u32 at = x.bci;
             ValueId p = G.InsertBefore(v, Op::ProfileReceiver, Type::Void, std::span<const ValueId>(&recv, 1),
                                        reinterpret_cast<u64>(cache));
-            G.V(p).bci = x.bci;
+            G.V(p).bci = at;
         }
     }
     std::unordered_set<ValueId> m_profiled;

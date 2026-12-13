@@ -29,12 +29,13 @@ struct EdgeInfo {
 };
 
 // A call site's profile, which the JIT inlines by: how often it ran and, for virtual calls, the last receiver class
-// and target plus the classes it has seen. mega is set once a fifth class shows up.
+// and target plus the classes it has seen. mega is set once one more than SiteClasses shows up.
+constexpr u32 SiteClasses = 8;
 struct SiteCache {
     RClass* klass = nullptr;
     JMethod* target = nullptr;
-    RClass* seen[4] = {};
-    u32 hits[4] = {};   // calls per class in seen
+    RClass* seen[SiteClasses] = {};
+    u32 hits[SiteClasses] = {}; // calls per class in seen
     u32 count = 0;
     u8 current = 0;     // the index of klass in seen
     bool mega = false;
@@ -43,7 +44,7 @@ struct SiteCache {
 struct SiteProfile {
     bool known = false; // the method was interpreted, so count is meaningful
     u32 count = 0;
-    // Empty when the site saw none or more than four; classes taking a small share of the calls are left out, so
+    // Empty when the site saw none or more than SiteClasses; classes taking a small share of the calls are left out, so
     // what ran only once during startup does not crowd a hot site.
     std::vector<RClass*> classes;
 };
