@@ -52,13 +52,11 @@ double Millis(std::chrono::steady_clock::time_point since) {
 
 // Callers' pointers are on the stack or in callee-saved registers, which setjmp saves: far cheaper than a full
 // context, and this runs at every VM lock transition.
+extern "C" u64 RiftCaptureRegisters(u64* regs);
+
 void CaptureThreadState(VmThread& t) {
-    jmp_buf buf;
-#pragma warning(suppress : 4611)
-    setjmp(buf);
-    static_assert(sizeof(buf) <= sizeof(t.savedRegs));
-    std::memcpy(t.savedRegs, &buf, sizeof(buf));
-    t.savedRsp = reinterpret_cast<const _JUMP_BUFFER*>(&buf)->Rsp;
+    // Registers this function and its callers saved on the stack lie above the stack pointer it records.
+    t.savedRsp = RiftCaptureRegisters(t.savedRegs);
 }
 
 void CaptureCurrentThread() {

@@ -7,7 +7,9 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
 if(MSVC)
-  add_compile_options(/W4 /permissive- /Zc:__cplusplus /utf-8 /GR- /EHsc /wd4324)
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/W4> $<$<COMPILE_LANGUAGE:CXX>:/permissive->
+                      $<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus> $<$<COMPILE_LANGUAGE:CXX>:/utf-8>
+                      $<$<COMPILE_LANGUAGE:CXX>:/GR-> $<$<COMPILE_LANGUAGE:CXX>:/EHsc> $<$<COMPILE_LANGUAGE:CXX>:/wd4324>)
   add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
   string(APPEND CMAKE_CXX_FLAGS_RELEASE " /O2 /Oi /GL /Gy /Zi")
   string(APPEND CMAKE_EXE_LINKER_FLAGS_RELEASE " /LTCG /OPT:REF /OPT:ICF /DEBUG")
@@ -21,6 +23,10 @@ endif()
 
 file(GLOB_RECURSE RIFT_SOURCES CONFIGURE_DEPENDS Source/Rift/*.cpp)
 list(FILTER RIFT_SOURCES EXCLUDE REGEX "Source/Rift/Driver/.*")
+if(MSVC)
+  enable_language(ASM_MASM)
+  list(APPEND RIFT_SOURCES Source/Rift/Runtime/CaptureRegisters.asm)
+endif()
 
 add_library(RiftCore STATIC ${RIFT_SOURCES})
 target_include_directories(RiftCore PUBLIC Source)
