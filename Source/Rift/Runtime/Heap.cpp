@@ -644,9 +644,13 @@ void Heap::Evacuate(Object*& slot, ScavengeWorker& w) {
             (survivor ? w.survTop : w.oldTop) -= size;
             continue;
         }
-        flags.fetch_or(ForwardedBit, std::memory_order_release);
+        // Only the worker whose claim succeeded writes the flags from here on.
+        flags.store(f | ForwardedBit, std::memory_order_release);
         klass.store(reinterpret_cast<uintptr_t>(n), std::memory_order_release);
-        std::atomic_ref<u64>(m_starts[Bit(p) >> 6]).fetch_or(u64(1) << (Bit(p) & 63), std::memory_order_release);
+        if (w.alone)
+            m_starts[Bit(p) >> 6] |= u64(1) << (Bit(p) & 63);
+        else
+            std::atomic_ref<u64>(m_starts[Bit(p) >> 6]).fetch_or(u64(1) << (Bit(p) & 63), std::memory_order_release);
         (survivor ? w.survived : w.promoted) += size;
         w.stack.push_back(n);
         break;
@@ -972,6 +976,10 @@ struct MarkPool {
     std::vector<std::vector<Object*>> packets;
     u32 idle = 0;
     u32 workers;
+    // Whether a packet would be taken soon: the pool is empty or a worker waits. Read without the lock, so busy
+    // workers lock only when sharing helps.
+    std::atomic<bool> hungry{true};
+    void Update() { hungry.store(packets.empty() || idle, std::memory_order_relaxed); }
 };
 
 } // namespace
@@ -985,6 +993,8 @@ void Heap::ScavengeParallel(const std::vector<Object**>& roots, usize nursery) {
     // Small nurseries are not worth waking the workers for.
     u32 count = nursery >= (usize(4) << 20) ? m_workers->Count() : 1;
     std::vector<ScavengeWorker> workers(count);
+    for (ScavengeWorker& w : workers)
+        w.alone = count == 1;
     std::atomic<usize> rootCursor{0}, pageCursor{0}, keptCursor{0};
     MarkPool pool;
     pool.workers = count;
@@ -997,11 +1007,12 @@ void Heap::ScavengeParallel(const std::vector<Object**>& roots, usize nursery) {
                 Object* o = w.stack.back();
                 w.stack.pop_back();
                 ForEachStrongSlot(o, nullptr, HighestAddress, visit, discover);
-                if (count > 1 && w.stack.size() >= 2 * PacketSize) {
+                if (count > 1 && w.stack.size() >= 2 * PacketSize && pool.hungry.load(std::memory_order_relaxed)) {
                     std::lock_guard lock(pool.mutex);
                     if (pool.packets.empty() || pool.idle) {
                         pool.packets.emplace_back(w.stack.end() - PacketSize, w.stack.end());
                         w.stack.resize(w.stack.size() - PacketSize);
+                        pool.Update();
                     }
                 }
             }
@@ -1029,14 +1040,17 @@ void Heap::ScavengeParallel(const std::vector<Object**>& roots, usize nursery) {
             if (!pool.packets.empty()) {
                 w.stack = std::move(pool.packets.back());
                 pool.packets.pop_back();
+                pool.Update();
                 continue;
             }
             ++pool.idle;
+            pool.Update();
             while (true) {
                 if (!pool.packets.empty()) {
                     --pool.idle;
                     w.stack = std::move(pool.packets.back());
                     pool.packets.pop_back();
+                    pool.Update();
                     break;
                 }
                 if (pool.idle == pool.workers)

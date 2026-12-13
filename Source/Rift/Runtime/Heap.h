@@ -154,6 +154,7 @@ private:
         u8* oldEnd = nullptr;
         usize survived = 0;
         usize promoted = 0;
+        bool alone = true; // no other worker copies at the same time
     };
     void Evacuate(Object*& slot, ScavengeWorker& w);
     void ScanWrittenPage(u8* page, ScavengeWorker& w);
