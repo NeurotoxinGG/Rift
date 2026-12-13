@@ -1080,6 +1080,34 @@ void PointsTo::AddRuntimeRoots() {
             for (JMethod& m : c->methods)
                 if (s.sym.Str(m.name) == name)
                     AddRoot(&m);
+    // Methods the runtime itself calls.
+    static constexpr std::string_view Upcalls[][3] = {
+        {"java/lang/ClassLoader", "getSystemClassLoader", "()Ljava/lang/ClassLoader;"},
+        {"java/lang/Thread", "<init>", "(Ljava/lang/ThreadGroup;Ljava/lang/String;)V"},
+        {"java/lang/Thread", "run", "()V"},
+        {"java/lang/ThreadGroup", "<init>", "()V"},
+        {"java/lang/ThreadGroup", "<init>", "(Ljava/lang/ThreadGroup;Ljava/lang/String;)V"},
+        {"java/lang/Throwable", "getMessage", "()Ljava/lang/String;"},
+        {"java/lang/Throwable", "printStackTrace", "()V"},
+        {"java/lang/invoke/MethodType", "toMethodDescriptorString", "()Ljava/lang/String;"},
+        {"java/lang/reflect/Constructor", "<init>",
+         "(Ljava/lang/Class;[Ljava/lang/Class;[Ljava/lang/Class;IILjava/lang/String;[B[B)V"},
+        {"java/lang/reflect/Field", "<init>", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;IZILjava/lang/String;[B)V"},
+        {"java/lang/reflect/Method", "<init>",
+         "(Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/Class;Ljava/lang/Class;[Ljava/lang/Class;IILjava/lang/String;[B[B[B)V"},
+        {"java/lang/reflect/InvocationTargetException", "<init>", "(Ljava/lang/Throwable;)V"},
+        {"java/net/InetAddress", "getAddress", "()[B"},
+        {"java/net/InetSocketAddress", "<init>", "(Ljava/net/InetAddress;I)V"},
+        {"java/net/NetworkInterface", "<init>", "(Ljava/lang/String;I[Ljava/net/InetAddress;)V"},
+        {"java/nio/ByteBuffer", "allocate", "(I)Ljava/nio/ByteBuffer;"},
+        {"java/nio/DirectByteBuffer", "<init>", "(JJ)V"},
+        {"sun/nio/fs/WindowsException", "<init>", "(I)V"},
+    };
+    for (const auto& u : Upcalls)
+        if (JClass* c = s.u.Lookup(u[0]))
+            for (JMethod& m : c->methods)
+                if (s.sym.Str(m.name) == u[1] && s.sym.Str(m.desc) == u[2])
+                    AddRoot(&m);
 }
 
 ApplyStats PointsTo::Apply() {

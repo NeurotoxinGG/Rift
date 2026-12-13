@@ -265,6 +265,10 @@ MethodCode* Interpreter::Code(VmThread& t, JMethod* m) {
     if (m_failed[m->id])
         return nullptr;
     MethodCode* c = Compile(t, m);
+    static const bool trace = std::getenv("RIFT_INTERP_TRACE") != nullptr;
+    if (trace)
+        std::fprintf(stderr, "[interp] %s.%s%s\n", m_vm.U().Symbols().Str(m->owner->name).data(),
+                     m_vm.U().Symbols().Str(m->name).data(), m_vm.U().Symbols().Str(m->desc).data());
     if (!c)
         m_failed[m->id] = 1;
     else

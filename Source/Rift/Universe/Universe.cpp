@@ -56,6 +56,11 @@ JClass* Universe::NewClass(Symbol name) {
 
 JClass* Universe::Lookup(std::string_view name) { return Lookup(m_symbols.Intern(name)); }
 
+JClass* Universe::Loaded(std::string_view name) {
+    auto it = m_byName.find(m_symbols.Intern(name).id);
+    return it != m_byName.end() && it->second->state == ClassState::Linked ? it->second : nullptr;
+}
+
 JClass* Universe::Lookup(Symbol name) {
     if (auto it = m_byName.find(name.id); it != m_byName.end()) {
         JClass* c = it->second;

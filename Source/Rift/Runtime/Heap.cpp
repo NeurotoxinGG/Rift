@@ -69,7 +69,8 @@ void InitThreadStack(VmThread& t) {
 Heap::Heap(Vm& vm) : m_vm(vm) {
     m_limit = std::max<usize>(EnvSize("RIFT_HEAP_MB", 3072), 64) << 20;
     m_nursery = std::max<usize>(EnvSize("RIFT_NURSERY_MB", 32), 1) << 20;
-    m_maxNursery = std::getenv("RIFT_NURSERY_MB") ? m_nursery : std::min(usize(256) << 20, m_limit / 8);
+    // Memory comes first: a bigger nursery only spaces collections out, and past 64 MB that saves little time.
+    m_maxNursery = std::getenv("RIFT_NURSERY_MB") ? m_nursery : std::min(usize(64) << 20, m_limit / 8);
     if (std::getenv("RIFT_GC_MIN_KB"))
         m_nursery = m_maxNursery = std::max<usize>(EnvSize("RIFT_GC_MIN_KB", 0), 64) << 10;
     m_minNursery = m_nursery;

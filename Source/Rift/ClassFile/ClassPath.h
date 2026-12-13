@@ -28,6 +28,8 @@ public:
     void ForEachLibraryFile(const std::function<void(std::string_view)>& f) const;
     // The same, with the module of each, for class library images.
     void ForEachLibraryModuleFile(const std::function<void(std::string_view path, std::string_view module)>& f) const;
+    // The non-class files of application jars and directories, with their bytes.
+    void ForEachApplicationResource(const std::function<void(std::string_view path, std::span<const u8> bytes)>& f) const;
     // The module descriptors of class library images.
     void ForEachLibraryModuleInfo(const std::function<void(std::string_view module, std::span<const u8> bytes)>& f) const;
     const ClassFile* Load(std::string_view internalName) { return Load(m_symbols.Intern(internalName)); }

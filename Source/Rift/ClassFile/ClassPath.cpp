@@ -1,3 +1,4 @@
+#include <fstream>
 #include "Rift/ClassFile/ClassPath.h"
 
 #include "Rift/Support/File.h"
@@ -63,6 +64,30 @@ void ClassPath::ForEachLibraryModuleInfo(
     for (const auto& [image, library] : m_images)
         if (library)
             image->ForEachModuleInfo([&](std::string_view m, const std::vector<u8>& b) { f(m, b); });
+}
+
+void ClassPath::ForEachApplicationResource(
+    const std::function<void(std::string_view, std::span<const u8>)>& f) const {
+    for (const auto& [jar, library] : m_jars)
+        if (!library)
+            for (const ZipEntry& e : jar->Entries()) {
+                std::vector<u8> bytes;
+                if (!e.name.ends_with(".class") && !e.name.ends_with("/") && jar->Extract(e, bytes))
+                    f(e.name, bytes);
+            }
+    for (const auto& [dir, library] : m_directories) {
+        if (library)
+            continue;
+        std::error_code ec;
+        for (auto it = std::filesystem::recursive_directory_iterator(dir, ec);
+             !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+            if (!it->is_regular_file() || it->path().extension() == ".class")
+                continue;
+            std::ifstream in(it->path(), std::ios::binary);
+            std::vector<u8> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            f(std::filesystem::relative(it->path(), dir).generic_string(), bytes);
+        }
+    }
 }
 
 void ClassPath::ForEachClassName(const std::function<void(std::string_view)>& f, bool includeLibrary) const {

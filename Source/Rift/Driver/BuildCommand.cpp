@@ -31,6 +31,25 @@ namespace Rift::Driver {
 namespace {
 
 // The class names a class file's constant pool mentions: class entries and the object types in descriptors.
+// Dotted names in any bytes, such as reflection's class name strings and the plugin lists of resources, in internal form.
+void DottedNames(std::span<const u8> b, std::unordered_set<std::string>& out) {
+    auto part = [](u8 c) { return std::isalnum(c) || c == '_' || c == '$' || c == '.'; };
+    for (usize i = 0; i < b.size();) {
+        if (!part(b[i])) {
+            ++i;
+            continue;
+        }
+        usize start = i;
+        while (i < b.size() && part(b[i]))
+            ++i;
+        std::string n(reinterpret_cast<const char*>(b.data() + start), i - start);
+        if (n.size() > 3 && n.find('.') != std::string::npos && n.front() != '.' && n.back() != '.') {
+            std::replace(n.begin(), n.end(), '.', '/');
+            out.insert(std::move(n));
+        }
+    }
+}
+
 void PoolClassNames(std::span<const u8> b, std::vector<std::string>& out) {
     auto u16at = [&](usize i) { return u16(b[i] << 8 | b[i + 1]); };
     if (b.size() < 10)
@@ -212,12 +231,126 @@ int Build(const Args& args) {
     }
     pta.AddRuntimeRoots();
     pta.Run();
+    // Service providers are found by name: those of a service the program loaded become roots, from the
+    // application's service files and from the class library's module descriptors, within the modules it uses.
+    {
+        std::vector<std::pair<std::string, std::string>> provides;
+        std::vector<std::string> unused;
+        cp.ForEachLibraryModuleInfo([&](std::string_view, std::span<const u8> bytes) { ModuleInfo(bytes, unused, provides); });
+        std::unordered_map<std::string, std::string> moduleOf;
+        cp.ForEachLibraryModuleFile([&](std::string_view path, std::string_view module) {
+            if (path.ends_with(".class"))
+                moduleOf.emplace(path.substr(0, path.size() - 6), module);
+        });
+        std::unordered_set<std::string> rooted, classNames, named;
+        std::unordered_set<const JMethod*> scanned;
+        cp.ForEachClassName([&](std::string_view n) { classNames.emplace(n); });
+        // The application's metadata resources name classes for reflection, as plugin and service lists.
+        cp.ForEachApplicationResource([&](std::string_view path, std::span<const u8> bytes) {
+            if (path.starts_with("META-INF/"))
+                DottedNames(bytes, named);
+        });
+        for (bool more = !std::getenv("RIFT_NO_NAMED_ROOTS"); more;) {
+            more = false;
+            std::unordered_set<std::string> modules{"java.base", "jdk.management", "jdk.zipfs", "jdk.crypto.mscapi",
+                                                    "jdk.crypto.ec"};
+            std::vector<JClass*> loaded(universe.Classes().begin(), universe.Classes().end());
+            for (const auto& m : pta.Methods())
+                if (auto it = moduleOf.find(std::string(symbols.Str(m->method->owner->name))); it != moduleOf.end())
+                    modules.insert(it->second);
+            auto provide = [&](const std::string& provider) {
+                if (auto it = moduleOf.find(provider); it != moduleOf.end() && !modules.contains(it->second))
+                    return;
+                if (!rooted.insert(provider).second)
+                    return;
+                if (std::getenv("RIFT_ROOT_TRACE"))
+                    std::fprintf(stderr, "[root] provider %s\n", provider.c_str());
+                JClass* p = universe.Lookup(provider);
+                if (!p)
+                    return;
+                for (JMethod& m : p->methods) {
+                    std::string_view name = symbols.Str(m.name), desc = symbols.Str(m.desc);
+                    if ((name == "<init>" && desc == "()V") || (name == "provider" && m.IsStatic() && desc.starts_with("()")))
+                        pta.AddRoot(&m), more = true;
+                }
+            };
+            // A class that reachable code names in a string constant may be loaded by that name: its constructors and
+            // its annotated static methods are roots. Too broad to be the default: it doubles the code.
+            for (const auto& m : pta.Methods()) {
+                if (!std::getenv("RIFT_NAMED_STRINGS") || !m->graph || !scanned.insert(m->method).second)
+                    continue;
+                for (u32 v = 0; v < m->graph->ValueCount(); ++v)
+                    if (const HIR::Value& x = m->graph->V(v); x.op == HIR::Op::ConstString) {
+                        std::string_view text = symbols.Str(Symbol{u32(x.aux)});
+                        if (text.find('.') != std::string_view::npos && text.find('/') == std::string_view::npos &&
+                            text.size() < 200) {
+                            std::string n(text);
+                            std::replace(n.begin(), n.end(), '.', '/');
+                            named.insert(std::move(n));
+                        }
+                    }
+            }
+            for (const std::string& n : named) {
+                if (!classNames.contains(n) || rooted.contains(n))
+                    continue;
+                if (auto it = moduleOf.find(n); it != moduleOf.end() && !modules.contains(it->second))
+                    continue;
+                rooted.insert(n);
+                if (std::getenv("RIFT_ROOT_TRACE"))
+                    std::fprintf(stderr, "[root] named %s\n", n.c_str());
+                JClass* r = universe.Lookup(n);
+                if (!r || r->IsInterface())
+                    continue;
+                for (JMethod& m : r->methods) {
+                    std::string_view name = symbols.Str(m.name);
+                    if (m.info && m.info->code && name != "<clinit>" &&
+                        (name == "<init>" ? !r->IsAbstract() : m.IsStatic() && !m.info->annotations.empty()))
+                        pta.AddRoot(&m), more = true;
+                }
+            }
+            if (universe.Loaded("java/util/ServiceLoader"))
+                for (auto& [service, provider] : provides)
+                    if (universe.Loaded(service))
+                        provide(provider);
+            for (JClass* c : loaded) {
+                if (c->IsArray() || c->isPrimitive || !(c->IsInterface() || c->IsAbstract()))
+                    continue;
+                std::string file(symbols.Str(c->name));
+                std::replace(file.begin(), file.end(), '/', '.');
+                std::vector<u8> bytes;
+                bool fromLibrary = false;
+                if (!cp.Read("META-INF/services/" + file, bytes, fromLibrary) || fromLibrary)
+                    continue;
+                std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                for (usize at = 0; at < text.size();) {
+                    usize end = std::min(text.find('\n', at), text.size());
+                    std::string_view line = text.substr(at, end - at);
+                    at = end + 1;
+                    line = line.substr(0, line.find('#'));
+                    while (!line.empty() && std::isspace(u8(line.back())))
+                        line.remove_suffix(1);
+                    while (!line.empty() && std::isspace(u8(line.front())))
+                        line.remove_prefix(1);
+                    if (line.empty())
+                        continue;
+                    std::string provider(line);
+                    std::replace(provider.begin(), provider.end(), '.', '/');
+                    provide(provider);
+                }
+            }
+            if (more)
+                pta.Run();
+        }
+    }
     std::vector<JMethod*> methods;
     for (const auto& m : pta.Methods())
         // Static initializers run once; the interpreter handles them without spending image space.
         if (m->method->info && m->method->info->code && !m->method->IsNative() && !m->method->IsAbstract() &&
             symbols.Str(m->method->name) != "<clinit>")
             methods.push_back(m->method);
+    if (std::getenv("RIFT_ROOT_TRACE"))
+        for (JMethod* m : methods)
+            std::fprintf(stderr, "[m] %s\n", symbols.Str(m->owner->name).data());
     std::vector<JClass*> instantiated(pta.Instantiated().begin(), pta.Instantiated().end());
     // Methods a training run reached that the analysis does not see, such as reflective calls.
     std::unordered_set<JMethod*> chosen(methods.begin(), methods.end());

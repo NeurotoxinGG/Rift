@@ -110,6 +110,8 @@ public:
     JClass* Lookup(Symbol name);
     usize ArenaBytes() const { return m_arena.BytesAllocated(); }
     JClass* Lookup(std::string_view name);
+    // The class if it is loaded already; never loads.
+    JClass* Loaded(std::string_view name);
     JClass* FindLoaded(Symbol name) const;
     JClass* FindLoadedDescriptor(std::string_view desc) const;
     JClass* ArrayOf(JClass* component);
