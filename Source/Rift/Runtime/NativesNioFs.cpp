@@ -407,6 +407,75 @@ u64 GetNativeMap(VmThread& t, const u64* a) {
 u64 ChLock0(VmThread&, const u64*) { return RetInt(0); }
 u64 ChRelease0(VmThread&, const u64*) { return 0; }
 
+// map0(fd, prot, position, length, isSync): a view of the file; read only, shared read-write or private copy on write.
+u64 ChMap0(VmThread& t, const u64* a) {
+    i32 prot = i32(a[1]);
+    u64 position = a[2], length = a[3];
+    DWORD protect = prot == 0 ? PAGE_READONLY : prot == 1 ? PAGE_READWRITE : PAGE_WRITECOPY;
+    DWORD access = prot == 0 ? FILE_MAP_READ : prot == 1 ? FILE_MAP_WRITE : FILE_MAP_COPY;
+    u64 end = position + length;
+    HANDLE mapping =
+        CreateFileMappingW(FdHandle(t, ArgRef(a, 0)), nullptr, protect, DWORD(end >> 32), DWORD(end), nullptr);
+    if (!mapping)
+        return Throw(t, "java/io/IOException", "Map failed");
+    void* view = MapViewOfFile(mapping, access, DWORD(position >> 32), DWORD(position), SIZE_T(length));
+    DWORD error = GetLastError();
+    CloseHandle(mapping);
+    if (!view)
+        return error == ERROR_NOT_ENOUGH_MEMORY ? Throw(t, "java/lang/OutOfMemoryError", "Map failed")
+                                                : Throw(t, "java/io/IOException", "Map failed");
+    return reinterpret_cast<u64>(view);
+}
+
+u64 ChUnmap0(VmThread&, const u64* a) { return RetInt(UnmapViewOfFile(reinterpret_cast<void*>(a[0])) ? 0 : -1); }
+
+// readv0 and writev0 take an array of {address, length} pairs.
+u64 ChReadv0(VmThread& t, const u64* a) {
+    auto* iov = reinterpret_cast<const u64*>(a[1]);
+    i64 total = 0;
+    for (i32 i = 0; i < i32(a[2]); ++i) {
+        u64 args[] = {a[0], iov[i * 2], iov[i * 2 + 1]};
+        i32 n = i32(ChRead0(t, args));
+        if (t.exception)
+            return 0;
+        if (n < 0)
+            return RetLong(total ? total : -1);
+        total += n;
+        if (u64(n) < iov[i * 2 + 1])
+            break;
+    }
+    return RetLong(total);
+}
+
+u64 ChWritev0(VmThread& t, const u64* a) {
+    auto* iov = reinterpret_cast<const u64*>(a[1]);
+    i64 total = 0;
+    for (i32 i = 0; i < i32(a[2]); ++i) {
+        u64 args[] = {a[0], iov[i * 2], iov[i * 2 + 1], i == 0 ? a[3] : 0};
+        i32 n = i32(ChWrite0(t, args));
+        if (t.exception)
+            return 0;
+        total += n;
+        if (u64(n) < iov[i * 2 + 1])
+            break;
+    }
+    return RetLong(total);
+}
+
+// IOStatus.UNSUPPORTED: the channel copies through a buffer instead.
+u64 ChTransferTo0(VmThread&, const u64*) { return RetLong(-4); }
+
+u64 MappedIsLoaded0(VmThread&, const u64*) { return 1; }
+u64 MappedNoop(VmThread&, const u64*) { return 0; }
+
+u64 MappedForce0(VmThread& t, const u64* a) {
+    if (!FlushViewOfFile(reinterpret_cast<void*>(a[1]), SIZE_T(a[2])))
+        return Throw(t, "java/io/IOException", "Flush failed");
+    if (Object* fd = ArgRef(a, 0))
+        FlushFileBuffers(FdHandle(t, fd));
+    return 0;
+}
+
 } // namespace
 
 void RegisterNioFsNatives(Natives& n) {
@@ -466,6 +535,17 @@ void RegisterNioFsNatives(Natives& n) {
     n.Register(F, "duplicateHandle", "", ChDuplicateHandle);
     n.Register(F, "lock0", "", ChLock0);
     n.Register(F, "release0", "", ChRelease0);
+    n.Register(F, "map0", "", ChMap0);
+    n.Register(F, "unmap0", "", ChUnmap0);
+    n.Register(F, "readv0", "", ChReadv0);
+    n.Register(F, "writev0", "", ChWritev0);
+    n.Register(F, "transferTo0", "", ChTransferTo0);
+    constexpr std::string_view M = "java/nio/MappedMemoryUtils";
+    n.Register(M, "registerNatives", "()V", MappedNoop);
+    n.Register(M, "isLoaded0", "", MappedIsLoaded0);
+    n.Register(M, "load0", "", MappedNoop);
+    n.Register(M, "unload0", "", MappedNoop);
+    n.Register(M, "force0", "", MappedForce0);
 }
 
 } // namespace Rift::Runtime
