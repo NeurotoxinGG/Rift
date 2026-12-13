@@ -19,6 +19,10 @@ public:
 
     void Register(std::string_view owner, std::string_view name, std::string_view desc, NativeFn fn);
     NativeFn Find(JMethod* m);
+    // Leaves run from compiled code without the VM lock: they neither block nor touch shared VM structures, and
+    // throw only through Throw, which takes the lock.
+    void Leaf(NativeFn fn) { m_leaves.insert(fn); }
+    bool IsLeaf(NativeFn fn) const { return m_leaves.contains(fn); }
 
     // Natives without a Rift implementation: JNI libraries loaded by the program.
     u64 CallUnbound(VmThread& t, JMethod* m, const u64* args, u32 argc);
@@ -59,6 +63,7 @@ private:
     std::unordered_map<std::string, void*> m_libraryByName;
     std::unordered_map<std::pair<RClass*, JMethod*>, JMethod*, PairHash> m_varHandleTargets;
     std::unordered_map<std::string, NativeFn> m_registry;
+    std::unordered_set<NativeFn> m_leaves;
     std::vector<NativeFn> m_byMethod;
     std::vector<u8> m_resolved;
     std::vector<void*> m_libraries;

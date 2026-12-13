@@ -512,6 +512,7 @@ Type DescType(char c) {
 struct UnsafeAccess {
     Op op;
     Type type;
+    bool fence = false;
 };
 
 // jdk.internal.misc.Unsafe's plain, volatile, acquire/release, opaque and unaligned accessors and its
@@ -543,7 +544,7 @@ std::optional<UnsafeAccess> MatchUnsafe(Universe& u, const JMethod* m) {
     } else if (name.starts_with("put")) {
         int i = split(name.substr(3), {"", "Volatile", "Release", "Opaque", "Unaligned"});
         if (i >= 0 && desc == "(Ljava/lang/Object;J" + code(Codes[i]) + ")V")
-            return UnsafeAccess{Op::RawStore, DescType(Codes[i])};
+            return UnsafeAccess{Op::RawStore, DescType(Codes[i]), name.ends_with("Volatile")};
     } else {
         std::string_view rest = name.starts_with("compareAndSet")       ? name.substr(13)
                                 : name.starts_with("weakCompareAndSet") ? name.substr(17)
@@ -584,7 +585,7 @@ IntrinsifyStats Intrinsify(Graph& g) {
             for (u32 i = 1; i < g.OperandCount(v); ++i)
                 ops.push_back(g.Operand(v, i));
             Type t = access->op == Op::RawCas ? Type::Bool : access->op == Op::RawStore ? Type::Void : g.V(v).type;
-            ValueId r = g.InsertBefore(v, access->op, t, ops, u64(access->type));
+            ValueId r = g.InsertBefore(v, access->op, t, ops, u64(access->type) | (access->fence ? RawFence : 0));
             g.V(r).bci = g.V(v).bci;
             if (t != Type::Void)
                 g.ReplaceAllUses(v, r);

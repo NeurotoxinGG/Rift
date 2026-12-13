@@ -376,7 +376,10 @@ void Vm::EnsureItable(RClass* k, RClass* iface) {
         d.itableStore.pop_back();
     d.itableStore.push_back({iface, d.itableMethods.back().data(), d.itableCalls.back().data()});
     d.itableStore.push_back({nullptr, nullptr, nullptr});
-    k->itable = d.itableStore.data();
+    // Compiled code walks the table without the VM lock, so each version is a fresh array, and old ones stay.
+    auto* table = new RClass::ItableEntry[d.itableStore.size()];
+    std::copy(d.itableStore.begin(), d.itableStore.end(), table);
+    std::atomic_ref(k->itable).store(table, std::memory_order_release);
 }
 
 bool Vm::Link(RClass* rc) {
@@ -557,8 +560,8 @@ bool Vm::Initialize(VmThread& t, RClass* c) {
             return fail();
         }
     }
-    c->init = InitState::Initialized;
     c->initThread = nullptr;
+    std::atomic_ref(c->init).store(InitState::Initialized, std::memory_order_release);
     m_natives->OnInitialized(t, c);
     m_threadsCv.notify_all();
     return true;
@@ -1525,6 +1528,14 @@ LONG WINAPI CrashFilter(EXCEPTION_POINTERS* info) {
         std::fprintf(stderr, " (%s 0x%llx)", r->ExceptionInformation[0] ? "write" : "read",
                      static_cast<unsigned long long>(r->ExceptionInformation[1]));
     std::fprintf(stderr, "\n");
+    if (std::getenv("RIFT_VEH")) {
+        CONTEXT& c = *info->ContextRecord;
+        std::fprintf(stderr, "rax %llx rbx %llx rcx %llx rdx %llx rsi %llx rdi %llx rbp %llx rsp %llx\nr8 %llx r9 %llx r10 %llx r11 %llx r12 %llx r13 %llx r14 %llx r15 %llx\ncode:",
+                     c.Rax, c.Rbx, c.Rcx, c.Rdx, c.Rsi, c.Rdi, c.Rbp, c.Rsp, c.R8, c.R9, c.R10, c.R11, c.R12, c.R13, c.R14, c.R15);
+        for (int i = -32; i < 16; ++i)
+            std::fprintf(stderr, " %02x", static_cast<u8*>(r->ExceptionAddress)[i]);
+        std::fprintf(stderr, "\n");
+    }
     HANDLE process = GetCurrentProcess();
     SymSetOptions(SYMOPT_UNDNAME | SYMOPT_LOAD_LINES | SYMOPT_DEFERRED_LOADS);
     if (SymInitialize(process, nullptr, TRUE)) {
@@ -1625,6 +1636,12 @@ void ExitProcessNow(int code) {
 int Vm::Run(JClass* mainClass, const std::vector<std::string>& args) {
     m_args = args;
     SetUnhandledExceptionFilter(CrashFilter);
+    if (std::getenv("RIFT_VEH"))
+        AddVectoredExceptionHandler(1, [](EXCEPTION_POINTERS* info) -> LONG {
+            if (info->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION)
+                return CrashFilter(info);
+            return EXCEPTION_CONTINUE_SEARCH;
+        });
     int exitCode = 0;
     auto body = [&] {
         StartSampler();

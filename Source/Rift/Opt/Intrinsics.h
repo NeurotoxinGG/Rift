@@ -27,6 +27,8 @@ std::optional<Intrinsic> FindIntrinsic(Universe& u, const JMethod* m);
 
 // True for Unsafe accessors that become raw memory ops.
 bool IsUnsafeAccess(Universe& u, const JMethod* m);
+// Set in the aux of a RawStore, beside its type, when a full fence must follow it.
+inline constexpr u64 RawFence = 0x100;
 
 // Evaluates an intrinsic over constant operand bits (canonical HIR constant encoding). No value when the call
 // would throw.

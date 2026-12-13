@@ -51,19 +51,20 @@ template <typename T> u64 GetRaw(VmThread& t, const u64* a) {
     return Get<T>(t, b);
 }
 
+template <typename T> u64 PutVolatile(VmThread& t, const u64* a) {
+    Put<T>(t, a);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    return 0;
+}
+
 template <typename T> u64 CompareAndSet(VmThread&, const u64* a) {
-    T* p = reinterpret_cast<T*>(Addr(a, 1));
-    if (*p != T(a[3]))
-        return 0;
-    *p = T(a[4]);
-    return 1;
+    T expected = T(a[3]);
+    return std::atomic_ref(*reinterpret_cast<T*>(Addr(a, 1))).compare_exchange_strong(expected, T(a[4]));
 }
 
 template <typename T> u64 CompareAndExchange(VmThread&, const u64* a) {
-    T* p = reinterpret_cast<T*>(Addr(a, 1));
-    T old = *p;
-    if (old == T(a[3]))
-        *p = T(a[4]);
+    T old = T(a[3]);
+    std::atomic_ref(*reinterpret_cast<T*>(Addr(a, 1))).compare_exchange_strong(old, T(a[4]));
     if constexpr (std::is_same_v<T, i32>)
         return u64(i64(old));
     else
@@ -235,6 +236,11 @@ u64 Unpark(VmThread& t, const u64* a) {
 
 u64 Noop(VmThread&, const u64*) { return 0; }
 
+u64 FullFence(VmThread&, const u64*) {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    return 0;
+}
+
 u64 GetLoadAverage0(VmThread&, const u64*) { return RetInt(-1); }
 
 } // namespace
@@ -247,7 +253,10 @@ void RegisterUnsafeNatives(Natives& n) {
     n.Register(U, "get" Name, "(Ljava/lang/Object;J)" D, Get<T>);                                                     \
     n.Register(U, "get" Name "Volatile", "(Ljava/lang/Object;J)" D, Get<T>);                                          \
     n.Register(U, "put" Name, "(Ljava/lang/Object;J" D ")V", Put<T>);                                                 \
-    n.Register(U, "put" Name "Volatile", "(Ljava/lang/Object;J" D ")V", Put<T>);
+    n.Register(U, "put" Name "Volatile", "(Ljava/lang/Object;J" D ")V", PutVolatile<T>);                              \
+    n.Leaf(Get<T>);                                                                                                    \
+    n.Leaf(Put<T>);                                                                                                    \
+    n.Leaf(PutVolatile<T>);
     ACCESS("Int", i32, "I")
     ACCESS("Long", i64, "J")
     ACCESS("Short", i16, "S")
@@ -287,7 +296,7 @@ void RegisterUnsafeNatives(Natives& n) {
     n.Register(U, "copySwapMemory0", "(Ljava/lang/Object;JLjava/lang/Object;JJJ)V", CopySwapMemory0);
     n.Register(U, "park", "(ZJ)V", Park);
     n.Register(U, "unpark", "(Ljava/lang/Object;)V", Unpark);
-    n.Register(U, "fullFence", "()V", Noop);
+    n.Register(U, "fullFence", "()V", FullFence);
     n.Register(U, "loadFence", "()V", Noop);
     n.Register(U, "storeFence", "()V", Noop);
     n.Register(U, "getLoadAverage0", "([DI)I", GetLoadAverage0);
@@ -295,6 +304,12 @@ void RegisterUnsafeNatives(Natives& n) {
     n.Register(U, "writebackPreSync0", "()V", Noop);
     n.Register(U, "writebackPostSync0", "()V", Noop);
     n.Register("jdk/internal/misc/ScopedMemoryAccess", "registerNatives", "()V", Noop);
+    for (NativeFn fn : {NativeFn(GetRaw<u64>), NativeFn(CompareAndSet<u32>), NativeFn(CompareAndSet<u64>),
+                        NativeFn(CompareAndExchange<i32>), NativeFn(CompareAndExchange<u64>), NativeFn(Noop),
+                        NativeFn(FullFence), NativeFn(ArrayBaseOffset0), NativeFn(AllocateMemory0),
+                        NativeFn(ReallocateMemory0), NativeFn(FreeMemory0), NativeFn(SetMemory0), NativeFn(CopyMemory0),
+                        NativeFn(CopySwapMemory0)})
+        n.Leaf(fn);
 }
 
 } // namespace Rift::Runtime
